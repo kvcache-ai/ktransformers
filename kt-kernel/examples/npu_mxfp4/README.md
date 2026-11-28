@@ -4,7 +4,7 @@ This example trains the DeepSeek V4-Flash or V4.1-Flash-1017 text backbone with 
 
 Install KT-Kernel and the [KT Transformers V4 release source](https://github.com/kvcache-ai/transformers/tree/46da1fcfcf4c5d4ffbfd5c9a43d1d393a7ef513b) in the NPU environment. V4.1 uses the text model included in KT-Kernel. Its Apache-2.0 configuration and modeling files are adapted from [Michel Belleau's model contribution](https://github.com/huggingface/transformers/pull/48721) and the [KT text training backport](https://github.com/kvcache-ai/transformers/tree/85a62231652d4c40b7ab32ca6e0e8c5d8b1156e9). This entry point loads them explicitly. The standard KT and LLaMA-Factory entry points continue to select their usual expert backend.
 
-Supply the native checkpoint directory with its configuration, tokenizer, safetensors index and weights. For a repackaged V4 checkpoint, use `--config` to specify the matching canonical model configuration directory. Configure CANN, HCCL and the two allocated devices before launching. The measured runtime uses torch 2.10.0+cpu, torch-npu 2.10.0.post4, CANN 9.2.0-beta.2, accelerate 1.10.1, safetensors 0.8.0 and NumPy 1.26.4.
+Supply the native checkpoint directory with its configuration, tokenizer, safetensors index and weights. For a repackaged V4 checkpoint, use `--config` to specify the matching canonical model configuration directory. Configure CANN, HCCL and the two allocated devices before launching. The example verifies a two-rank FP32 AllReduce before loading the checkpoint and uses the same communicator for training. The PR replay uses torch 2.10.0+cpu, torch-npu 2.10.0.post4, CANN 9.2.1, accelerate 1.10.1, safetensors 0.8.0 and NumPy 1.26.4.
 
 From this directory, build the host transpose and run the example:
 

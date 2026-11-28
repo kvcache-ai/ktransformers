@@ -353,6 +353,14 @@ if __name__ == "__main__":
     torch.set_num_threads(4)
     dist.init_process_group("hccl", timeout=timedelta(minutes=100))
     try:
-        train(args, device, dist.new_group(backend="gloo", timeout=timedelta(minutes=100)))
+        cpu_group = dist.new_group(backend="gloo", timeout=timedelta(minutes=100))
+        # Establish the EP2 communicator before loading the checkpoint.
+        probe = torch.full((1024,), dist.get_rank() + 1, dtype=torch.float32, device=device)
+        dist.all_reduce(probe)
+        if dist.get_world_size() != 2 or not (probe == 3).all().item():
+            raise RuntimeError("Expected a two-rank HCCL AllReduce sum of 3")
+        if dist.get_rank() == 0:
+            print("Two-rank HCCL AllReduce passed", flush=True)
+        train(args, device, cpu_group)
     finally:
         dist.destroy_process_group()
