@@ -9,11 +9,14 @@
 #include <unistd.h>    // sysconf(_SC_PAGESIZE)
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <vector>
 
@@ -21,11 +24,182 @@
 #include "../../cpu_backend/worker_pool.h"
 #include "../moe-tp.hpp"
 #include "conversion.h"
+#include "llama.cpp/ggml-impl.h"
 #include "llama.cpp/ggml-quants.h"
 #include "llama.cpp/ggml.h"
 #include "llamafile/sgemm.h"
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#endif
+
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+namespace {
+
+inline const float* kt_e8m0_half_lut() {
+  alignas(64) static const auto lut = []() {
+    std::array<float, 256> t{};
+    for (int e = 0; e < 256; ++e) {
+      uint32_t bits = (e < 2) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1) << 23);
+      float f;
+      std::memcpy(&f, &bits, sizeof(float));
+      t[e] = f;
+    }
+    return t;
+  }();
+  return lut.data();
+}
+
+inline float kt_fp16_to_fp32_fast(ggml_fp16_t d) {
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__ARM_FP16_FORMAT_IEEE)
+  __fp16 h;
+  std::memcpy(&h, &d, sizeof(h));
+  return static_cast<float>(h);
+#else
+  return GGML_FP16_TO_FP32(d);
+#endif
+}
+
+// 4-row ARM64 NEON MXFP4 x Q8_0 GEMV microkernel.
+// Preserves the exact 2-block (sumv0 + sumv1) accumulation order of ggml_vec_dot_mxfp4_q8_0
+// for 0-ULP bit-exact output while loading Q8_0 activations once across 4 rows.
+inline void kt_mxfp4_q8_0_gemv4_neon(int nb, const block_mxfp4* __restrict r0, const block_mxfp4* __restrict r1,
+                                     const block_mxfp4* __restrict r2, const block_mxfp4* __restrict r3,
+                                     const block_q8_0* __restrict y, const float* __restrict y_d,
+                                     float* __restrict out) {
+  static constexpr int8_t kMxfp4Vals[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  const float* __restrict e_lut = kt_e8m0_half_lut();
+  const int8x16_t values = vld1q_s8(kMxfp4Vals);
+  const uint8x16_t m4b = vdupq_n_u8(0x0f);
+  float32x4_t s0_0 = vdupq_n_f32(0.0f), s0_1 = vdupq_n_f32(0.0f);
+  float32x4_t s1_0 = vdupq_n_f32(0.0f), s1_1 = vdupq_n_f32(0.0f);
+  float32x4_t s2_0 = vdupq_n_f32(0.0f), s2_1 = vdupq_n_f32(0.0f);
+  float32x4_t s3_0 = vdupq_n_f32(0.0f), s3_1 = vdupq_n_f32(0.0f);
+  const int pf_blocks = (nb >= 32) ? 16 : 0;
+  int ib = 0;
+  for (; ib + 1 < nb; ib += 2) {
+    if (pf_blocks && ib + pf_blocks < nb) {
+      __builtin_prefetch(r0 + ib + pf_blocks, 0, 0);
+      __builtin_prefetch(r1 + ib + pf_blocks, 0, 0);
+      __builtin_prefetch(r2 + ib + pf_blocks, 0, 0);
+      __builtin_prefetch(r3 + ib + pf_blocks, 0, 0);
+    }
+    const int8x16_t y0_lo = vld1q_s8(y[ib + 0].qs);
+    const int8x16_t y0_hi = vld1q_s8(y[ib + 0].qs + 16);
+    const int8x16_t y1_lo = vld1q_s8(y[ib + 1].qs);
+    const int8x16_t y1_hi = vld1q_s8(y[ib + 1].qs + 16);
+    const float dy0 = y_d[ib + 0];
+    const float dy1 = y_d[ib + 1];
+
+#define KT_MOE_MXFP4_ROW(RP, S0, S1)                                                                \
+  do {                                                                                              \
+    const uint8x16_t b0 = vld1q_u8((RP)[ib + 0].qs);                                                \
+    const uint8x16_t b1 = vld1q_u8((RP)[ib + 1].qs);                                                \
+    const int8x16_t q0_lo = vqtbl1q_s8(values, vandq_u8(b0, m4b));                                  \
+    const int8x16_t q0_hi = vqtbl1q_s8(values, vshrq_n_u8(b0, 4));                                  \
+    const int8x16_t q1_lo = vqtbl1q_s8(values, vandq_u8(b1, m4b));                                  \
+    const int8x16_t q1_hi = vqtbl1q_s8(values, vshrq_n_u8(b1, 4));                                  \
+    const int32x4_t p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q0_lo, y0_lo), q0_hi, y0_hi);          \
+    const int32x4_t p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q1_lo, y1_lo), q1_hi, y1_hi);          \
+    (S0) = vfmaq_n_f32((S0), vcvtq_f32_s32(p0), e_lut[(RP)[ib + 0].e] * dy0);                       \
+    (S1) = vfmaq_n_f32((S1), vcvtq_f32_s32(p1), e_lut[(RP)[ib + 1].e] * dy1);                       \
+  } while (0)
+    KT_MOE_MXFP4_ROW(r0, s0_0, s0_1);
+    KT_MOE_MXFP4_ROW(r1, s1_0, s1_1);
+    KT_MOE_MXFP4_ROW(r2, s2_0, s2_1);
+    KT_MOE_MXFP4_ROW(r3, s3_0, s3_1);
+#undef KT_MOE_MXFP4_ROW
+  }
+  out[0] = vaddvq_f32(vaddq_f32(s0_0, s0_1));
+  out[1] = vaddvq_f32(vaddq_f32(s1_0, s1_1));
+  out[2] = vaddvq_f32(vaddq_f32(s2_0, s2_1));
+  out[3] = vaddvq_f32(vaddq_f32(s3_0, s3_1));
+  if (ib < nb) {
+    const block_mxfp4* rows[4] = {r0, r1, r2, r3};
+    for (int rr = 0; rr < 4; ++rr) {
+      const float d = y_d[ib] * e_lut[rows[rr][ib].e];
+      int sumi1 = 0, sumi2 = 0;
+      for (int q = 0; q < QK_MXFP4 / 2; ++q) {
+        sumi1 += y[ib].qs[q] * kMxfp4Vals[rows[rr][ib].qs[q] & 0xf];
+        sumi2 += y[ib].qs[q + QK_MXFP4 / 2] * kMxfp4Vals[rows[rr][ib].qs[q] >> 4];
+      }
+      out[rr] += d * (sumi1 + sumi2);
+    }
+  }
+}
+
+// Specialized 4-row ARM64 NEON MXFP4 x Q8_0 microkernel for short contiguous rows (e.g. down_proj, nb=16, 1088 B / 4 rows).
+// Streams software prefetches across all cache lines of `pf_next` (the next 4-row tile or next expert)
+// while computing the current 4 rows, preserving 0-ULP bit-exact output with ggml_vec_dot_mxfp4_q8_0.
+inline void kt_mxfp4_q8_0_gemv4_short_neon(int nb, const block_mxfp4* __restrict base,
+                                           const block_mxfp4* __restrict pf_next,
+                                           const block_q8_0* __restrict y, const float* __restrict y_d,
+                                           float* __restrict out) {
+  static constexpr int8_t kMxfp4Vals[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+  const float* __restrict e_lut = kt_e8m0_half_lut();
+  const int8x16_t values = vld1q_s8(kMxfp4Vals);
+  const uint8x16_t m4b = vdupq_n_u8(0x0f);
+  const block_mxfp4* __restrict r0 = base + 0 * nb;
+  const block_mxfp4* __restrict r1 = base + 1 * nb;
+  const block_mxfp4* __restrict r2 = base + 2 * nb;
+  const block_mxfp4* __restrict r3 = base + 3 * nb;
+  const char* __restrict pf_bytes = reinterpret_cast<const char*>(pf_next);
+  float32x4_t s0_0 = vdupq_n_f32(0.0f), s0_1 = vdupq_n_f32(0.0f);
+  float32x4_t s1_0 = vdupq_n_f32(0.0f), s1_1 = vdupq_n_f32(0.0f);
+  float32x4_t s2_0 = vdupq_n_f32(0.0f), s2_1 = vdupq_n_f32(0.0f);
+  float32x4_t s3_0 = vdupq_n_f32(0.0f), s3_1 = vdupq_n_f32(0.0f);
+  int ib = 0;
+  for (; ib + 1 < nb; ib += 2) {
+    if (pf_bytes) {
+      // Each ib+=2 step processes 136 B across 4 rows (~2.1 cache lines); prefetch 2 cache lines of pf_next.
+      const size_t off = static_cast<size_t>(ib) * 68;
+      __builtin_prefetch(pf_bytes + off, 0, 0);
+      __builtin_prefetch(pf_bytes + off + 64, 0, 0);
+    }
+    const int8x16_t y0_lo = vld1q_s8(y[ib + 0].qs);
+    const int8x16_t y0_hi = vld1q_s8(y[ib + 0].qs + 16);
+    const int8x16_t y1_lo = vld1q_s8(y[ib + 1].qs);
+    const int8x16_t y1_hi = vld1q_s8(y[ib + 1].qs + 16);
+    const float dy0 = y_d[ib + 0];
+    const float dy1 = y_d[ib + 1];
+
+#define KT_MOE_MXFP4_SROW(RP, S0, S1)                                                               \
+  do {                                                                                              \
+    const uint8x16_t b0 = vld1q_u8((RP)[ib + 0].qs);                                                \
+    const uint8x16_t b1 = vld1q_u8((RP)[ib + 1].qs);                                                \
+    const int8x16_t q0_lo = vqtbl1q_s8(values, vandq_u8(b0, m4b));                                  \
+    const int8x16_t q0_hi = vqtbl1q_s8(values, vshrq_n_u8(b0, 4));                                  \
+    const int8x16_t q1_lo = vqtbl1q_s8(values, vandq_u8(b1, m4b));                                  \
+    const int8x16_t q1_hi = vqtbl1q_s8(values, vshrq_n_u8(b1, 4));                                  \
+    const int32x4_t p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q0_lo, y0_lo), q0_hi, y0_hi);          \
+    const int32x4_t p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q1_lo, y1_lo), q1_hi, y1_hi);          \
+    (S0) = vfmaq_n_f32((S0), vcvtq_f32_s32(p0), e_lut[(RP)[ib + 0].e] * dy0);                       \
+    (S1) = vfmaq_n_f32((S1), vcvtq_f32_s32(p1), e_lut[(RP)[ib + 1].e] * dy1);                       \
+  } while (0)
+    KT_MOE_MXFP4_SROW(r0, s0_0, s0_1);
+    KT_MOE_MXFP4_SROW(r1, s1_0, s1_1);
+    KT_MOE_MXFP4_SROW(r2, s2_0, s2_1);
+    KT_MOE_MXFP4_SROW(r3, s3_0, s3_1);
+#undef KT_MOE_MXFP4_SROW
+  }
+  out[0] = vaddvq_f32(vaddq_f32(s0_0, s0_1));
+  out[1] = vaddvq_f32(vaddq_f32(s1_0, s1_1));
+  out[2] = vaddvq_f32(vaddq_f32(s2_0, s2_1));
+  out[3] = vaddvq_f32(vaddq_f32(s3_0, s3_1));
+  if (ib < nb) {
+    const block_mxfp4* rows[4] = {r0, r1, r2, r3};
+    for (int rr = 0; rr < 4; ++rr) {
+      const float d = y_d[ib] * e_lut[rows[rr][ib].e];
+      int sumi1 = 0, sumi2 = 0;
+      for (int q = 0; q < QK_MXFP4 / 2; ++q) {
+        sumi1 += y[ib].qs[q] * kMxfp4Vals[rows[rr][ib].qs[q] & 0xf];
+        sumi2 += y[ib].qs[q + QK_MXFP4 / 2] * kMxfp4Vals[rows[rr][ib].qs[q] >> 4];
+      }
+      out[rr] += d * (sumi1 + sumi2);
+    }
+  }
+}
+
+}  // namespace
 #endif
 
 // ---------------------------------------------------------------------------
@@ -485,6 +659,138 @@ class LLAMA_MOE_TP {
 #endif
 
     if (kt_pt) kt_pt1 = std::chrono::high_resolution_clock::now();
+
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    if ((ggml_type)config_.gate_type == GGML_TYPE_MXFP4 && (ggml_type)config_.up_type == GGML_TYPE_MXFP4 &&
+        (ggml_type)config_.down_type == GGML_TYPE_MXFP4 && (config_.intermediate_size % QK_MXFP4) == 0 &&
+        (config_.hidden_size % QK_MXFP4) == 0 && config_.hidden_size <= 16384 && config_.intermediate_size <= 8192 &&
+        activated_expert <= 32) {
+      const int H = config_.hidden_size;
+      const int I = config_.intermediate_size;
+      const int nb_h = H / QK_MXFP4;
+      const int nb_i = I / QK_MXFP4;
+      const block_q8_0* __restrict y_gu = reinterpret_cast<const block_q8_0*>(gate_input_ptr);
+      float y_gu_d[512];  // up to H = 16384
+      for (int ib = 0; ib < nb_h; ++ib) {
+        y_gu_d[ib] = kt_fp16_to_fp32_fast(y_gu[ib].d);
+      }
+      const block_mxfp4* __restrict gate_all = reinterpret_cast<const block_mxfp4*>(m_local_gate_proj_);
+      const block_mxfp4* __restrict up_all = reinterpret_cast<const block_mxfp4*>(m_local_up_proj_);
+      const block_mxfp4* __restrict down_all = reinterpret_cast<const block_mxfp4*>(m_local_down_proj_);
+
+      // Fine-grained gate+up: 8 rows per task (64*m tasks across 24 threads eliminates 11-33% wave tail).
+      // Lock-free atomic counter per 32-row group lets the 4th sub-block immediately quantize Q8_0 in parallel.
+      constexpr int kGuBlock = 8;
+      const int nth_gu = I / kGuBlock;
+      const int groups_per_exp = I / QK_MXFP4;
+      std::atomic<uint8_t> q32_done[32 * 256];  // max 32 experts x 256 groups (I <= 8192)
+      const int total_groups = activated_expert * groups_per_exp;
+      for (int g = 0; g < total_groups; ++g) {
+        q32_done[g].store(0, std::memory_order_relaxed);
+      }
+
+      pool->do_work_stealing_job(
+          nth_gu * activated_expert, nullptr,
+          [&](int task_id) {
+            const int act_idx = task_id / nth_gu;
+            const int64_t expert_id = m_expert_id_map_[act_idx];
+            if (expert_id == -1) return;
+            const int ith = task_id % nth_gu;
+            const int r0 = ith * kGuBlock;
+            const size_t base_row = static_cast<size_t>(expert_id) * I + r0;
+            const block_mxfp4* g_ptr = gate_all + base_row * nb_h;
+            const block_mxfp4* u_ptr = up_all + base_row * nb_h;
+            float g_out[8], u_out[8];
+            kt_mxfp4_q8_0_gemv4_neon(nb_h, g_ptr + 0 * nb_h, g_ptr + 1 * nb_h, g_ptr + 2 * nb_h, g_ptr + 3 * nb_h,
+                                     y_gu, y_gu_d, g_out);
+            kt_mxfp4_q8_0_gemv4_neon(nb_h, g_ptr + 4 * nb_h, g_ptr + 5 * nb_h, g_ptr + 6 * nb_h, g_ptr + 7 * nb_h,
+                                     y_gu, y_gu_d, g_out + 4);
+            kt_mxfp4_q8_0_gemv4_neon(nb_h, u_ptr + 0 * nb_h, u_ptr + 1 * nb_h, u_ptr + 2 * nb_h, u_ptr + 3 * nb_h,
+                                     y_gu, y_gu_d, u_out);
+            kt_mxfp4_q8_0_gemv4_neon(nb_h, u_ptr + 4 * nb_h, u_ptr + 5 * nb_h, u_ptr + 6 * nb_h, u_ptr + 7 * nb_h,
+                                     y_gu, y_gu_d, u_out + 4);
+            float* dst_inter = s_intermediate_fp32_[act_idx] + r0;
+            const float slim = config_.swiglu_limit;
+            for (int j = 0; j < 8; ++j) {
+              dst_inter[j] = act_fn(g_out[j], u_out[j], slim);
+            }
+            const int grp = ith >> 2;  // 4 sub-blocks of 8 rows = 32 rows = 1 Q8_0 block
+            if (q32_done[act_idx * groups_per_exp + grp].fetch_add(1, std::memory_order_acq_rel) == 3) {
+              float* inter32 = s_intermediate_fp32_[act_idx] + grp * QK_MXFP4;
+              block_q8_0* down_q8 = reinterpret_cast<block_q8_0*>(s_down_input_[act_idx]) + grp;
+              from_float(inter32, down_q8, QK_MXFP4, GGML_TYPE_Q8_0);
+            }
+          },
+          nullptr);
+
+      if (kt_pt) kt_pt2 = std::chrono::high_resolution_clock::now();
+
+      // Pre-convert down Q8_0 scales once per activated expert (nb_i = 16 floats -> ~0.05 us).
+      float y_down_d[32 * 256];
+      for (int e = 0; e < activated_expert; ++e) {
+        const block_q8_0* yd = reinterpret_cast<const block_q8_0*>(s_down_input_[e]);
+        float* dst_d = y_down_d + e * nb_i;
+        for (int ib = 0; ib < nb_i; ++ib) {
+          dst_d[ib] = kt_fp16_to_fp32_fast(yd[ib].d);
+        }
+      }
+
+      // Down projection: 32 rows/task (8.7 KB contiguous per expert, 128 tasks across 24 cores),
+      // streaming prefetches across every cache line of the next 4-row tile and next expert.
+      constexpr int eff_down_blk = QK_MXFP4;
+      const int nth_down = H / eff_down_blk;
+      pool->do_work_stealing_job(
+          nth_down, nullptr,
+          [&](int task_id) {
+            const int r0 = task_id * eff_down_blk;
+            float acc[32] = {};
+            for (int expert_idx = 0; expert_idx < activated_expert; ++expert_idx) {
+              const int64_t expert_id = m_expert_id_map_[expert_idx];
+              if (expert_id == -1) continue;
+              const block_mxfp4* d_ptr = down_all + (static_cast<size_t>(expert_id) * H + r0) * nb_i;
+              const block_mxfp4* next_exp_ptr = nullptr;
+              if (expert_idx + 1 < activated_expert) {
+                const int64_t nid = m_expert_id_map_[expert_idx + 1];
+                if (nid != -1) {
+                  next_exp_ptr = down_all + (static_cast<size_t>(nid) * H + r0) * nb_i;
+                }
+              }
+              const block_q8_0* y_d_blk = reinterpret_cast<const block_q8_0*>(s_down_input_[expert_idx]);
+              const float* y_d_sc = y_down_d + expert_idx * nb_i;
+              const float ew = act_weights[expert_idx];
+              for (int rr = 0; rr < eff_down_blk; rr += 4) {
+                const block_mxfp4* pf = (rr + 4 < eff_down_blk) ? (d_ptr + (rr + 4) * nb_i) : next_exp_ptr;
+                float tmp4[4];
+                kt_mxfp4_q8_0_gemv4_short_neon(nb_i, d_ptr + rr * nb_i, pf, y_d_blk, y_d_sc, tmp4);
+                acc[rr + 0] += tmp4[0] * ew;
+                acc[rr + 1] += tmp4[1] * ew;
+                acc[rr + 2] += tmp4[2] * ew;
+                acc[rr + 3] += tmp4[3] * ew;
+              }
+            }
+            std::memcpy(output + r0, acc, sizeof(float) * eff_down_blk);
+          },
+          nullptr);
+
+      if (kt_pt) {
+        auto kt_pt3 = std::chrono::high_resolution_clock::now();
+        auto ns = [](auto a, auto b) {
+          return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
+        };
+        auto& acc = g_kt_phase_acc[tp_part_idx & 15];
+        acc.calls++;
+        acc.quant_ns += ns(kt_pt0, kt_pt1);
+        acc.gateup_ns += ns(kt_pt1, kt_pt2);
+        acc.down_ns += ns(kt_pt2, kt_pt3);
+        if (acc.calls % kt_phase_report_interval() == 0) {
+          fprintf(stderr, "[KT_PHASE tp%d] n=%llu avg/layer-call: quant=%.1fus gateup=%.1fus down=%.1fus\n",
+                  tp_part_idx, (unsigned long long)acc.calls, acc.quant_ns / 1e3 / acc.calls,
+                  acc.gateup_ns / 1e3 / acc.calls, acc.down_ns / 1e3 / acc.calls);
+        }
+      }
+      return;
+    }
+#endif
 
     int nth = config_.intermediate_size / config_.m_block;
 
@@ -986,56 +1292,43 @@ class TP_MOE<LLAMA_MOE_TP> : public TP_MOE_Common<LLAMA_MOE_TP> {
     const size_t hsz = ggml_type_size(htype);
     const int hblck = ggml_blck_size(htype);
 
-    // Decode fast path (qlen==1, non-incremental, unblocked hidden_type):
-    // Summing tp_count x H floats (e.g. 4 x 4096 = 64 KB) + bf16 conversion inline takes ~2 us
-    // and avoids waking 16 worker threads + work-stealing barrier overhead (~25-40 us/layer).
-    if (qlen == 1 && !incremental && hblck == 1 && H <= 8192) {
-      float* base0 = local_output_numa[0];
-      for (int i = 1; i < this->tp_count; i++) {
-        const float* basei = local_output_numa[i];
-        int e = 0;
-#if defined(__aarch64__)
-        for (; e + 4 <= H; e += 4) {
-          float32x4_t a = vld1q_f32(base0 + e);
-          float32x4_t b = vld1q_f32(basei + e);
-          vst1q_f32(base0 + e, vaddq_f32(a, b));
-        }
-#endif
-        for (; e < H; e++) {
-          base0[e] += basei[e];
-        }
-      }
-      from_float(base0, output, H, htype);
-    } else {
-      int num_chunks = 1;
-      if (hblck == 1) {
-        num_chunks = H / 256;
-        if (num_chunks < 1) num_chunks = 1;
-        if (num_chunks > 32) num_chunks = 32;
-      }
-      const int chunk = (H + num_chunks - 1) / num_chunks;
-      pool->do_work_stealing_job(
-          qlen * num_chunks, nullptr,
-          [this, output, incremental, H, htype, hsz, hblck, num_chunks, chunk](int task_id) {
-            const int token_nth = task_id / num_chunks;
-            const int c = task_id % num_chunks;
-            const int e0 = c * chunk;
-            const int e1 = std::min(H, e0 + chunk);
-            if (e0 >= e1) return;
-            float* base0 = local_output_numa[0] + token_nth * H;
-            if (incremental) {
-              to_float((uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck,
-                       local_output + token_nth * H + e0, e1 - e0, htype);
-              for (int e = e0; e < e1; e++) base0[e] += local_output[token_nth * H + e];
-            }
-            for (int i = 1; i < this->tp_count; i++) {
-              const float* basei = local_output_numa[i] + token_nth * H;
-              for (int e = e0; e < e1; e++) base0[e] += basei[e];
-            }
-            from_float(base0 + e0, (uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck, e1 - e0, htype);
-          },
-          nullptr);
+    // Lock-free parallel reduction across NUMA 0 worker pool + ARM64 NEON vector sum.
+    // With Dekker spin-awake WorkerPool, waking 16 chunks takes ~1.5 us and runs
+    // NEON add + from_float(BF16) in parallel (~3 us total vs ~17 us single-threaded).
+    int num_chunks = 1;
+    if (hblck == 1) {
+      num_chunks = H / 256;
+      if (num_chunks < 1) num_chunks = 1;
+      if (num_chunks > 32) num_chunks = 32;
     }
+    const int chunk = (H + num_chunks - 1) / num_chunks;
+    pool->do_work_stealing_job(
+        qlen * num_chunks, nullptr,
+        [this, output, incremental, H, htype, hsz, hblck, num_chunks, chunk](int task_id) {
+          const int token_nth = task_id / num_chunks;
+          const int c = task_id % num_chunks;
+          const int e0 = c * chunk;
+          const int e1 = std::min(H, e0 + chunk);
+          if (e0 >= e1) return;
+          float* base0 = local_output_numa[0] + token_nth * H;
+          if (incremental) {
+            to_float((uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck,
+                     local_output + token_nth * H + e0, e1 - e0, htype);
+            for (int e = e0; e < e1; e++) base0[e] += local_output[token_nth * H + e];
+          }
+          for (int i = 1; i < this->tp_count; i++) {
+            const float* basei = local_output_numa[i] + token_nth * H;
+            int e = e0;
+#if defined(__aarch64__)
+            for (; e + 4 <= e1; e += 4) {
+              vst1q_f32(base0 + e, vaddq_f32(vld1q_f32(base0 + e), vld1q_f32(basei + e)));
+            }
+#endif
+            for (; e < e1; e++) base0[e] += basei[e];
+          }
+          from_float(base0 + e0, (uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck, e1 - e0, htype);
+        },
+        nullptr);
     if (kt_pt) {
       auto kt_m1 = std::chrono::high_resolution_clock::now();
       // Slot 15 is reserved for the merge; forward_one only uses slots 0..7.

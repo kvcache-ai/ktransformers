@@ -96,8 +96,8 @@ class InNumaPool {
   std::function<void(int)> init_func_;
   std::function<void(int)> compute_func_;
   std::function<void(int)> finalize_func_;
-  std::atomic<int> curr_;
   int end_;
+  alignas(64) std::atomic<int> curr_;
 
   void process_tasks(int);
   void worker_thread(int, int);

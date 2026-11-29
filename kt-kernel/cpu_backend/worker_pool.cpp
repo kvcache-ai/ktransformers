@@ -198,27 +198,13 @@ void InNumaPool::process_tasks(int thread_id) {
     init_func_(thread_id);
   }
 
-  // omp-guided-style work scheduling
+  const int end = end_;
   while (true) {
-    int old = curr_.load(std::memory_order_relaxed);
-    int rem = end_ - old;
-    if (rem <= 0) {
+    int task_id = curr_.fetch_add(1, std::memory_order_relaxed);
+    if (task_id >= end) {
       break;
     }
-
-    int block = (rem + worker_count - 1) / worker_count;
-    block = 1;
-    int task_id = curr_.fetch_add(block, std::memory_order_acq_rel);
-    if (task_id >= end_) {
-      break;
-    }
-
-    for (int i = 0; i < block; i++) {
-      if (task_id + i >= end_) {
-        break;
-      }
-      compute_func_(task_id + i);
-    }
+    compute_func_(task_id);
   }
 
   if (finalize_func_ != nullptr) {
