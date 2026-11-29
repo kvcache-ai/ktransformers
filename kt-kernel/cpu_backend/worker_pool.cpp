@@ -134,8 +134,11 @@ int InNumaPool::get_thread_num() {
 void InNumaPool::set_restricted_worker_count(int count) { restricted_worker_count = count; }
 
 void InNumaPool::wait() {
-  for (int i = 0; i < worker_count; i++) {
+  for (int i = 1; i < worker_count; i++) {
     while (thread_state_[i].status.load(std::memory_order_acquire) == ThreadStatus::WORKING) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
     }
   }
 
@@ -173,12 +176,14 @@ void InNumaPool::do_work_stealing_job_async(int task_num, std::function<void(int
   worker_count = std::min(restricted_worker_count, task_num);
   curr_.store(0, std::memory_order_release);
   end_ = task_num;
-  for (int i = 0; i < worker_count; i++) {
-    {
+  // Lock-free spin-awake fast path: thread 0 is the calling thread (no worker),
+  // and active workers spin for 50 ms so sleeping is false during decode -> zero mutex/cv calls.
+  for (int i = 1; i < worker_count; i++) {
+    thread_state_[i].status.store(ThreadStatus::WORKING, std::memory_order_seq_cst);
+    if (thread_state_[i].sleeping.load(std::memory_order_seq_cst)) [[unlikely]] {
       std::lock_guard<std::mutex> lock(thread_state_[i].mutex);
-      thread_state_[i].status.store(ThreadStatus::WORKING, std::memory_order_release);
+      thread_state_[i].cv.notify_one();
     }
-    thread_state_[i].cv.notify_one();
   }
   WorkerPool::thread_local_id = 0;
   process_tasks(0);
@@ -233,19 +238,31 @@ void InNumaPool::worker_thread(int thread_id, int numa_id) {
   }
   auto start = std::chrono::high_resolution_clock::now();
   WorkerPool::thread_local_id = thread_id;  // 设置线程本地变量
+  uint32_t spin_count = 0;
   while (true) {
     ThreadStatus status = thread_state_[thread_id].status.load(std::memory_order_acquire);
     if (status == ThreadStatus::WORKING) {
       process_tasks(thread_id);
       start = std::chrono::high_resolution_clock::now();
+      spin_count = 0;
     } else if (status == ThreadStatus::WAITING) {
-      auto now = std::chrono::high_resolution_clock::now();
-      auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
-      if (duration > 50) {
-        std::unique_lock<std::mutex> lock(thread_state_[thread_id].mutex);
-        thread_state_[thread_id].cv.wait(lock, [&] {
-          return thread_state_[thread_id].status.load(std::memory_order_acquire) != ThreadStatus::WAITING;
-        });
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
+      if ((++spin_count & 4095u) == 0) {
+        auto now = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+        if (duration > 50) {
+          std::unique_lock<std::mutex> lock(thread_state_[thread_id].mutex);
+          thread_state_[thread_id].sleeping.store(true, std::memory_order_seq_cst);
+          if (thread_state_[thread_id].status.load(std::memory_order_seq_cst) == ThreadStatus::WAITING) {
+            thread_state_[thread_id].cv.wait(lock, [&] {
+              return thread_state_[thread_id].status.load(std::memory_order_acquire) != ThreadStatus::WAITING;
+            });
+          }
+          thread_state_[thread_id].sleeping.store(false, std::memory_order_relaxed);
+          spin_count = 0;
+        }
       }
     } else if (status == ThreadStatus::EXIT) {
       return;
@@ -272,6 +289,7 @@ void NumaJobDistributor::init(std::vector<int> numa_ids) {
   this->numa_ids = numa_ids;
   for (size_t i = 0; i < numa_count; i++) {
     status.push_back(nullptr);
+    sleeping.push_back(std::make_unique<std::atomic<bool>>(false));
     mutexes.push_back(std::make_unique<std::mutex>());
     cvs.push_back(std::make_unique<std::condition_variable>());
   }
@@ -295,6 +313,7 @@ void NumaJobDistributor::init(std::vector<int> numa_ids, std::vector<int> thread
   this->numa_ids = numa_ids;
   for (size_t i = 0; i < numa_count; i++) {
     status.push_back(nullptr);
+    sleeping.push_back(std::make_unique<std::atomic<bool>>(false));
     mutexes.push_back(std::make_unique<std::mutex>());
     cvs.push_back(std::make_unique<std::condition_variable>());
   }
@@ -368,18 +387,19 @@ void NumaJobDistributor::do_numa_job(std::function<void(int)> compute_func) {
   auto me_numa = numa_node_of_cpu(sched_getcpu());
   for (int i = 0; i < numa_count; i++) {
     if (i == me_numa) continue;
-
-    {
+    status[i]->store(ThreadStatus::WORKING, std::memory_order_seq_cst);
+    if (sleeping[i]->load(std::memory_order_seq_cst)) [[unlikely]] {
       std::lock_guard<std::mutex> lock(*mutexes[i]);
-      status[i]->store(ThreadStatus::WORKING, std::memory_order_release);
+      cvs[i]->notify_one();
     }
-    cvs[i]->notify_one();
   }
   compute_func(me_numa);
   for (int i = 0; i < numa_count; i++) {
     if (i == me_numa) continue;
-
     while (status[i]->load(std::memory_order_acquire) == ThreadStatus::WORKING) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
     }
   }
 }
@@ -387,14 +407,17 @@ void NumaJobDistributor::do_numa_job(std::function<void(int)> compute_func) {
 void NumaJobDistributor::do_numa_job(std::function<void(int)> compute_func) {
   this->compute_func = compute_func;
   for (int i = 0; i < numa_count; i++) {
-    {
+    status[i]->store(ThreadStatus::WORKING, std::memory_order_seq_cst);
+    if (sleeping[i]->load(std::memory_order_seq_cst)) [[unlikely]] {
       std::lock_guard<std::mutex> lock(*mutexes[i]);
-      status[i]->store(ThreadStatus::WORKING, std::memory_order_release);
+      cvs[i]->notify_one();
     }
-    cvs[i]->notify_one();
   }
   for (int i = 0; i < numa_count; i++) {
     while (status[i]->load(std::memory_order_acquire) == ThreadStatus::WORKING) {
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
     }
   }
 }
@@ -406,22 +429,32 @@ void NumaJobDistributor::worker_thread(int numa_id) {
   status[numa_id] =
       std::move(std::unique_ptr<std::atomic<ThreadStatus>>(new std::atomic<ThreadStatus>(ThreadStatus::WAITING)));
   ready_bar->arrive_and_wait();
+  uint32_t spin_count = 0;
   while (true) {
     auto stat = status[numa_id]->load(std::memory_order_acquire);
     if (stat == ThreadStatus::WORKING) {
-      auto me_numa = numa_node_of_cpu(sched_getcpu());
-      // printf("numa work on %d, me %d\n", numa_id, me_numa);
       compute_func(numa_id);
       status[numa_id]->store(ThreadStatus::WAITING, std::memory_order_release);
       start = std::chrono::high_resolution_clock::now();
+      spin_count = 0;
     } else if (stat == ThreadStatus::WAITING) {
-      auto now = std::chrono::high_resolution_clock::now();
-      auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
-      if (duration > 50) {
-        std::unique_lock<std::mutex> lock(*mutexes[numa_id]);
-        cvs[numa_id]->wait(lock, [&] {
-          return status[numa_id]->load(std::memory_order_acquire) != ThreadStatus::WAITING;
-        });
+#if defined(__aarch64__)
+      asm volatile("yield" ::: "memory");
+#endif
+      if ((++spin_count & 4095u) == 0) {
+        auto now = std::chrono::high_resolution_clock::now();
+        auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+        if (duration > 50) {
+          std::unique_lock<std::mutex> lock(*mutexes[numa_id]);
+          sleeping[numa_id]->store(true, std::memory_order_seq_cst);
+          if (status[numa_id]->load(std::memory_order_seq_cst) == ThreadStatus::WAITING) {
+            cvs[numa_id]->wait(lock, [&] {
+              return status[numa_id]->load(std::memory_order_acquire) != ThreadStatus::WAITING;
+            });
+          }
+          sleeping[numa_id]->store(false, std::memory_order_relaxed);
+          spin_count = 0;
+        }
       }
     } else if (stat == ThreadStatus::EXIT) {
       return;

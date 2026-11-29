@@ -417,6 +417,29 @@ class LLAMA_MOE_TP {
     const bool kt_pt = kt_phase_timing_on();
     std::chrono::high_resolution_clock::time_point kt_pt0, kt_pt1, kt_pt2;
     if (kt_pt) kt_pt0 = std::chrono::high_resolution_clock::now();
+
+    // Scan active CPU experts before input quantization so 0-miss layers skip quant + 1024-task down.
+    int activated_expert = 0;
+    float act_weights_stack[32];
+    std::vector<float> act_weights_heap;
+    float* act_weights = act_weights_stack;
+    if (k > 32) {
+      act_weights_heap.resize(k);
+      act_weights = act_weights_heap.data();
+    }
+    for (int i = 0; i < k; i++) {
+      if (config_.should_skip_expert(expert_ids[i])) {
+        continue;
+      }
+      m_expert_id_map_[activated_expert] = expert_ids[i];
+      act_weights[activated_expert] = weights[i];
+      activated_expert++;
+    }
+    if (activated_expert == 0) {
+      std::memset(output, 0, sizeof(float) * config_.hidden_size);
+      return;
+    }
+
     const void* gate_input_ptr;
     const void* up_input_ptr;
     if ((ggml_type)config_.hidden_type == kt_effective_vec_dot_type((ggml_type)config_.gate_type) &&
@@ -462,15 +485,6 @@ class LLAMA_MOE_TP {
 #endif
 
     if (kt_pt) kt_pt1 = std::chrono::high_resolution_clock::now();
-
-    int activated_expert = 0;
-    for (int i = 0; i < k; i++) {
-      if (config_.should_skip_expert(expert_ids[i])) {
-        continue;
-      }
-      m_expert_id_map_[activated_expert] = expert_ids[i];
-      activated_expert++;
-    }
 
     int nth = config_.intermediate_size / config_.m_block;
 
@@ -582,13 +596,7 @@ class LLAMA_MOE_TP {
                 kt_effective_vec_dot_type((ggml_type)config_.down_type), GGML_TYPE_F32,
                 GGML_PREC_DEFAULT);
 
-            float expert_weight = 0.0f;
-            for (int j = 0; j < k; j++) {
-              if (expert_ids[j] == expert_id) {
-                expert_weight = weights[j];
-                break;
-              }
-            }
+            const float expert_weight = act_weights[expert_idx];
 
             for (int i = ith * config_.m_block; i < (ith + 1) * config_.m_block; i++) {
               output[i] += s_down_output_[expert_idx][i] * expert_weight;
@@ -951,6 +959,21 @@ class TP_MOE<LLAMA_MOE_TP> : public TP_MOE_Common<LLAMA_MOE_TP> {
     this->weights_loaded = true;
   }
 
+  bool maybe_zero_empty_output(int qlen, int k, const int64_t* expert_ids, void* output, bool incremental) override {
+    if (qlen != 1 || incremental) {
+      return false;
+    }
+    for (int i = 0; i < k; i++) {
+      if (!this->config.should_skip_expert(expert_ids[i])) {
+        return false;
+      }
+    }
+    const ggml_type htype = (ggml_type)this->config.hidden_type;
+    const size_t bytes = (size_t)this->config.hidden_size * ggml_type_size(htype) / ggml_blck_size(htype);
+    std::memset(output, 0, bytes);
+    return true;
+  }
+
   void merge_results(int qlen, void* output) { merge_results(qlen, output, false); }
 
   void merge_results(int qlen, void* output, bool incremental) {
@@ -958,45 +981,61 @@ class TP_MOE<LLAMA_MOE_TP> : public TP_MOE_Common<LLAMA_MOE_TP> {
     const bool kt_pt = kt_phase_timing_on();
     std::chrono::high_resolution_clock::time_point kt_m0;
     if (kt_pt) kt_m0 = std::chrono::high_resolution_clock::now();
-    // Tile over (token, hidden-chunk) so decode (qlen=1) still spreads across the
-    // whole pool instead of running the 8-NUMA reduce + from_float on a single core.
-    // Before this change the merge ran single-core and was a significant part
-    // of the fixed per-layer cost at qlen=1.
-    // Only chunk when hidden_type is unblocked (BF16/F16/F32,
-    // blck==1) so an arbitrary element boundary is always valid; block-quant hidden
-    // types fall back to per-token (num_chunks=1), preserving the original behavior.
     const int H = config.hidden_size;
     const ggml_type htype = (ggml_type)config.hidden_type;
     const size_t hsz = ggml_type_size(htype);
     const int hblck = ggml_blck_size(htype);
-    int num_chunks = 1;
-    if (hblck == 1) {
-      num_chunks = H / 256;
-      if (num_chunks < 1) num_chunks = 1;
-      if (num_chunks > 32) num_chunks = 32;
+
+    // Decode fast path (qlen==1, non-incremental, unblocked hidden_type):
+    // Summing tp_count x H floats (e.g. 4 x 4096 = 64 KB) + bf16 conversion inline takes ~2 us
+    // and avoids waking 16 worker threads + work-stealing barrier overhead (~25-40 us/layer).
+    if (qlen == 1 && !incremental && hblck == 1 && H <= 8192) {
+      float* base0 = local_output_numa[0];
+      for (int i = 1; i < this->tp_count; i++) {
+        const float* basei = local_output_numa[i];
+        int e = 0;
+#if defined(__aarch64__)
+        for (; e + 4 <= H; e += 4) {
+          float32x4_t a = vld1q_f32(base0 + e);
+          float32x4_t b = vld1q_f32(basei + e);
+          vst1q_f32(base0 + e, vaddq_f32(a, b));
+        }
+#endif
+        for (; e < H; e++) {
+          base0[e] += basei[e];
+        }
+      }
+      from_float(base0, output, H, htype);
+    } else {
+      int num_chunks = 1;
+      if (hblck == 1) {
+        num_chunks = H / 256;
+        if (num_chunks < 1) num_chunks = 1;
+        if (num_chunks > 32) num_chunks = 32;
+      }
+      const int chunk = (H + num_chunks - 1) / num_chunks;
+      pool->do_work_stealing_job(
+          qlen * num_chunks, nullptr,
+          [this, output, incremental, H, htype, hsz, hblck, num_chunks, chunk](int task_id) {
+            const int token_nth = task_id / num_chunks;
+            const int c = task_id % num_chunks;
+            const int e0 = c * chunk;
+            const int e1 = std::min(H, e0 + chunk);
+            if (e0 >= e1) return;
+            float* base0 = local_output_numa[0] + token_nth * H;
+            if (incremental) {
+              to_float((uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck,
+                       local_output + token_nth * H + e0, e1 - e0, htype);
+              for (int e = e0; e < e1; e++) base0[e] += local_output[token_nth * H + e];
+            }
+            for (int i = 1; i < this->tp_count; i++) {
+              const float* basei = local_output_numa[i] + token_nth * H;
+              for (int e = e0; e < e1; e++) base0[e] += basei[e];
+            }
+            from_float(base0 + e0, (uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck, e1 - e0, htype);
+          },
+          nullptr);
     }
-    const int chunk = (H + num_chunks - 1) / num_chunks;
-    pool->do_work_stealing_job(
-        qlen * num_chunks, nullptr,
-        [this, output, incremental, H, htype, hsz, hblck, num_chunks, chunk](int task_id) {
-          const int token_nth = task_id / num_chunks;
-          const int c = task_id % num_chunks;
-          const int e0 = c * chunk;
-          const int e1 = std::min(H, e0 + chunk);
-          if (e0 >= e1) return;
-          float* base0 = local_output_numa[0] + token_nth * H;
-          if (incremental) {
-            to_float((uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck,
-                     local_output + token_nth * H + e0, e1 - e0, htype);
-            for (int e = e0; e < e1; e++) base0[e] += local_output[token_nth * H + e];
-          }
-          for (int i = 1; i < this->tp_count; i++) {
-            const float* basei = local_output_numa[i] + token_nth * H;
-            for (int e = e0; e < e1; e++) base0[e] += basei[e];
-          }
-          from_float(base0 + e0, (uint8_t*)output + (size_t)(token_nth * H + e0) * hsz / hblck, e1 - e0, htype);
-        },
-        nullptr);
     if (kt_pt) {
       auto kt_m1 = std::chrono::high_resolution_clock::now();
       // Slot 15 is reserved for the merge; forward_one only uses slots 0..7.
