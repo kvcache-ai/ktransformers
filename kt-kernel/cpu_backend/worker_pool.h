@@ -62,6 +62,7 @@ enum ThreadStatus {
 
 struct alignas(64) ThreadState {
   std::atomic<ThreadStatus> status;
+  std::atomic<bool> sleeping{false};
   std::mutex mutex;
   std::condition_variable cv;
 #ifdef PROFILE_BALANCE
@@ -95,8 +96,8 @@ class InNumaPool {
   std::function<void(int)> init_func_;
   std::function<void(int)> compute_func_;
   std::function<void(int)> finalize_func_;
-  std::atomic<int> curr_;
   int end_;
+  alignas(64) std::atomic<int> curr_;
 
   void process_tasks(int);
   void worker_thread(int, int);
@@ -121,6 +122,7 @@ class NumaJobDistributor {
   int numa_count;
   std::vector<int> numa_ids;
   std::vector<std::unique_ptr<std::atomic<ThreadStatus>>> status;
+  std::vector<std::unique_ptr<std::atomic<bool>>> sleeping;
   std::vector<std::unique_ptr<std::mutex>> mutexes;
   std::vector<std::unique_ptr<std::condition_variable>> cvs;
   std::function<void(int)> compute_func;
