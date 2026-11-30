@@ -19,6 +19,7 @@ from typing import Optional, Tuple
 from abc import ABC, abstractmethod
 
 from ..experts_base import KExpertsCPUBuffer, _MoEBase
+from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
 
 
@@ -42,6 +43,19 @@ def _supports_authoritative_optimizer_grads(
         (is_int8_sft_method(method) or is_fp8_sft_method(method) or is_rawint4_sft_method(method) or is_mxfp4_sft_method(method))
         and not bool(full_weight_grad)
         and int(lora_rank) > 0
+    )
+
+
+RETURN_BUFFER_VIEW = "kt_return_buffer_view"
+"""Sentinel ``output_device``: return views of the IO buffer instead of copies."""
+
+
+def _is_buffer_prefix(tensor: torch.Tensor, buffer: torch.Tensor) -> bool:
+    return (
+        tensor.device.type == "cpu"
+        and tensor.dtype == buffer.dtype
+        and tensor.data_ptr() == buffer.data_ptr()
+        and tensor.is_contiguous()
     )
 
 
@@ -102,23 +116,31 @@ class KExpertsSFTBuffer:
         self.num_experts_per_tok = num_experts_per_tok
         self.lora_rank = lora_rank
         self.dtype = dtype
+        self.shm_backed = shm_hub_enabled()
 
-        pin_memory = False
+        if self.shm_backed:
+            # Peer ranks map these rows directly; capacity is fixed for the run.
+            hub = get_shm_hub()
 
+            def alloc(name, shape, alloc_dtype):
+                return hub.allocate(f"io.{name}", shape, alloc_dtype)
+
+        else:
+
+            def alloc(name, shape, alloc_dtype):
+                return torch.empty(shape, dtype=alloc_dtype, device="cpu")
+
+        k = num_experts_per_tok
         # Forward buffers
-        self.input_cpu = torch.empty((qlen, hidden_size), dtype=dtype, device="cpu", pin_memory=pin_memory)
-        self.expert_ids_cpu = torch.empty(
-            (qlen, num_experts_per_tok), dtype=torch.int64, device="cpu", pin_memory=pin_memory
-        )
-        self.weights_cpu = torch.empty(
-            (qlen, num_experts_per_tok), dtype=torch.float32, device="cpu", pin_memory=pin_memory
-        )
-        self.output_cpu = torch.empty((qlen, hidden_size), dtype=dtype, device="cpu", pin_memory=pin_memory)
+        self.input_cpu = alloc("input", (qlen, hidden_size), dtype)
+        self.expert_ids_cpu = alloc("expert_ids", (qlen, k), torch.int64)
+        self.weights_cpu = alloc("weights", (qlen, k), torch.float32)
+        self.output_cpu = alloc("output", (qlen, hidden_size), dtype)
 
         # Backward buffers
-        self.grad_output_cpu = torch.empty((qlen, hidden_size), dtype=dtype, device="cpu", pin_memory=pin_memory)
-        self.grad_input_cpu = torch.empty((qlen, hidden_size), dtype=dtype, device="cpu", pin_memory=pin_memory)
-        self.grad_weights = torch.empty((qlen, num_experts_per_tok), dtype=torch.float32, device="cpu")
+        self.grad_output_cpu = alloc("grad_output", (qlen, hidden_size), dtype)
+        self.grad_input_cpu = alloc("grad_input", (qlen, hidden_size), dtype)
+        self.grad_weights = alloc("grad_weights", (qlen, k), torch.float32)
 
         # Batch size tensor for C++ interface
         self.bsz_tensor = torch.tensor([qlen], dtype=torch.int32, device="cpu")
@@ -138,6 +160,11 @@ class KExpertsSFTBuffer:
         buf = cls._shared_buffer
         if buf is not None and qlen <= buf.qlen:
             return buf
+        if buf is not None and buf.shm_backed:
+            raise RuntimeError(
+                f"KT shm IO buffer capacity {buf.qlen} is fixed and smaller than qlen {qlen}; "
+                "increase kt_model_max_length"
+            )
         cls._shared_buffer = cls(
             qlen=qlen,
             hidden_size=hidden_size,
@@ -458,15 +485,43 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         I = self.moe_intermediate_size
         H = self.hidden_size
 
-        # Create nn.Parameter buffers (optimizer-visible)
-        self.gate_proj_buf = nn.Parameter(gate_proj.to(dtype=dtype, device="cpu").contiguous(), requires_grad=True)
-        self.up_proj_buf = nn.Parameter(up_proj.to(dtype=dtype, device="cpu").contiguous(), requires_grad=True)
-        self.down_proj_buf = nn.Parameter(down_proj.to(dtype=dtype, device="cpu").contiguous(), requires_grad=True)
+        if shm_hub_enabled():
+            # Peer GPUs DMA expert weights and write expert gradients directly.
+            hub = get_shm_hub()
+            prefix = f"L{self.layer_idx}"
+            shm_weights = []
+            for name, src, shape in (
+                ("gate_proj", gate_proj, (E, I, H)),
+                ("up_proj", up_proj, (E, I, H)),
+                ("down_proj", down_proj, (E, H, I)),
+            ):
+                dst = hub.allocate(f"{prefix}.{name}", shape, dtype)
+                dst.copy_(src.to(dtype=dtype, device="cpu"))
+                shm_weights.append(dst)
+            self.gate_proj_buf = nn.Parameter(shm_weights[0], requires_grad=True)
+            self.up_proj_buf = nn.Parameter(shm_weights[1], requires_grad=True)
+            self.down_proj_buf = nn.Parameter(shm_weights[2], requires_grad=True)
+            self.grad_gate_proj_buf = hub.allocate(f"{prefix}.grad_gate_proj", (E, I, H), dtype)
+            self.grad_up_proj_buf = hub.allocate(f"{prefix}.grad_up_proj", (E, I, H), dtype)
+            self.grad_down_proj_buf = hub.allocate(f"{prefix}.grad_down_proj", (E, H, I), dtype)
+            # Drop backend aliases of the private load-time copy so it is freed.
+            # The C++ BF16 pointers are only read by load_weights_task, and
+            # update_base_weights() re-points them before every reload; calling
+            # set_base_weight_pointers here would mark the packed weights stale.
+            if getattr(self, "gate_proj", None) is not None:
+                self.gate_proj = self.gate_proj_buf.data
+                self.up_proj = self.up_proj_buf.data
+                self.down_proj = self.down_proj_buf.data
+        else:
+            # Create nn.Parameter buffers (optimizer-visible)
+            self.gate_proj_buf = nn.Parameter(gate_proj.to(dtype=dtype, device="cpu").contiguous(), requires_grad=True)
+            self.up_proj_buf = nn.Parameter(up_proj.to(dtype=dtype, device="cpu").contiguous(), requires_grad=True)
+            self.down_proj_buf = nn.Parameter(down_proj.to(dtype=dtype, device="cpu").contiguous(), requires_grad=True)
 
-        # C++ clears these authoritative gradient buffers before first use.
-        self.grad_gate_proj_buf = torch.empty(E, I, H, dtype=dtype, device="cpu")
-        self.grad_up_proj_buf = torch.empty(E, I, H, dtype=dtype, device="cpu")
-        self.grad_down_proj_buf = torch.empty(E, H, I, dtype=dtype, device="cpu")
+            # C++ clears these authoritative gradient buffers before first use.
+            self.grad_gate_proj_buf = torch.empty(E, I, H, dtype=dtype, device="cpu")
+            self.grad_up_proj_buf = torch.empty(E, I, H, dtype=dtype, device="cpu")
+            self.grad_down_proj_buf = torch.empty(E, H, I, dtype=dtype, device="cpu")
 
         if self._uses_authoritative_optimizer_grads:
             self.register_authoritative_optimizer_grad("base.gate_proj", self.gate_proj_buf, self.grad_gate_proj_buf)
@@ -523,6 +578,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     # ========== Buffer helpers ==========
 
     def _get_buffer(self, qlen: int) -> KExpertsSFTBuffer:
+        if shm_hub_enabled():
+            qlen = max(int(qlen), int(self.chunked_prefill_size))
         return KExpertsSFTBuffer.get_buffer(
             qlen=qlen,
             hidden_size=self.hidden_size,
@@ -563,22 +620,31 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     ) -> torch.device:
         """Copy inputs to CPU buffer, return input device."""
         input_device = hidden_states.device
-        buffer.input_cpu[:qlen].copy_(hidden_states.to(torch.bfloat16), non_blocking=True)
-        buffer.expert_ids_cpu[:qlen].copy_(expert_ids.to(torch.int64), non_blocking=True)
-        buffer.weights_cpu[:qlen].copy_(weights.to(torch.float32), non_blocking=True)
         buffer.bsz_tensor[0] = qlen
+        # Shared-memory hub: rows the ranks already wrote in place are not copied.
+        for src, dst, dtype in (
+            (hidden_states, buffer.input_cpu, torch.bfloat16),
+            (expert_ids, buffer.expert_ids_cpu, torch.int64),
+            (weights, buffer.weights_cpu, torch.float32),
+        ):
+            if not _is_buffer_prefix(src, dst):
+                dst[:qlen].copy_(src.to(dtype), non_blocking=True)
         if input_device.type == "cuda":
             torch.cuda.synchronize(input_device)
         return input_device
 
     def _copy_grad_output_to_cpu(self, buffer: KExpertsSFTBuffer, grad_output: torch.Tensor, qlen: int):
         """Copy grad_output to CPU buffer."""
+        if _is_buffer_prefix(grad_output, buffer.grad_output_cpu):
+            return
         input_device = grad_output.device
         if input_device.type == "cuda":
             torch.cuda.synchronize(input_device)
         buffer.grad_output_cpu[:qlen].copy_(grad_output.to(torch.bfloat16))
 
     def _return_output(self, buffer: KExpertsSFTBuffer, qlen: int, output_device: Optional[torch.device]):
+        if isinstance(output_device, str) and output_device == RETURN_BUFFER_VIEW:
+            return buffer.output_cpu[:qlen]
         if output_device is not None:
             return buffer.output_cpu[:qlen].to(device=output_device, non_blocking=True)
         else:
@@ -664,6 +730,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             self._checkpoint_cache_error = None
 
     def _return_grads(self, buffer: KExpertsSFTBuffer, qlen: int, output_device: Optional[torch.device]):
+        if isinstance(output_device, str) and output_device == RETURN_BUFFER_VIEW:
+            return buffer.grad_input_cpu[:qlen], buffer.grad_weights[:qlen]
         if output_device is not None:
             grad_input = buffer.grad_input_cpu[:qlen].to(device=output_device, non_blocking=True)
             grad_weights = buffer.grad_weights[:qlen].to(device=output_device, non_blocking=True)
@@ -725,6 +793,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         accumulate_optimizer_grads = False
         if use_authoritative:
             accumulate_optimizer_grads = self._prepare_authoritative_optimizer_grad_write(optimizer_grad_scale)
+        # Read by external (GPU) gradient producers sharing the optimizer window.
+        self._last_accumulate_optimizer_grads = bool(accumulate_optimizer_grads)
         try:
             if use_authoritative:
                 backward_task = self._make_backward_task(
@@ -943,6 +1013,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         accumulate_optimizer_grads = False
         if use_authoritative:
             accumulate_optimizer_grads = self._prepare_authoritative_optimizer_grad_write(optimizer_grad_scale)
+        # Read by external (GPU) gradient producers sharing the optimizer window.
+        self._last_accumulate_optimizer_grads = bool(accumulate_optimizer_grads)
         try:
             if use_authoritative:
                 backward_task = self._make_backward_task(

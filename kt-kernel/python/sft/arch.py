@@ -217,6 +217,9 @@ def _get_layers_prefix(config) -> str:
             "Unknown composite Kimi architecture cannot be assigned a checkpoint layer prefix: "
             f"architecture={arch!r}, model_type={model_type!r}."
         )
+    if model_type == "qwen3_5_moe_text":
+        # Text-only Qwen3.5 decoder (multimodal checkpoint trained text-only).
+        return "model.layers"
     if "Qwen3_5Moe" in arch or "Qwen3VLMoe" in arch:
         return "model.language_model.layers"
     return "model.layers"

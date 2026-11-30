@@ -14,6 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
@@ -41,6 +42,10 @@ from .dist_utils import (
     _dist_scatter_varlen_from_rank0,
     _qlen_offsets,
 )
+from . import expert_timing
+from .gpu_offload import get_gpu_offload, gpu_experts_enabled
+from .hub_io import get_hub_io
+from .shm_hub import shm_hub_enabled
 
 logger = logging.getLogger(__name__)
 _KT_SFT_DEBUG = os.environ.get("KT_SFT_DEBUG", "0") == "1"
@@ -829,6 +834,25 @@ class KTMoELayerWrapper(nn.Module):
                 except Exception as exc:
                     refresh_error = exc
 
+            if reuse_cached_forward and shm_hub_enabled():
+                offload = self._kt_gpu_offload(
+                    get_hub_io(), original_device, world_size, save_for_backward, checkpoint_action
+                )
+                if offload is not None:
+                    # GPU experts recompute in backward from all ranks' replayed rows.
+                    hub_io = get_hub_io()
+                    offset = _qlen_offsets(all_qlens)[rank]
+                    hub_io.write_rows(hub_io.io("input"), hidden_states.view(qlen, self.hidden_size).detach(), offset)
+                    hub_io.write_rows(
+                        offload.route_ids(),
+                        topk_ids.view(qlen, self.moe_config.num_experts_per_tok).detach(),
+                        offset,
+                    )
+                    hub_io.write_rows(
+                        hub_io.io("weights"),
+                        topk_weights.view(qlen, self.moe_config.num_experts_per_tok).detach(),
+                        offset,
+                    )
             if reuse_cached_forward:
                 cache_error = refresh_error
                 if rank == 0 and cache_error is None:
@@ -849,6 +873,75 @@ class KTMoELayerWrapper(nn.Module):
                     device=original_device,
                     context=f"Layer {self.layer_idx} checkpoint cache validation failed",
                 )
+            elif shm_hub_enabled():
+                hs_flat = hidden_states.view(qlen, self.hidden_size).detach()
+                expert_ids = topk_ids.view(qlen, self.moe_config.num_experts_per_tok).detach()
+                weights = topk_weights.view(qlen, self.moe_config.num_experts_per_tok).detach()
+                hub_io = get_hub_io()
+                offset = _qlen_offsets(all_qlens)[rank]
+                offload = self._kt_gpu_offload(
+                    hub_io, original_device, world_size, save_for_backward, checkpoint_action
+                )
+                write_error = None
+                try:
+                    hub_io.ensure_io(self.wrapper, total_qlen)
+                    route_ids = offload.route_ids() if offload is not None else hub_io.io("expert_ids")
+                    hub_io.write_rows(hub_io.io("input"), hs_flat, offset)
+                    hub_io.write_rows(route_ids, expert_ids, offset)
+                    hub_io.write_rows(hub_io.io("weights"), weights, offset)
+                except Exception as exc:
+                    write_error = exc
+                with torch.profiler.record_function("kt.sft.hub_input_rendezvous"):
+                    hub_io.signal.rendezvous(write_error, context=f"Layer {self.layer_idx} MoE input rows")
+
+                submit_error = refresh_error
+                if rank == 0 and submit_error is None:
+                    try:
+                        if offload is not None:
+                            with torch.profiler.record_function("kt.sft.gpu_experts_plan"):
+                                cpu_ids = offload.make_plan(self.layer_idx, total_qlen, self.moe_config.expert_num)
+                        else:
+                            cpu_ids = hub_io.io("expert_ids")[:total_qlen]
+                        self.wrapper.submit_forward(
+                            hub_io.io("input")[:total_qlen],
+                            cpu_ids,
+                            hub_io.io("weights")[:total_qlen],
+                            save_for_backward=save_for_backward,
+                        )
+                        expert_timing.mark(self.layer_idx, "cpu_fwd")
+                    except Exception as exc:
+                        submit_error = exc
+                if rank == 0 and submit_error is not None and checkpoint_action == "cache_first_forward":
+                    _poison_checkpoint_cache(self.wrapper, submit_error)
+                # Also orders the published plan before peers read it.
+                _sync_rank0_exception(
+                    submit_error,
+                    device=original_device,
+                    context=f"Layer {self.layer_idx} CPU forward submission failed",
+                )
+                if offload is not None:
+                    gpu_error = None
+                    try:
+                        t0 = time.perf_counter()
+                        with torch.profiler.record_function("kt.sft.gpu_experts_forward"):
+                            n_e, n_rows = offload.forward(self.layer_idx, total_qlen, self.moe_config.expert_num)
+                        if n_e:
+                            expert_timing.record(
+                                rank,
+                                kind="gpu_fwd",
+                                layer=self.layer_idx,
+                                experts=n_e,
+                                rows=n_rows,
+                                seconds=time.perf_counter() - t0,
+                                total_qlen=total_qlen,
+                            )
+                    except Exception as exc:
+                        gpu_error = exc
+                    _sync_any_rank_exception(
+                        gpu_error,
+                        device=original_device,
+                        context=f"Layer {self.layer_idx} GPU expert forward failed",
+                    )
             else:
                 hs_flat = hidden_states.view(qlen, self.hidden_size).contiguous()
                 expert_ids = topk_ids.view(qlen, self.moe_config.num_experts_per_tok).contiguous()
@@ -974,6 +1067,15 @@ class KTMoELayerWrapper(nn.Module):
                 raise
 
             return gpu_output, None
+
+    def _kt_gpu_offload(self, hub_io, device, world_size, save_for_backward, checkpoint_action):
+        """GPU expert worker when KT_GPU_EXPERTS=1 (hub mode, checkpoint CPU-retain only)."""
+        if not gpu_experts_enabled() or not save_for_backward:
+            # Inference / no-grad forwards stay on the CPU path (no partial combine there).
+            return None
+        if checkpoint_action not in ("cache_first_forward", "reuse_recompute"):
+            raise RuntimeError("KT_GPU_EXPERTS requires gradient checkpointing with the CPU-retain activation policy")
+        return get_gpu_offload(hub_io, device, world_size)
 
     def update_lora_pointers(self):
         """Sync PEFT LoRA weights to C++ kernel after optimizer update."""

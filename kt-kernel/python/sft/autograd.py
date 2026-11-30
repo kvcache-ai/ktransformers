@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from typing import Any
 
 import torch
@@ -15,6 +16,12 @@ from .dist_utils import (
     _dist_gather_varlen_to_rank0,
     _dist_scatter_varlen_from_rank0,
 )
+from . import expert_timing
+from .debug_dump import dump_backward, dump_dw, dump_forward
+from .gpu_offload import get_gpu_offload, gpu_experts_enabled
+from .hub_io import get_hub_io
+from .shm_hub import shm_hub_enabled
+from .base import RETURN_BUFFER_VIEW
 
 _KT_SFT_DEBUG = os.environ.get("KT_SFT_DEBUG", "0") == "1"
 
@@ -115,6 +122,23 @@ def _sync_any_rank_exception(
     raise synced_error
 
 
+def _record_cpu(layer_idx: int, kind: str, total_qlen: int, wrapper: Any) -> None:
+    """Rank 0: CPU expert wall time since submission (KT_GPU_EXPERTS_TIMING_DIR)."""
+    if not expert_timing.enabled():
+        return
+    dt = expert_timing.since(layer_idx, kind)
+    if dt is None:
+        return
+    rows = None
+    if gpu_experts_enabled():
+        from .gpu_offload import _OFFLOAD
+
+        rows = _OFFLOAD.cpu_rows(layer_idx) if _OFFLOAD is not None else None
+    if rows is None:
+        rows = total_qlen * int(getattr(wrapper, "num_experts_per_tok", 0))
+    expert_timing.record(0, kind=kind, layer=layer_idx, rows=rows, seconds=dt, total_qlen=total_qlen)
+
+
 class KTMoEFunction(torch.autograd.Function):
     """Unified autograd function for KTMoE forward/backward."""
 
@@ -161,7 +185,59 @@ class KTMoEFunction(torch.autograd.Function):
         ctx.use_broadcast = wrapper is None
 
         # ---- Sync CPU expert result and distribute ----
-        if dist_on:
+        if dist_on and shm_hub_enabled():
+            all_qlens_list = [int(q) for q in all_qlens]
+            if len(all_qlens_list) != world_size or all_qlens_list[rank] != qlen:
+                raise RuntimeError(f"Rank {rank} shm-hub qlen mismatch: local={qlen}, all_qlens={all_qlens_list}")
+            total_qlen = sum(all_qlens_list)
+            hub_io = get_hub_io()
+            use_slab = cache_checkpoint_forward or reuse_cached_forward
+            forward_error = None
+            if rank == 0:
+                try:
+                    if wrapper is None:
+                        raise RuntimeError("Rank 0 does not own the KT backend")
+                    if reuse_cached_forward:
+                        wrapper.validate_checkpoint_output(total_qlen)
+                    elif cache_checkpoint_forward:
+                        with torch.profiler.record_function("kt.sft.cpu_forward_sync"):
+                            cpu_view = wrapper.sync_forward(output_device=RETURN_BUFFER_VIEW)
+                        _record_cpu(layer_idx, "cpu_fwd", total_qlen, wrapper)
+                        slab = hub_io.checkpoint_slab(layer_idx)[:total_qlen]
+                        slab.copy_(cpu_view)
+                        wrapper.cache_checkpoint_output(slab, total_qlen)
+                    else:
+                        with torch.profiler.record_function("kt.sft.cpu_forward_sync"):
+                            wrapper.sync_forward(output_device=RETURN_BUFFER_VIEW)
+                except Exception as exc:
+                    forward_error = exc
+                    if use_slab:
+                        _poison_checkpoint_cache(wrapper, exc)
+            offload = (
+                get_gpu_offload(hub_io, original_device, world_size) if gpu_experts_enabled() and training else None
+            )
+            gpu_partials = offload is not None and not reuse_cached_forward
+            # Without GPU experts peers only need rank 0; with them everybody's partial.
+            hub_io.signal.post(forward_error)
+            if forward_error is not None:
+                raise RuntimeError(
+                    f"Layer {layer_idx} CPU forward synchronization failed: {forward_error}"
+                ) from forward_error
+            with torch.profiler.record_function("kt.sft.hub_output_wait"):
+                hub_io.signal.wait(None if gpu_partials else [0], context=f"Layer {layer_idx} MoE forward outputs")
+            src = hub_io.checkpoint_slab(layer_idx) if use_slab else hub_io.io("output")
+            offset = _qlen_offsets(all_qlens_list)[rank]
+            rows = hub_io.read_rows(src, offset, qlen, original_device)
+            if gpu_partials:
+                gpus = offload.gpus_with_work(layer_idx, getattr(wrapper, "num_experts", 0))
+                rows = offload.combine_rows(rows, "out", gpus, offset, qlen)
+                if cache_checkpoint_forward:
+                    # Replay reads the combined CPU+GPU output from the slab.
+                    hub_io.write_rows(hub_io.checkpoint_slab(layer_idx), rows, offset)
+            output = rows.to(dtype=original_dtype).view(batch_size, seq_len, hidden_size)
+            if cache_checkpoint_forward:
+                dump_forward(layer_idx, rank, rows)
+        elif dist_on:
             if all_qlens is None:
                 all_qlens_list = _all_gather_qlens(qlen, original_device, world_size)
             else:
@@ -339,6 +415,147 @@ class KTMoEFunction(torch.autograd.Function):
 
             grad_out_flat = grad_output.view(qlen, hidden_size).contiguous()
 
+        if dist_on and shm_hub_enabled():
+            hub_io = get_hub_io()
+            offsets = _qlen_offsets(all_qlens)
+            total_qlen = offsets[-1]
+            write_error = None
+            try:
+                hub_io.write_rows(hub_io.io("grad_output"), grad_out_flat, offsets[rank])
+            except Exception as exc:
+                write_error = exc
+            try:
+                with torch.profiler.record_function("kt.sft.hub_grad_output_rendezvous"):
+                    hub_io.signal.rendezvous(write_error, context=f"Layer {ctx.layer_idx} MoE grad_output rows")
+            except Exception as exc:
+                if rank == 0 and (ctx.cache_checkpoint_forward or ctx.reuse_cached_forward):
+                    _poison_checkpoint_cache(ctx.wrapper, exc)
+                raise
+
+            offload = get_gpu_offload(hub_io, ctx.original_device, world_size) if gpu_experts_enabled() else None
+            num_experts = int(getattr(ctx.wrapper, "num_experts", 0))
+            if offload is not None and num_experts == 0:
+                # Peers own no backend; the published plan carries the expert count.
+                num_experts = int(offload.plan(ctx.layer_idx, 0).numel())
+            dw_scale = 1.0 / world_size
+            authoritative_grad_published = False
+            backward_error = None
+            if rank == 0:
+                try:
+                    if ctx.wrapper is None:
+                        raise RuntimeError("Rank 0 does not own the KT backend")
+                    expert_timing.mark(ctx.layer_idx, "cpu_bwd")
+                    if offload is None:
+                        with torch.profiler.record_function("kt.sft.cpu_backward"):
+                            ctx.wrapper.backward(
+                                hub_io.io("grad_output")[:total_qlen],
+                                output_device=RETURN_BUFFER_VIEW,
+                                optimizer_grad_scale=dw_scale,
+                            )
+                    else:
+                        with torch.profiler.record_function("kt.sft.cpu_backward_submit"):
+                            ctx.wrapper.submit_backward_async(
+                                hub_io.io("grad_output")[:total_qlen],
+                                output_device=RETURN_BUFFER_VIEW,
+                                optimizer_grad_scale=dw_scale,
+                            )
+                        gpu_error = None
+                        try:
+                            if getattr(
+                                ctx.wrapper, "_last_accumulate_optimizer_grads", False
+                            ) and offload.gpus_with_work(ctx.layer_idx, num_experts):
+                                raise NotImplementedError("KT_GPU_EXPERTS does not support gradient accumulation yet")
+                            t0 = time.perf_counter()
+                            with torch.profiler.record_function("kt.sft.gpu_experts_backward"):
+                                n_e, n_rows = offload.backward(ctx.layer_idx, total_qlen, num_experts, dw_scale)
+                            if n_e:
+                                expert_timing.record(
+                                    rank,
+                                    kind="gpu_bwd",
+                                    layer=ctx.layer_idx,
+                                    experts=n_e,
+                                    rows=n_rows,
+                                    seconds=time.perf_counter() - t0,
+                                    total_qlen=total_qlen,
+                                )
+                        except Exception as exc:
+                            gpu_error = exc
+                        with torch.profiler.record_function("kt.sft.cpu_backward_sync"):
+                            ctx.wrapper.sync_backward()
+                        if gpu_error is not None:
+                            raise gpu_error
+                        offload.clear_stale_gpu_grads(ctx.layer_idx, num_experts)
+                    _record_cpu(ctx.layer_idx, "cpu_bwd", total_qlen, ctx.wrapper)
+                    authoritative_grad_published = ctx.authoritative_optimizer_grads
+                except Exception as exc:
+                    backward_error = exc
+                    if ctx.cache_checkpoint_forward or ctx.reuse_cached_forward:
+                        _poison_checkpoint_cache(ctx.wrapper, exc)
+                finally:
+                    try:
+                        _clear_checkpoint_cache(ctx.wrapper)
+                    except Exception as clear_exc:
+                        if backward_error is None:
+                            backward_error = clear_exc
+                        _poison_checkpoint_cache(ctx.wrapper, clear_exc)
+                if backward_error is not None and authoritative_grad_published:
+                    ctx.wrapper.release_authoritative_optimizer_grads()
+            elif offload is not None:
+                try:
+                    t0 = time.perf_counter()
+                    with torch.profiler.record_function("kt.sft.gpu_experts_backward"):
+                        n_e, n_rows = offload.backward(ctx.layer_idx, total_qlen, num_experts, dw_scale)
+                    if n_e:
+                        expert_timing.record(
+                            rank,
+                            kind="gpu_bwd",
+                            layer=ctx.layer_idx,
+                            experts=n_e,
+                            rows=n_rows,
+                            seconds=time.perf_counter() - t0,
+                            total_qlen=total_qlen,
+                        )
+                except Exception as exc:
+                    backward_error = exc
+            # (A) rank 0: CPU backward done; peers: dx/da partials written.
+            hub_io.signal.post(backward_error)
+            if backward_error is not None:
+                raise RuntimeError(f"Layer {ctx.layer_idx} MoE backward failed: {backward_error}") from backward_error
+            try:
+                with torch.profiler.record_function("kt.sft.hub_grad_input_wait"):
+                    hub_io.signal.wait([0], context=f"Layer {ctx.layer_idx} CPU backward")
+                gpus: list[int] = []
+                if offload is not None:
+                    # (B) dW lands after C++ lazy clearing; everyone done before rows are read.
+                    flush_error = None
+                    try:
+                        with torch.profiler.record_function("kt.sft.gpu_experts_dw_flush"):
+                            offload.flush_dw(ctx.layer_idx)
+                    except Exception as exc:
+                        flush_error = exc
+                    hub_io.signal.rendezvous(flush_error, context=f"Layer {ctx.layer_idx} GPU expert dW flush")
+                    gpus = offload.gpus_with_work(ctx.layer_idx, num_experts)
+                gi_rows = hub_io.read_rows(hub_io.io("grad_input"), offsets[rank], qlen, ctx.original_device)
+                gw_rows = hub_io.read_rows(hub_io.io("grad_weights"), offsets[rank], qlen, ctx.weights_device)
+                if gpus:
+                    gi_rows = offload.combine_rows(gi_rows, "dx", gpus, offsets[rank], qlen)
+                    gw_rows = offload.combine_rows(gw_rows, "da", gpus, offsets[rank], qlen)
+                grad_input = gi_rows.to(dtype=ctx.original_dtype).view(batch_size, seq_len, hidden_size)
+                # Match the NCCL path, which rounds routing-weight grads to BF16.
+                grad_weights = gw_rows.to(dtype=torch.bfloat16).view(ctx.weights_shape).to(dtype=ctx.weights_dtype)
+                dump_backward(ctx.layer_idx, rank, gi_rows, gw_rows)
+                if rank == 0:
+                    dump_dw(
+                        ctx.layer_idx,
+                        (ctx.wrapper.grad_gate_proj_buf, ctx.wrapper.grad_up_proj_buf, ctx.wrapper.grad_down_proj_buf),
+                        offload.plan(ctx.layer_idx, num_experts) if offload is not None else None,
+                    )
+            except Exception:
+                if rank == 0 and authoritative_grad_published:
+                    ctx.wrapper.release_authoritative_optimizer_grads()
+                raise
+
+        elif dist_on:
             gathered_go = _dist_gather_varlen_to_rank0(
                 grad_out_flat,
                 all_qlens=all_qlens,
