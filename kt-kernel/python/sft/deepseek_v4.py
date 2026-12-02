@@ -256,6 +256,16 @@ def _expected_cache_inventory(source: dict) -> dict:
     return result
 
 
+def read_native_non_expert_tensor(handle, key: str, root: Path, weight_map: dict, *, v41: bool) -> torch.Tensor:
+    """Read a non-expert weight and resolve its FP8 scale through the shard index."""
+    tensor = handle.get_tensor(key)
+    if tensor.dtype == torch.float8_e4m3fn:
+        scale_key = key.removesuffix(".weight") + ".scale"
+        with safe_open(root / weight_map[scale_key], framework="pt", device="cpu") as scales:
+            return dequantize_fp8_blocks(tensor, scales.get_tensor(scale_key), 32 if v41 else 128)
+    return tensor
+
+
 def _convert_non_expert_cache(source: dict, output: Path) -> dict:
     """Write only inside a private staging directory owned by the cache lock."""
     v41 = source["config"].get("model_type") == "deepseek_v41"
@@ -270,16 +280,10 @@ def _convert_non_expert_cache(source: dict, output: Path) -> dict:
                 if _cache_excludes(key, v41) or key.endswith(".scale"):
                     continue
                 target = canonical_non_expert_key(key, v41=v41)
-                tensor = handle.get_tensor(key)
-                if source["inventory"][key]["dtype"] in _FP8_DTYPES:
-                    scale_key = key.removesuffix(".weight") + ".scale"
-                    scale_shard = source["weight_map"][scale_key]
-                    with safe_open(
-                        root / scale_shard, framework="pt", device="cpu"
-                    ) as scales:
-                        tensor = dequantize_fp8_blocks(tensor, scales.get_tensor(scale_key), 32 if v41 else 128)
-                elif tensor.is_floating_point() and not torch.isfinite(tensor).all():
-                    raise KTArtifactError(f"non-finite source tensor: {key}")
+                tensor = read_native_non_expert_tensor(handle, key, root, source["weight_map"], v41=v41)
+                if source["inventory"][key]["dtype"] not in _FP8_DTYPES and tensor.is_floating_point():
+                    if not torch.isfinite(tensor).all():
+                        raise KTArtifactError(f"non-finite source tensor: {key}")
                 tensors[target] = tensor.contiguous()
         if not tensors:
             continue
