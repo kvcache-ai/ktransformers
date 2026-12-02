@@ -61,7 +61,7 @@ checkpoint_module = _stub_module(
     load_full_weight_layer=lambda *args, **kwargs: None,
     resolve_full_weight_checkpoint=lambda path: None,
 )
-_stub_module("dist_utils", _distributed_rank_world_size=lambda: (0, 1))
+importlib.import_module(f"{PACKAGE_NAME}.dist_utils")._distributed_rank_world_size = lambda: (0, 1)
 _stub_module(
     "weights",
     _clear_original_expert_weights=lambda *args, **kwargs: None,

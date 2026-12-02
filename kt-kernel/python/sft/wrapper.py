@@ -946,10 +946,11 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
         chunked_prefill_size = getattr(cfg, "kt_model_max_length", None)
         if chunked_prefill_size is None:
             chunked_prefill_size = getattr(model.config, "max_position_embeddings", 4096)
-        # Rank 0 receives the concatenation of every rank's local rows.  Model
-        # configs are homogeneous across ranks, so the sum of local maxima is
-        # the per-rank capacity multiplied by world size.
-        rank0_chunked_prefill_size = int(chunked_prefill_size) * distributed_world_size
+        # A replica processes at most ceil(total rows / world size), bounded
+        # by the local capacity. Only the rank-0 gather needs the global limit.
+        backend_capacity = int(chunked_prefill_size)
+        if replica_group is None:
+            backend_capacity *= distributed_world_size
 
         construct_error = None
         if owns_backend:
@@ -966,7 +967,7 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
                     **({"numa_nodes": numa_nodes} if numa_nodes is not None else {}),
                     threadpool_count=threadpool_count,
                     weight_path=kt_weight_path or "",
-                    chunked_prefill_size=rank0_chunked_prefill_size,
+                    chunked_prefill_size=backend_capacity,
                     method=kt_method,
                     mode="sft",
                     lora_rank=lora_rank,

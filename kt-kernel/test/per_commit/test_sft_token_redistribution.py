@@ -1,13 +1,69 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import sys
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from kt_kernel.sft.token_redistribution import ReplicatedMoEFunction, TokenRedistributionPlan
+from kt_kernel.sft.token_redistribution import ReplicatedMoEFunction, TokenRedistributionPlan, _exchange_columns
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=20, suite="default")
+
+
+@pytest.mark.parametrize(("redistribute", "capacity"), [(False, 4096), (True, 1024)])
+def test_backend_capacity_per_rank(monkeypatch, tmp_path, redistribute, capacity):
+    from kt_kernel.sft import KTConfig
+    from kt_kernel.sft import wrapper as wrapping
+
+    model = torch.nn.Module()
+    model.config = SimpleNamespace(
+        architectures=["DeepseekV4ForCausalLM"], hidden_size=256, n_routed_experts=4,
+        n_shared_experts=0, moe_intermediate_size=256, num_experts_per_tok=2,
+    )
+    model.model = torch.nn.Module()
+    layer = torch.nn.Module()
+    layer.mlp = torch.nn.Module()
+    layer.mlp.experts = torch.nn.ModuleList(torch.nn.Module() for _ in range(4))
+    model.model.layers = torch.nn.ModuleList([layer])
+    config = KTConfig(
+        kt_backend="MXFP4", kt_weight_path=str(tmp_path), kt_lora_rank=8, kt_force_fused_expert_lora=True,
+        kt_num_threads=4, kt_model_max_length=1024, kt_token_redistribution=redistribute,
+    )
+    backend = Mock()
+    monkeypatch.setattr(wrapping, "KTMoEWrapper", backend)
+    monkeypatch.setattr(wrapping, "KT_KERNEL_AVAILABLE", True)
+    monkeypatch.setattr(wrapping, "get_mxfp4_runtime", lambda: None)
+    monkeypatch.setattr(wrapping, "_distributed_rank_world_size", lambda: (0, 4))
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "new_group", lambda **kwargs: object())
+
+    def check_local_error(error, **kwargs):
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(wrapping, "_sync_rank0_wrap_error", check_local_error)
+    wrapping.wrap_moe_layers_with_kt_wrapper(model, config)
+    assert backend.call_args.kwargs["chunked_prefill_size"] == capacity
+
+
+@pytest.mark.parametrize("rows", [0, 1, 2])
+def test_mixed_columns_with_short_batches(rows):
+    columns = (
+        torch.arange(rows * 256, dtype=torch.bfloat16).reshape(rows, 256),
+        torch.arange(rows * 2, dtype=torch.int64).reshape(rows, 2) + 257,
+        torch.arange(rows * 2, dtype=torch.bfloat16).reshape(rows, 2) + 0.5,
+    )
+    result = _exchange_columns(lambda packed, group: packed, None, *columns)
+    for original, restored in zip(columns, result, strict=True):
+        torch.testing.assert_close(restored, original, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
@@ -33,7 +89,7 @@ def test_rejects_invalid_counts(counts):
 def _roundtrip(rank, path):
     dist.init_process_group("gloo", init_method=f"file://{path}", rank=rank, world_size=4)
     try:
-        for counts in ([40, 8, 8, 8], [0, 7, 1, 5], [0, 0, 0, 0], [2, 2, 2, 2]):
+        for counts in ([40, 8, 8, 8], [0, 7, 1, 5], [0, 0, 0, 0], [2, 2, 2, 2], [2, 0, 1, 0]):
             plan = TokenRedistributionPlan.from_counts(counts)
             source = torch.arange(counts[rank] * 2, dtype=torch.int64).reshape(-1, 2) + 1000 * rank
             dist.barrier()
@@ -45,6 +101,11 @@ def _roundtrip(rank, path):
             assert torch.equal(returned, 3 * source + 1)
             empty = torch.empty((counts[rank], 0))
             assert plan.to_workers(empty).shape == (plan.worker_counts[rank], 0)
+            scores = source.to(torch.bfloat16)
+            moved = _exchange_columns(plan.to_workers, None, scores, source, scores)
+            restored = _exchange_columns(plan.to_sources, None, *moved)
+            assert torch.equal(restored[1], source)
+            assert torch.equal(restored[2], scores)
         _check_replica_backward(rank)
     finally:
         dist.destroy_process_group()
@@ -83,3 +144,7 @@ def _check_replica_backward(rank):
         if rank == 0:
             assert torch.equal(grad, torch.tensor([0.5, 1.5]))
         x.grad = scores.grad = None
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))

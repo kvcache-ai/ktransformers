@@ -112,7 +112,9 @@ def _exchange_columns(exchange, group, *columns):
     buffers = [column.view(torch.uint8) for column in columns]
     packed = exchange(torch.cat(buffers, dim=1), group)
     return [
-        chunk.contiguous().view(column.dtype)
+        # A zero- or one-row slice can be contiguous with an unaligned byte
+        # stride or offset. Give each column its own naturally aligned storage.
+        chunk.clone(memory_format=torch.contiguous_format).view(column.dtype)
         for chunk, column in zip(packed.split([buffer.shape[1] for buffer in buffers], dim=1), columns)
     ]
 
