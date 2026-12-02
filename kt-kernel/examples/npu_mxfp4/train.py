@@ -17,7 +17,7 @@ from torch import nn
 from accelerate import init_empty_weights
 from safetensors import safe_open
 from transformers import PreTrainedTokenizerFast
-from kt_kernel.sft.deepseek_v4 import _cache_excludes, canonical_non_expert_key, dequantize_fp8_blocks
+from kt_kernel.sft.deepseek_v4 import _cache_excludes, canonical_non_expert_key, read_native_non_expert_tensor
 from kt_kernel.sft.npu_mxfp4 import NpuExpertStore, NpuRoutedExperts
 
 
@@ -27,15 +27,8 @@ def fence():
 
 
 def read_nonexpert(store, key, v41):
-    name = store.index[key]
-    path = store.root / name
-    with safe_open(path, framework="pt", device="cpu") as f:
-        v = f.get_tensor(key)
-    if v.dtype == torch.float8_e4m3fn:
-        s = key[: -len("weight")] + "scale"
-        with safe_open(path, framework="pt", device="cpu") as f:
-            v = dequantize_fp8_blocks(v, f.get_tensor(s), 32 if v41 else 128)
-    return v
+    with safe_open(store.root / store.index[key], framework="pt", device="cpu") as handle:
+        return read_native_non_expert_tensor(handle, key, store.root, store.index, v41=v41)
 
 
 class Rows(nn.Module):
