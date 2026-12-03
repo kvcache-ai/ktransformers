@@ -105,8 +105,8 @@ def train(args, dev, cg):
     kind = json.loads((archive / "config.json").read_text())["model_type"]
     v41 = kind == "deepseek_v41"
     if v41:
-        from kt_kernel.sft._configuration_deepseek_v41 import DeepseekV41Config as Config
-        from kt_kernel.sft._modeling_deepseek_v41 import (
+        from transformers.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41Config as Config
+        from transformers.models.deepseek_v41.modeling_deepseek_v41 import (
             DeepseekV41ForCausalLM as CausalLM,
             DeepseekV41GroupedLinear as GroupedLinear,
         )

@@ -2,7 +2,12 @@
 
 This example trains the DeepSeek V4-Flash or V4.1-Flash-1017 text backbone with two expert-parallel NPU ranks. Each rank owns half of the frozen routed experts and their LoRA weights. Attention runs on the NPU and the shared expert runs on the CPU. The example uses a bounded forward operand cache and transfers transposed backward weights in groups of up to 16 expert IDs. The host transpose uses SSE2 and OpenMP on Linux x86-64.
 
-Install KT-Kernel and the [KT Transformers V4 release source](https://github.com/kvcache-ai/transformers/tree/46da1fcfcf4c5d4ffbfd5c9a43d1d393a7ef513b) in the NPU environment. V4.1 uses the text model included in KT-Kernel. Its Apache-2.0 configuration and modeling files are adapted from [Michel Belleau's model contribution](https://github.com/huggingface/transformers/pull/48721) and the [KT text training backport](https://github.com/kvcache-ai/transformers/tree/85a62231652d4c40b7ab32ca6e0e8c5d8b1156e9). This entry point loads them explicitly. The standard KT and LLaMA-Factory entry points continue to select their usual expert backend.
+Install KT-Kernel in the NPU environment. For V4, use the [KT Transformers V4 release](https://github.com/kvcache-ai/transformers/tree/46da1fcfcf4c5d4ffbfd5c9a43d1d393a7ef513b). For V4.1, the example imports the text model and configuration from [KT Transformers #9](https://github.com/kvcache-ai/transformers/pull/9). The five-layer forward/backward test passed with the following revision.
+
+```sh
+python -m pip install "transformers @ git+https://github.com/kvcache-ai/transformers.git@85a62231652d4c40b7ab32ca6e0e8c5d8b1156e9"
+python -m pytest -q test_text_backbone.py  # from this directory
+```
 
 Supply the native checkpoint directory with its configuration, tokenizer, safetensors index and weights. For a repackaged V4 checkpoint, use `--config` to specify the matching canonical model configuration directory. Configure CANN, HCCL and the two allocated devices before launching. The example verifies a two-rank FP32 AllReduce before loading the checkpoint and uses the same communicator for training. The PR replay uses torch 2.10.0+cpu, torch-npu 2.10.0.post4, CANN 9.2.1, accelerate 1.10.1, safetensors 0.8.0 and NumPy 1.26.4.
 
