@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run with the V4 base Transformers dependency used by this example."""
+"""Check V4.1 training with the KT Transformers revision in the example README."""
 
 import copy
 
 import torch
 
-from kt_kernel.sft._configuration_deepseek_v41 import DeepseekV41Config
-from kt_kernel.sft._modeling_deepseek_v41 import DeepseekV41ForCausalLM
+from transformers.models.deepseek_v41.configuration_deepseek_v41 import DeepseekV41Config
+from transformers.models.deepseek_v41.modeling_deepseek_v41 import DeepseekV41ForCausalLM
 
 
 def test_checkpointed_shared_kv_gradients():
