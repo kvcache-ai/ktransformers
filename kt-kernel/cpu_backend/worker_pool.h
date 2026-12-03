@@ -14,6 +14,7 @@
 #include <numa.h>
 
 #include <atomic>
+#include <barrier>
 #include <condition_variable>
 #include <cstdio>
 #include <functional>
@@ -21,8 +22,6 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-
-#include "barrier_compat.h"
 
 // #define PROFILE_BALANCE
 
@@ -52,6 +51,7 @@ inline void set_to_numa(int this_numa) {
 }
 
 inline void set_memory_to_numa(int this_numa) {
+  // printf("Set memory to NUMA %d\n", this_numa);
 #if defined(KT_ARM_SFT)
   if (has_interleave_policy()) return;
 #endif
@@ -137,7 +137,7 @@ class NumaJobDistributor {
   void init(std::vector<int> numa_ids);
   void init(std::vector<int> numa_ids, std::vector<int> thread_count);
 
-  std::unique_ptr<kt::Barrier> ready_bar;
+  std::unique_ptr<std::barrier<>> ready_bar;
 
   int numa_count;
   std::vector<int> numa_ids;

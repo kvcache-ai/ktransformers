@@ -29,6 +29,25 @@ def test_fp8_decode_partial_blocks():
         dequantize_fp8_blocks(weight, scale[:1])
 
 
+@pytest.mark.parametrize(
+    ("native", "v4", "v41"),
+    [
+        ("attn.indexer.wk", "self_attn.indexer.wk", "self_attn.indexer.k_proj"),
+        ("attn.indexer.wq_b", "self_attn.compressor.indexer.q_b_proj", "self_attn.indexer.q_b_proj"),
+        (
+            "attn.indexer.weights_proj",
+            "self_attn.compressor.indexer.scorer.weights_proj",
+            "self_attn.indexer.weights_proj",
+        ),
+        ("engram.wkv", "engram.kv_proj", "engram.wkv"),
+    ],
+)
+def test_model_specific_key_mapping(native, v4, v41):
+    key = f"layers.0.{native}.weight"
+    assert canonical_non_expert_key(key) == f"model.layers.0.{v4}.weight"
+    assert canonical_non_expert_key(key, v41=True) == f"model.layers.0.{v41}.weight"
+
+
 def test_native_key_mapping():
     assert canonical_non_expert_key("layers.2.attn.indexer.compressor.wkv.weight") == (
         "model.layers.2.self_attn.compressor.indexer.kv_proj.weight"

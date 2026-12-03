@@ -40,7 +40,7 @@ _FP8_DTYPES = {"F8_E4M3", "F8_E4M3FN"}
 
 
 def canonical_non_expert_key(key: str, *, v41: bool = False) -> str:
-    """Map the native April checkpoint to Transformers' V4 module names."""
+    """Map native checkpoint keys to the V4 or V4.1 text model."""
     if key.startswith("mtp.") or ".experts." in key:
         raise KTArtifactError(f"not a non-expert base-model tensor: {key}")
     heads = {
@@ -58,13 +58,15 @@ def canonical_non_expert_key(key: str, *, v41: bool = False) -> str:
     key = "model." + key
     if v41:
         key = key.replace(".attn.indexer.wk.", ".attn.indexer.k_proj.")
-        key = key.replace(".attn.indexer.wq_b.", ".attn.indexer.q_b_proj.")
+    else:
+        key = key.replace(".indexer.compressor.", ".compressor.indexer.")
+        key = key.replace(".indexer.weights_proj.", ".compressor.indexer.scorer.weights_proj.")
+        key = key.replace(".indexer.wq_b.", ".compressor.indexer.q_b_proj.")
+    if not v41 or ".engram." not in key:
+        key = key.replace(".wkv.", ".kv_proj.")
     replacements = (
         (".attn.", ".self_attn."),
         (".ffn.", ".mlp."),
-        (".indexer.compressor.", ".compressor.indexer."),
-        (".indexer.weights_proj.", ".compressor.indexer.scorer.weights_proj."),
-        (".indexer.wq_b.", ".compressor.indexer.q_b_proj."),
         (".attn_norm.", ".input_layernorm."),
         (".ffn_norm.", ".post_attention_layernorm."),
         (".attn_sink", ".sinks"),
@@ -72,7 +74,6 @@ def canonical_non_expert_key(key: str, *, v41: bool = False) -> str:
         (".norm.", ".kv_norm."),
         (".wq_a.", ".q_a_proj."),
         (".wq_b.", ".q_b_proj."),
-        (".wkv.", ".kv_proj."),
         (".wgate.", ".gate_proj."),
         (".wo_a.", ".o_a_proj."),
         (".wo_b.", ".o_b_proj."),
@@ -83,8 +84,6 @@ def canonical_non_expert_key(key: str, *, v41: bool = False) -> str:
         (".ape", ".position_bias"),
     )
     for old, new in replacements:
-        if v41 and (old.startswith(".indexer.") or (old == ".wkv." and ".engram." in key)):
-            continue
         key = key.replace(old, new)
     for native, target in (("hc_attn", "attn_hc"), ("hc_ffn", "ffn_hc")):
         for suffix in ("fn", "base", "scale"):
