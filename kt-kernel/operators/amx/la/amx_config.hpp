@@ -70,18 +70,10 @@ static ALWAYS_INLINE __m512i _mm512_permutex2var_epi8_emulated(__m512i a, __m512
 #ifndef HAVE_AMX
 #define HAVE_AMX
 #endif
-#if defined(KT_ARM_SFT)
-#include "operators/arm/simd_compat.hpp"
-#else
 #include <emmintrin.h>
-#endif
 #include <stdlib.h>
 #include <sys/syscall.h>
-#if defined(KT_ARM_SFT)
-#include "operators/arm/simd_compat.hpp"
-#else
 #include <tmmintrin.h>
-#endif
 #include <unistd.h>
 
 #include <array>
