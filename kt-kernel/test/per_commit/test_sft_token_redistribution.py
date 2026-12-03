@@ -131,7 +131,9 @@ def _check_replica_backward(rank):
         release_authoritative_optimizer_grads=lambda: None,
         validate_authoritative_optimizer_grad_state=lambda: "closed",
     )
-    layer = SimpleNamespace(_kt_replica_group=dist.group.WORLD, wrapper=backend, update_lora_pointers=lambda: None)
+    layer = SimpleNamespace(
+        layer_idx=3, _kt_replica_group=dist.group.WORLD, wrapper=backend, update_lora_pointers=lambda: None
+    )
     counts = [8, 0, 0, 0]
     x = torch.zeros((1, counts[rank], 2), dtype=torch.bfloat16, requires_grad=True)
     scores = torch.ones((counts[rank], 1), requires_grad=True)
@@ -144,6 +146,28 @@ def _check_replica_backward(rank):
         if rank == 0:
             assert torch.equal(grad, torch.tensor([0.5, 1.5]))
         x.grad = scores.grad = None
+
+    # Fail one worker after all replicas have retained a checkpoint output.
+    from test_sft_checkpoint_reuse import _CacheStateHarness
+
+    cache = _CacheStateHarness()
+    backend.validate_checkpoint_cache_empty = cache.validate_checkpoint_cache_empty
+    backend.cache_checkpoint_output = cache.cache_checkpoint_output
+    backend.poison_checkpoint_output = cache.poison_checkpoint_output
+    backend.clear_checkpoint_output = Mock(wraps=cache.clear_checkpoint_output)
+    backend.release_authoritative_optimizer_grads = Mock()
+    if rank == 1:
+        backend.backward = Mock(side_effect=RuntimeError("injected backward failure"))
+    y = ReplicatedMoEFunction.apply(x, scores.long(), scores, None, layer, counts, "cache_first_forward", True)
+    assert cache.get_checkpoint_output(2).shape == (2, 2)
+    with pytest.raises(RuntimeError, match="on rank 1: RuntimeError: injected backward failure"):
+        y.sum().backward()
+    backend.clear_checkpoint_output.assert_called_once_with()
+    backend.release_authoritative_optimizer_grads.assert_called_once_with()
+    assert cache._checkpoint_output_cpu is None
+    assert cache._checkpoint_output_qlen == 0
+    with pytest.raises(RuntimeError, match="poisoned.*injected backward failure"):
+        cache.get_checkpoint_output(2)
 
 
 if __name__ == "__main__":

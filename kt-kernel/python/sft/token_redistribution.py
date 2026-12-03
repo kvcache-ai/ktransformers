@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Redistribute token rows among ranks with replicated CPU experts."""
 
+import logging
 from dataclasses import dataclass
 from typing import Sequence
 
 import torch
 import torch.distributed as dist
 
-from .autograd import _sync_any_rank_exception
+from .autograd import _clear_checkpoint_cache, _poison_checkpoint_cache, _sync_any_rank_exception
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -135,6 +138,18 @@ def _flat_grads(entries):
     return torch.cat([entry.grad_view.flatten().float() for entry in entries])
 
 
+def _sync_replica_error(error, layer, context, retained_cache):
+    try:
+        _sync_any_rank_exception(
+            error, device=torch.device("cpu"), context=f"Layer {layer.layer_idx} {context}",
+            group=layer._kt_replica_group,
+        )
+    except Exception as exc:
+        if retained_cache:
+            _poison_checkpoint_cache(layer.wrapper, exc)
+        raise
+
+
 class ReplicatedMoEFunction(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden, ids, scores, lora_ref, layer, counts, checkpoint_action, save_for_backward):
@@ -142,13 +157,14 @@ class ReplicatedMoEFunction(torch.autograd.Function):
         rank = dist.get_rank(group)
         plan = TokenRedistributionPlan.from_counts(counts)
         worker_rows = plan.worker_counts[rank]
+        ctx.retained_cache = checkpoint_action in ("cache_first_forward", "reuse_recompute")
         error = None
         try:
             if checkpoint_action != "reuse_recompute":
                 _replica_lora_params(layer, group)
         except Exception as exc:
             error = exc
-        _sync_any_rank_exception(error, device=torch.device("cpu"), context="Refreshing KT replicas", group=group)
+        _sync_replica_error(error, layer, "KT replica weight refresh", ctx.retained_cache)
 
         if checkpoint_action != "reuse_recompute":
             inputs = _exchange_columns(
@@ -167,7 +183,7 @@ class ReplicatedMoEFunction(torch.autograd.Function):
                     backend.cache_checkpoint_output(output, worker_rows)
         except Exception as exc:
             error = exc
-        _sync_any_rank_exception(error, device=torch.device("cpu"), context="KT replica forward", group=group)
+        _sync_replica_error(error, layer, "KT replica forward", ctx.retained_cache)
 
         ctx.plan, ctx.layer = plan, layer
         ctx.score_shape, ctx.score_dtype, ctx.score_device = scores.shape, scores.dtype, scores.device
@@ -179,13 +195,12 @@ class ReplicatedMoEFunction(torch.autograd.Function):
         layer, plan = ctx.layer, ctx.plan
         group, backend = layer._kt_replica_group, layer.wrapper
         rank = dist.get_rank(group)
-        cpu = torch.device("cpu")
         error = None
         try:
             _ = ctx.saved_tensors
         except Exception as exc:
             error = exc
-        _sync_any_rank_exception(error, device=cpu, context="KT replica checkpoint recompute", group=group)
+        _sync_replica_error(error, layer, "KT replica checkpoint recompute", ctx.retained_cache)
         grad = plan.to_workers(grad_output.detach().flatten(0, 1).cpu(), group)
 
         entries = backend.authoritative_optimizer_grads
@@ -206,11 +221,17 @@ class ReplicatedMoEFunction(torch.autograd.Function):
                 if rank == 0:
                     backend._prepare_authoritative_optimizer_grad_write(1.0)
                     backend._publish_authoritative_optimizer_grads()
-            backend.clear_checkpoint_output()
         except Exception as exc:
             error = exc
+        finally:
+            try:
+                _clear_checkpoint_cache(backend)
+            except Exception as clear_exc:
+                if error is None:
+                    error = clear_exc
+                _poison_checkpoint_cache(backend, error)
         try:
-            _sync_any_rank_exception(error, device=cpu, context="KT replica backward", group=group)
+            _sync_replica_error(error, layer, "KT replica backward", ctx.retained_cache)
             gradients = _flat_grads(entries)
             dist.reduce(gradients, dst=0, group=group)
             if rank == 0:
@@ -220,7 +241,10 @@ class ReplicatedMoEFunction(torch.autograd.Function):
                     entry.grad_view.copy_(chunk.view_as(entry.grad_view))
             dx, ds = _exchange_columns(plan.to_sources, group, dx, ds.bfloat16())
         except Exception:
-            backend.release_authoritative_optimizer_grads()
+            try:
+                backend.release_authoritative_optimizer_grads()
+            except Exception:
+                logger.exception("Layer %s failed to release replica optimizer gradients", layer.layer_idx)
             raise
         if rank != 0:
             backend.release_authoritative_optimizer_grads()

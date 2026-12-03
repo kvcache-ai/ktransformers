@@ -163,7 +163,7 @@ def _sync_rank0_wrap_error(
     world_size: int,
     replica_group=None,
 ) -> None:
-    """Make a rank-0-only wrapping stage fail coherently on every rank."""
+    """Propagate wrapping failures from rank 0 or, with replicas, from any rank."""
     if world_size <= 1:
         if error is not None:
             raise error
@@ -309,7 +309,8 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
 
     Loads expert weights into the C++ KT kernel. No LoRA initialization ---
     LoRA is handled by PEFT and later adapted via kt_adapt_peft_lora().
-    Rank 0 owns the optimizer. Opt-in MXFP4 replicas also load the frozen weights.
+    By default, only rank 0 initializes the KT kernel and loads weights.
+    With token redistribution, each replica loads the frozen weights and rank 0 owns the optimizer.
     """
     if not KT_KERNEL_AVAILABLE:
         raise KTAMXNotAvailableError("kt_kernel not found. Please install kt_kernel to enable KT MoE support.")
@@ -949,12 +950,16 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
         chunked_prefill_size = getattr(cfg, "kt_model_max_length", None)
         if chunked_prefill_size is None:
             chunked_prefill_size = getattr(model.config, "max_position_embeddings", 4096)
-        # A replica processes at most ceil(total rows / world size), bounded
-        # by the local capacity. Only the rank-0 gather needs the global limit.
+        # Each replica processes at most ceil(total rows / world size), bounded by the local capacity.
         backend_capacity = int(chunked_prefill_size)
         if replica_group is None:
+            # Rank 0 receives the concatenation of every rank's local rows.  Model
+            # configs are homogeneous across ranks, so the sum of local maxima is
+            # the per-rank capacity multiplied by world size.
             backend_capacity *= distributed_world_size
 
+        # Only rank 0 creates KTMoEWrapper and loads weights by default.
+        # With token redistribution, each rank needs its own backend.
         construct_error = None
         if owns_backend:
             try:
