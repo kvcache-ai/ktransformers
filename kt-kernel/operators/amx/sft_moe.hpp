@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "../../cpu_backend/worker_pool.h"
+#include "../lora_output.hpp"
 #include "../sft_profile.hpp"
 #include "bf16-moe.hpp"
 #include "fp4-moe.hpp"
@@ -4772,7 +4773,7 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
 
           // Step 2: output += scale * (intermediate @ lora_B_transposed)
           // Using optimized kernel with pre-transposed weight layout [rank][inter_size]
-          avx::lora_fp32_bf16_fused_add_transposed(
+          kt::lora_fp32_bf16_fused_add_transposed(
               local_intermediate,             // intermediate [local_num_tokens, rank]
               expert_lora_b_t,                // lora_B transposed [rank, inter_size]
               output + t_start * inter_size,  // output [local_num_tokens, inter_size]
@@ -4841,7 +4842,7 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
 
           // Step 2: output += scale * (intermediate @ lora_B_transposed)
           // Using optimized kernel with pre-transposed weight layout [rank][hidden]
-          avx::lora_fp32_bf16_fused_add_transposed(local_intermediate,         // intermediate [local_num_tokens, rank]
+          kt::lora_fp32_bf16_fused_add_transposed(local_intermediate,         // intermediate [local_num_tokens, rank]
                                                    expert_lora_b_t,            // lora_B transposed [rank, hidden]
                                                    output + t_start * hidden,  // output [local_num_tokens, hidden]
                                                    local_num_tokens, rank, hidden, scale);
@@ -6549,7 +6550,7 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
           }
 
           memset(grad_out, 0, static_cast<size_t>(local_tokens) * hidden * sizeof(ggml_bf16_t));
-          avx::lora_fp32_bf16_fused_add_transposed(gb, effective_lora_a, grad_out, local_tokens, lora_rank_, hidden,
+          kt::lora_fp32_bf16_fused_add_transposed(gb, effective_lora_a, grad_out, local_tokens, lora_rank_, hidden,
                                                    1.0f);
         });
       }
