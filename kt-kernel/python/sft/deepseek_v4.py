@@ -40,7 +40,7 @@ _FP8_DTYPES = {"F8_E4M3", "F8_E4M3FN"}
 
 
 def canonical_non_expert_key(key: str, *, v41: bool = False) -> str:
-    """Map native checkpoint keys to the V4 or V4.1 text model."""
+    """Map the native April V4 or V4.1 checkpoint to Transformers' module names."""
     if key.startswith("mtp.") or ".experts." in key:
         raise KTArtifactError(f"not a non-expert base-model tensor: {key}")
     heads = {
@@ -92,7 +92,7 @@ def canonical_non_expert_key(key: str, *, v41: bool = False) -> str:
 
 
 def dequantize_fp8_blocks(weight: torch.Tensor, scale: torch.Tensor, block_size: int = 128) -> torch.Tensor:
-    """Decode square E4M3 blocks; UE8M0 stores the multiplier, not its inverse."""
+    """Decode E4M3 blocks (128x128 for V4, 32x32 for V4.1). UE8M0 stores the multiplier, not its inverse."""
     if weight.dtype != torch.float8_e4m3fn or scale.dtype != torch.float8_e8m0fnu:
         raise KTArtifactError("expected E4M3 weights and UE8M0 scales")
     if weight.ndim != 2 or tuple(scale.shape) != tuple(math.ceil(d / block_size) for d in weight.shape):
