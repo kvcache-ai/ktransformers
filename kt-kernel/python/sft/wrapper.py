@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 
 from .arch import (
@@ -169,6 +168,8 @@ def _sync_rank0_wrap_error(
         if error is not None:
             raise error
         return
+
+    import torch.distributed as dist
 
     if not dist.is_initialized():
         if error is not None:
@@ -582,6 +583,8 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
     cpu_threads = getattr(cfg, "kt_num_threads", 1)
     numa_nodes = None
     if getattr(cfg, "kt_token_redistribution", False) and distributed_world_size > 1:
+        import torch.distributed as dist
+
         if expert_weight_format != "mxfp4" or threadpool_count != 1:
             raise KTAMXConfigError("KT token redistribution requires MXFP4 SFT with CPU TP1")
         if not dist.is_initialized() or cpu_threads < distributed_world_size or cpu_threads % distributed_world_size:
