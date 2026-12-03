@@ -24,7 +24,6 @@ from .arch import (
 )
 from .layer import KTMoELayerWrapper, KTRoutedExpertsWrapper
 from .lora import LoRAExperts
-from .autograd import _sync_any_rank_exception
 from .base import _supports_authoritative_optimizer_grads
 from .backend import (
     FP8_BACKEND,
@@ -177,6 +176,8 @@ def _sync_rank0_wrap_error(
         return
 
     if replica_group is not None:
+        from .autograd import _sync_any_rank_exception
+
         _sync_any_rank_exception(error, device=torch.device("cpu"), context=context, group=replica_group)
         return
     payload = [
@@ -309,7 +310,7 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
 
     Loads expert weights into the C++ KT kernel. No LoRA initialization ---
     LoRA is handled by PEFT and later adapted via kt_adapt_peft_lora().
-    By default, only rank 0 initializes the KT kernel and loads weights.
+    Only rank 0 initializes KT kernel and loads weights.
     With token redistribution, each replica loads the frozen weights and rank 0 owns the optimizer.
     """
     if not KT_KERNEL_AVAILABLE:
@@ -950,16 +951,16 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
         chunked_prefill_size = getattr(cfg, "kt_model_max_length", None)
         if chunked_prefill_size is None:
             chunked_prefill_size = getattr(model.config, "max_position_embeddings", 4096)
-        # Each replica processes at most ceil(total rows / world size), bounded by the local capacity.
+        # Rank 0 receives the concatenation of every rank's local rows.  Model
+        # configs are homogeneous across ranks, so the sum of local maxima is
+        # the per-rank capacity multiplied by world size.
+        # With redistribution, each replica needs only the local capacity.
         backend_capacity = int(chunked_prefill_size)
         if replica_group is None:
-            # Rank 0 receives the concatenation of every rank's local rows.  Model
-            # configs are homogeneous across ranks, so the sum of local maxima is
-            # the per-rank capacity multiplied by world size.
             backend_capacity *= distributed_world_size
 
-        # Only rank 0 creates KTMoEWrapper and loads weights by default.
-        # With token redistribution, each rank needs its own backend.
+        # Only rank 0 creates KTMoEWrapper and loads weights
+        # unless token redistribution is enabled, in which case each rank creates one.
         construct_error = None
         if owns_backend:
             try:
