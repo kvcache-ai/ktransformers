@@ -293,6 +293,10 @@ bool llamafile_sgemm_impl(long m, long n, long k, const void* A, long lda, const
             if (task != GGML_TASK_TYPE_COMPUTE)
                 return true;
 
+            // MXFP4 is an upstream GGML type, but llamafile has no native
+            // tinyBLAS tile for it yet.  Use the GGML vec-dot implementation
+            // (NEON accelerated on AArch64) so LLAMAFILE MoE can consume
+            // MXFP4 GGUF weights instead of rejecting them at first token.
             const block_mxfp4* a = static_cast<const block_mxfp4*>(A);
             const block_q8_0* b = static_cast<const block_q8_0*>(B);
             const long jobs = m * n;
@@ -301,6 +305,7 @@ bool llamafile_sgemm_impl(long m, long n, long k, const void* A, long lda, const
                 const long j = job / m;
                 float value = 0.0f;
 #if defined(__AVX2__) && defined(__F16C__)
+                // On AVX2/F16C builds, use the specialized MXFP4 dot product instead.
                 value = dot_mxfp4_q8_0_avx2(k, a + i * lda, b + j * ldb);
 #else
                 ggml_vec_dot_mxfp4_q8_0(
