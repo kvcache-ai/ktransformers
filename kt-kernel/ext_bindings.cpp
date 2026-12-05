@@ -264,6 +264,15 @@ class MOEBindings {
                                                             intptr_t output) {
       return cpuinfer_interface(moe, qlen, k, expert_ids, weights, input, output, false);
     }
+    // C entry point for a caller outside this module that owns its buffers and its thread (a mailbox server):
+    // runs one forward on the calling thread and returns once `output` is written. No task queue, no copies.
+    static void direct(void* moe, int* qlen, int k, const int64_t* expert_ids, const float* weights, const void* input,
+                       void* output) {
+      static_cast<TP_MOE<T>*>(moe)->forward(qlen, k, expert_ids, weights, input, output, false);
+    }
+    static std::pair<intptr_t, intptr_t> direct_entry(std::shared_ptr<TP_MOE<T>> moe) {
+      return std::make_pair((intptr_t)&direct, (intptr_t)moe.get());
+    }
   };
 };
 
@@ -482,6 +491,10 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
       .def("forward_task",
            py::overload_cast<std::shared_ptr<MoeClass>, intptr_t, int, intptr_t, intptr_t, intptr_t, intptr_t, bool>(
                &MoeBindings::ForwardBindings::cpuinfer_interface))
+      .def("forward_entry", &MoeBindings::ForwardBindings::direct_entry,
+           "(function pointer, object pointer) of a C entry point void(void* moe, int* qlen, int k, const int64_t* "
+           "expert_ids, const float* weights, const void* input, void* output) that runs one forward on the calling "
+           "thread. The MoE object must outlive every call.")
       .def("warm_up", &MoeClass::warm_up)
       .def("load_weights", &MoeClass::load_weights)
       .def("forward", &MoeClass::forward_binding);
