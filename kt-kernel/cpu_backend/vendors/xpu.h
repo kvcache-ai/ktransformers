@@ -12,8 +12,8 @@
 // includes so that cpuinfer.h and ext_bindings.cpp keep compiling with the
 // plain host compiler.
 //
-// Semantics, environment knobs (KT_XPU_BRIDGE, KT_XPU_BRIDGE_EVENTS) and the
-// differences from CUDA are documented at the top of xpu_stream_bridge.cpp.
+// Semantics, environment knobs (KT_XPU_BRIDGE, KT_XPU_BRIDGE_EVENTS; KT_HANDOFF_SPIN_US is shared with task_queue.cpp,
+// see spin_wait.h) and the differences from CUDA are documented at the top of xpu_stream_bridge.cpp.
 // ============================================================================
 
 #include <functional>

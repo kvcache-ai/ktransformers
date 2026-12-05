@@ -772,6 +772,7 @@ python -c "import kt_kernel; print(kt_kernel.kt_kernel_ext.gpu_backend)"   # pri
 |----------|--------|-------------|
 | `KT_XPU_BRIDGE` | `l0` (default), `host_task` | Stream bridge mode: `l0` orders CPU work with Level Zero events (~12 µs per edge); `host_task` uses SYCL host tasks (slower; also selected automatically while an XPU graph is being recorded) |
 | `KT_XPU_BRIDGE_EVENTS` | integer >= 2 (default `1024`) | Level Zero event ring size per queue (`l0` mode) |
+| `KT_HANDOFF_SPIN_US` | integer microseconds, `0`-`1000000` (default `0` = off) | Applies to every backend, not only XPU: how long the TaskQueue thread, callers of `sync` and (XPU `l0`) the bridge worker poll before sleeping. `2000` avoids a deep idle-state exit per MoE layer on each of those threads on many-core Xeons (measured on 2x Xeon 6980P + Arc Pro B60: 30-43 ms -> 24-27 ms per token). Must be set before the first `CPUInfer` is created; later changes are not re-read. The polling threads are not pinned, so leave two logical CPUs free beyond `--kt-cpuinfer`. |
 
 If the extension was built without `CPUINFER_USE_XPU=1`, `kt_kernel` still works with `xpu` tensors but falls back to
 synchronous submission and logs a one-time warning asking you to rebuild.

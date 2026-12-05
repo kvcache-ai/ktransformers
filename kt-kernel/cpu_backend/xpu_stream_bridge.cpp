@@ -57,6 +57,12 @@
 //                         (default 1024, minimum 2).
 // Both are read lazily on first use; shutdown() forgets them so tests can switch
 // modes in-process.
+// One more variable is shared with task_queue.cpp and is NOT forgotten by shutdown() (it is read
+// once per process, when the first TaskQueue thread starts):
+//   KT_HANDOFF_SPIN_US    microseconds a hand-off thread polls before it blocks (default 0 =
+//                         block at once). All modes: the TaskQueue thread and TaskQueue::sync.
+//                         l0 mode additionally: this worker's wait for its next item and for
+//                         a queue event. See spin_wait.h for why this matters at decode.
 //
 // Lifetime: shutdown() excludes in-flight launch_* calls on the queue it tears down (submit_mu_)
 // and makes later ones fail with "worker is shutting down" rather than touch freed events.
@@ -70,6 +76,7 @@
 #include <level_zero/ze_api.h>
 #include <pthread.h>
 
+#include <atomic>
 #include <cerrno>
 #include <condition_variable>
 #include <cstdint>
@@ -92,6 +99,7 @@
 #include <utility>
 #include <vector>
 
+#include "spin_wait.h"
 #include "vendors/xpu.h"
 
 namespace kt::xpu {
@@ -257,10 +265,17 @@ class Worker {
   std::vector<Slot> slots_;
   uint32_t next_slot_ = 0;
 
+  // Waits for a queue event, polling its status first (KT_HANDOFF_SPIN_US) so that a short GPU
+  // phase does not park the worker in the driver.
+  static void wait_gpu(sycl::event& event);
+
   std::mutex mu_;  // guards items_ and stop_
   std::condition_variable cv_;
   std::deque<Item> items_;
   bool stop_ = false;
+  // Lock-free mirrors of "items_ is not empty" / stop_ for the worker's poll before it parks.
+  std::atomic<uint32_t> queued_{0};
+  std::atomic<bool> stopping_{false};
   std::thread thread_;
 };
 
@@ -299,12 +314,18 @@ void Worker::run() {
   for (;;) {
     Item item;
     {
+      // Poll before parking: the next edge of the same layer, or of the next layer, is usually
+      // pushed within a few hundred microseconds (see spin_wait.h).
+      kt::spin_until(
+          [this] { return queued_.load(std::memory_order_acquire) != 0 || stopping_.load(std::memory_order_acquire); },
+          kt::handoff_spin_ns());
       std::unique_lock<std::mutex> lock(mu_);
       cv_.wait(lock, [this] { return stop_ || !items_.empty(); });
       // stop_ requested and nothing left: every pending sync event has been signalled.
       if (items_.empty()) return;
       item = std::move(items_.front());
       items_.pop_front();
+      queued_.fetch_sub(1, std::memory_order_release);
     }
     if (item.reached) {
       item.reached->set_value();
@@ -317,7 +338,7 @@ void Worker::run() {
         // is released by the signal at the end either way, and skipping the drain would let the
         // work behind the barrier read buffers whose CPU tasks never completed.
         try {
-          item.gpu_ready->wait();
+          wait_gpu(*item.gpu_ready);
         } catch (const sycl::exception& e) {
           record_error(std::string("waiting for the queue before drain(): ") + e.what());
         }
@@ -333,7 +354,7 @@ void Worker::run() {
     } else {
       bool ready = false;
       try {
-        if (item.gpu_ready) item.gpu_ready->wait();
+        if (item.gpu_ready) wait_gpu(*item.gpu_ready);
         ready = true;
       } catch (const sycl::exception& e) {
         record_error(std::string("waiting for the queue before a host function: ") + e.what());
@@ -350,6 +371,22 @@ void Worker::run() {
   }
 }
 
+void Worker::wait_gpu(sycl::event& event) {
+  const uint64_t budget_ns = kt::handoff_spin_ns();
+  if (budget_ns != 0) {
+    // One status query per 32 pauses: the query is a runtime call (and on the legacy Level Zero
+    // adapter takes the queue lock the submitting thread needs), so do not hammer it.
+    kt::spin_until(
+        [&event] {
+          return event.get_info<sycl::info::event::command_execution_status>() ==
+                 sycl::info::event_command_status::complete;
+        },
+        budget_ns, 32);
+  }
+  // Always wait(): on a complete event it returns at once, and it is what reports a failed command.
+  event.wait();
+}
+
 void Worker::throw_if_dead() {
   if (dead_) {
     throw std::runtime_error(std::string(kErrPrefix) + "worker is shutting down (shutdown() raced with launch_*)");
@@ -363,6 +400,7 @@ void Worker::push(Item item) {
       throw std::runtime_error(std::string(kErrPrefix) + "worker is shutting down (shutdown() raced with launch_*)");
     }
     items_.push_back(std::move(item));
+    queued_.fetch_add(1, std::memory_order_release);
   }
   cv_.notify_one();
 }
@@ -448,6 +486,7 @@ void Worker::stop_and_join() {
     std::lock_guard<std::mutex> lock(mu_);
     stop_ = true;
   }
+  stopping_.store(true, std::memory_order_release);
   cv_.notify_all();
   if (thread_.joinable()) thread_.join();
 }
