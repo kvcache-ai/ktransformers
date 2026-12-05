@@ -161,6 +161,97 @@ struct GemmKernelAVX2BF16 {
 // C[m,n] = sum_k A[m,k] * B[n,k]
 // ============================================================================
 
+// ============================================================================
+// Register-blocked micro-kernel (MR rows of A x NR rows of B)
+//
+// Two changes vs. the plain dot-product loop below:
+//   1. BF16->FP32 via one 256-bit load + two vpunpck{l,h}wd, giving 16 floats
+//      for 3 uops instead of 2x(vmovdqu + vpmovzxwd + vpslld) = 6 uops.
+//      unpack{lo,hi}_epi16(0, v) yields (v_i << 16), which *is* bf16->fp32.
+//      The lane order is permuted, but A and B get the same permutation and the
+//      accumulator is horizontally summed, so the dot product is unchanged.
+//   2. Each converted value is reused NR (for A) or MR (for B) times, so the
+//      conversion cost is amortised instead of paid per (m, n) pair.
+//
+// Register budget (AVX2 has 16 ymm): MR*NR accumulators + MR+NR raw loads.
+// The lo and hi halves accumulate into the *same* accumulator (the result is
+// horizontally summed anyway), which halves the accumulator count.
+// MR=4, NR=2 measured fastest on Zen5; MR=4,NR=3 spills and is ~1.8x slower.
+// ============================================================================
+template <int MR, int NR>
+static inline void gemm_bf16_micro(int k, const ggml_bf16_t* A, size_t lda, const ggml_bf16_t* B, size_t ldb, float* C,
+                                   size_t ldc) {
+  __m256 acc[MR][NR];
+  for (int x = 0; x < MR; x++)
+    for (int y = 0; y < NR; y++) acc[x][y] = _mm256_setzero_ps();
+
+  const __m256i z = _mm256_setzero_si256();
+  int ki = 0;
+  for (; ki + 16 <= k; ki += 16) {
+    __m256i ar[MR], br[NR];
+    for (int x = 0; x < MR; x++) ar[x] = _mm256_loadu_si256((const __m256i*)(A + x * lda + ki));
+    for (int y = 0; y < NR; y++) br[y] = _mm256_loadu_si256((const __m256i*)(B + y * ldb + ki));
+    {
+      __m256 av[MR], bv[NR];
+      for (int x = 0; x < MR; x++) av[x] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(z, ar[x]));
+      for (int y = 0; y < NR; y++) bv[y] = _mm256_castsi256_ps(_mm256_unpacklo_epi16(z, br[y]));
+      for (int x = 0; x < MR; x++)
+        for (int y = 0; y < NR; y++) acc[x][y] = _mm256_fmadd_ps(av[x], bv[y], acc[x][y]);
+    }
+    {
+      __m256 av[MR], bv[NR];
+      for (int x = 0; x < MR; x++) av[x] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(z, ar[x]));
+      for (int y = 0; y < NR; y++) bv[y] = _mm256_castsi256_ps(_mm256_unpackhi_epi16(z, br[y]));
+      for (int x = 0; x < MR; x++)
+        for (int y = 0; y < NR; y++) acc[x][y] = _mm256_fmadd_ps(av[x], bv[y], acc[x][y]);
+    }
+  }
+
+  for (int x = 0; x < MR; x++)
+    for (int y = 0; y < NR; y++) {
+      float sum = hsum_avx2(acc[x][y]);
+      for (int t = ki; t < k; t++) sum += GGML_BF16_TO_FP32(A[x * lda + t]) * GGML_BF16_TO_FP32(B[y * ldb + t]);
+      C[x * ldc + y] = sum;
+    }
+}
+
+// Blocked path for m >= GEMM_BF16_TILE_MIN_M.
+// n is the outer loop so each pair of B rows is streamed once and reused by the
+// whole A block, matching the original (ni-outer) memory access order.
+static inline void gemm_bf16_blocked(int m, int k, const ggml_bf16_t* A, size_t lda, const ggml_bf16_t* B, size_t ldb,
+                                     float* C, size_t ldc, int n_start, int n_end) {
+  constexpr int MR = 4, NR = 2;
+
+  auto m_block = [&](int ni, int nr) {
+    int mi = 0;
+    if (nr == NR) {
+      for (; mi + MR <= m; mi += MR)
+        gemm_bf16_micro<MR, NR>(k, A + (size_t)mi * lda, lda, B + (size_t)ni * ldb, ldb, C + (size_t)mi * ldc + ni,
+                                ldc);
+    } else {
+      for (; mi + MR <= m; mi += MR)
+        gemm_bf16_micro<MR, 1>(k, A + (size_t)mi * lda, lda, B + (size_t)ni * ldb, ldb, C + (size_t)mi * ldc + ni, ldc);
+    }
+    // m tail: 1..MR-1 rows left
+    for (; mi < m; mi++) {
+      if (nr == NR)
+        gemm_bf16_micro<1, NR>(k, A + (size_t)mi * lda, lda, B + (size_t)ni * ldb, ldb, C + (size_t)mi * ldc + ni, ldc);
+      else
+        gemm_bf16_micro<1, 1>(k, A + (size_t)mi * lda, lda, B + (size_t)ni * ldb, ldb, C + (size_t)mi * ldc + ni, ldc);
+    }
+  };
+
+  int ni = n_start;
+  for (; ni + NR <= n_end; ni += NR) m_block(ni, NR);
+  for (; ni < n_end; ni++) m_block(ni, 1);
+}
+
+// Below this m the plain path wins: blocking interleaves NR weight streams,
+// which hurts the prefetcher when there is no A-side reuse to pay for it.
+// Measured on Zen5 (Qwen3-30B-A3B expert shape, weights streamed from DRAM):
+//   m=1 0.76x, m=2 1.00x, m=3 1.09x, m=4 1.63x, m=8 2.20x, m=16 2.32x
+static constexpr int GEMM_BF16_TILE_MIN_M = 3;
+
 // General GEMM (works for both vec_mul m=1 and mat_mul m>1)
 static inline void gemm_bf16(
     int m, int n, int k,
@@ -170,6 +261,11 @@ static inline void gemm_bf16(
     int ith, int nth) {
 
   auto [n_start, n_end] = split_range(n, ith, nth);
+
+  if (m >= GEMM_BF16_TILE_MIN_M) {
+    gemm_bf16_blocked(m, k, a.data, a.k, b.b, (size_t)k, c.data, (size_t)n, n_start, n_end);
+    return;
+  }
 
   for (int ni = n_start; ni < n_end; ni++) {
     const ggml_bf16_t* b_row = b.b + (size_t)ni * k;
