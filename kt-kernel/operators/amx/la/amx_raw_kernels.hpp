@@ -604,6 +604,32 @@ inline void vec_mul(int m, int n, int k, std::shared_ptr<GemmKernel224BF16::Buff
   float_mat_vec<GemmKernel224BF16, false>(m, n, k, ba.get(), bb.get(), bc.get(), ith, nth);
 }
 
+// float_mat_vec over an explicit column range [n_start, n_end), N_STEP aligned. The packed B and C layouts are
+// unchanged (they stay in N_BLOCK blocks); only the split of the work into tasks is finer.
+template <typename K, bool amx_or_avx = true>
+void float_mat_vec_range(int m, int n, int k, typename K::BufferA* ba, typename K::BufferB* bb, typename K::BufferC* bc,
+                         int n_start, int n_end) {
+  assert(n_start % K::N_STEP == 0 && n_end % K::N_STEP == 0);
+  for (int k_block_begin = 0; k_block_begin < k; k_block_begin += K::K_BLOCK) {
+    for (int m_begin = 0; m_begin < m; m_begin += K::M_STEP) {
+      for (int n_begin = n_start; n_begin < n_end; n_begin += K::N_STEP) {
+        float* c = bc->get_submat(m, n, m_begin, n_begin);
+        if constexpr (amx_or_avx && AMX_AVAILABLE) {
+          K::amx_kernel(m, n, k, m_begin, n_begin, k_block_begin, c, ba, bb);
+        } else {
+          K::avx_kernel_4(m, n, k, m_begin, n_begin, k_block_begin, c, ba, bb);
+        }
+      }
+    }
+  }
+}
+
+inline void vec_mul_range(int m, int n, int k, std::shared_ptr<GemmKernel224BF16::BufferA> ba,
+                          std::shared_ptr<GemmKernel224BF16::BufferB> bb,
+                          std::shared_ptr<GemmKernel224BF16::BufferC> bc, int n_start, int n_end) {
+  float_mat_vec_range<GemmKernel224BF16, false>(m, n, k, ba.get(), bb.get(), bc.get(), n_start, n_end);
+}
+
 inline void vec_mul_kgroup(int m, int n, int k, int k_group_size, std::shared_ptr<GemmKernel224FP8::BufferA> ba,
                            std::shared_ptr<GemmKernel224FP8::BufferB> bb, std::shared_ptr<GemmKernel224FP8::BufferC> bc,
                            int ith, int nth) {

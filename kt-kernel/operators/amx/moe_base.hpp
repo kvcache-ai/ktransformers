@@ -547,22 +547,49 @@ class AMX_MOE_BASE {
 #endif
 
     int nth = T::recommended_nth(config_.intermediate_size);
-    pool->do_work_stealing_job(
-        nth * activated_expert * 2, [](int _) { T::config(); },
-        [this, nth, qlen](int task_id2) {
-          int task_id = task_id2 / 2;
-          bool do_up = task_id2 % 2;
-          int expert_idx = m_expert_id_map_[task_id / nth];
+    bool fine_done = false;
+    if constexpr (requires { derived()->do_gate_up_gemm_range(true, 0, 0, 0, 1); }) {
+      const int split = decode_n_split(false);
+      if (split > 0) {
+        // Fine split for decode: N_STEP-aligned column chunks of `split` instead of whole N_BLOCKs, so a few
+        // experts still give every worker a task.
+        const int n = config_.intermediate_size;
+        const int nf = (n + split - 1) / split;
+        pool->do_work_stealing_job(
+            nf * activated_expert * 2, [](int _) { T::config(); },
+            [this, nf, n, split, qlen](int task_id2) {
+              int task_id = task_id2 / 2;
+              bool do_up = task_id2 % 2;
+              int expert_idx = m_expert_id_map_[task_id / nf];
+              int n0 = (task_id % nf) * split, n1 = std::min(n, n0 + split);
+              derived()->do_gate_up_gemm_range(do_up, expert_idx, n0, n1, qlen);
+              if (do_up) {
+                up_bc_[expert_idx]->to_mat_range(qlen, m_local_up_output_ptr_[expert_idx], n0, n1);
+              } else {
+                gate_bc_[expert_idx]->to_mat_range(qlen, m_local_gate_output_ptr_[expert_idx], n0, n1);
+              }
+            },
+            nullptr);
+        fine_done = true;
+      }
+    }
+    if (!fine_done)
+      pool->do_work_stealing_job(
+          nth * activated_expert * 2, [](int _) { T::config(); },
+          [this, nth, qlen](int task_id2) {
+            int task_id = task_id2 / 2;
+            bool do_up = task_id2 % 2;
+            int expert_idx = m_expert_id_map_[task_id / nth];
 
-          int ith = task_id % nth;
-          derived()->do_gate_up_gemm(do_up, expert_idx, ith, nth, qlen);
-          if (do_up) {
-            up_bc_[expert_idx]->to_mat(qlen, m_local_up_output_ptr_[expert_idx], ith, nth);
-          } else {
-            gate_bc_[expert_idx]->to_mat(qlen, m_local_gate_output_ptr_[expert_idx], ith, nth);
-          }
-        },
-        nullptr);
+            int ith = task_id % nth;
+            derived()->do_gate_up_gemm(do_up, expert_idx, ith, nth, qlen);
+            if (do_up) {
+              up_bc_[expert_idx]->to_mat(qlen, m_local_up_output_ptr_[expert_idx], ith, nth);
+            } else {
+              gate_bc_[expert_idx]->to_mat(qlen, m_local_gate_output_ptr_[expert_idx], ith, nth);
+            }
+          },
+          nullptr);
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -599,15 +626,34 @@ class AMX_MOE_BASE {
 #endif
 
     nth = T::recommended_nth(config_.hidden_size);
-    pool->do_work_stealing_job(
-        nth * activated_expert, [](int _) { T::config(); },
-        [this, nth, qlen](int task_id) {
-          int expert_idx = m_expert_id_map_[task_id / nth];
-          int ith = task_id % nth;
-          derived()->do_down_gemm(expert_idx, ith, nth, qlen);
-          down_bc_[expert_idx]->to_mat(qlen, m_local_down_output_ptr_[expert_idx], ith, nth);
-        },
-        nullptr);
+    fine_done = false;
+    if constexpr (requires { derived()->do_down_gemm_range(0, 0, 0, 1); }) {
+      const int split = decode_n_split(true);
+      if (split > 0) {
+        const int n = config_.hidden_size;
+        const int nf = (n + split - 1) / split;
+        pool->do_work_stealing_job(
+            nf * activated_expert, [](int _) { T::config(); },
+            [this, nf, n, split, qlen](int task_id) {
+              int expert_idx = m_expert_id_map_[task_id / nf];
+              int n0 = (task_id % nf) * split, n1 = std::min(n, n0 + split);
+              derived()->do_down_gemm_range(expert_idx, n0, n1, qlen);
+              down_bc_[expert_idx]->to_mat_range(qlen, m_local_down_output_ptr_[expert_idx], n0, n1);
+            },
+            nullptr);
+        fine_done = true;
+      }
+    }
+    if (!fine_done)
+      pool->do_work_stealing_job(
+          nth * activated_expert, [](int _) { T::config(); },
+          [this, nth, qlen](int task_id) {
+            int expert_idx = m_expert_id_map_[task_id / nth];
+            int ith = task_id % nth;
+            derived()->do_down_gemm(expert_idx, ith, nth, qlen);
+            down_bc_[expert_idx]->to_mat(qlen, m_local_down_output_ptr_[expert_idx], ith, nth);
+          },
+          nullptr);
 
 #ifdef FORWARD_TIME_PROFILE
     {
@@ -654,6 +700,19 @@ class AMX_MOE_BASE {
   }
 
  protected:
+  // KT_DECODE_N_SPLIT (gate/up) and KT_DECODE_N_SPLIT_DOWN (down, default: KT_DECODE_N_SPLIT): column chunk for
+  // the decode task split, a multiple of N_STEP; 0 or unset keeps one N_BLOCK per task.
+  static int decode_n_split(bool down) {
+    auto read = [](const char* name, int fallback) {
+      const char* e = std::getenv(name);
+      if (e == nullptr || *e == 0) return fallback;
+      int v = std::atoi(e);
+      return (v > 0 && v % T::N_STEP == 0) ? v : 0;
+    };
+    static const int gate_up = read("KT_DECODE_N_SPLIT", 0);
+    static const int dn = read("KT_DECODE_N_SPLIT_DOWN", gate_up);
+    return down ? dn : gate_up;
+  }
   Derived* derived() { return static_cast<Derived*>(this); }
   const Derived* derived_const() const { return static_cast<const Derived*>(this); }
 

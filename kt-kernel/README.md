@@ -558,6 +558,16 @@ python -m sglang.launch_server \
   - `random`: Randomly selects experts with a fixed seed (42).
   - See [Expert Scheduling Tutorial](../doc/en/kt-kernel/experts-sched-Tutorial.md) for strategy comparison.
 
+**Batch-1 decode task split (`--kt-method BF16` on AMX).** At one token per step, `forward_decode` gives each worker
+one whole 256-column block of a projection, so with a few CPU experts per token most of a pool's threads have no work
+(6 experts: 24 tasks for 60 threads). These variables split the work finer; every column is still computed by the
+same kernel over the same K order, so the output is bit-identical. Both are read once per process.
+
+| Variable | Values | Description |
+|----------|--------|-------------|
+| `KT_DECODE_N_SPLIT` | multiple of 32 (default `0` = off) | Split the gate and up projections into tasks of this many columns. `64` on 2x Xeon 6980P (Qwen3-30B-A3B shapes, 60 threads per socket): 6 CPU experts 196 -> 156 µs per layer, 1 expert 127 -> 70 µs |
+| `KT_DECODE_N_SPLIT_DOWN` | multiple of 32 (default: `KT_DECODE_N_SPLIT`) | The same for the down projection; `0` keeps the shipped split. Finer down chunks were slower on the host above, so use `KT_DECODE_N_SPLIT=64 KT_DECODE_N_SPLIT_DOWN=0` |
+
 ## Direct Python API Usage
 
 For standalone usage without SGLang, you can use KT-Kernel directly via Python API:
