@@ -784,6 +784,23 @@ python -c "import kt_kernel; print(kt_kernel.kt_kernel_ext.gpu_backend)"   # pri
 | `KT_XPU_BRIDGE_EVENTS` | integer >= 2 (default `1024`) | Level Zero event ring size per queue (`l0` mode) |
 | `KT_HANDOFF_SPIN_US` | integer microseconds, `0`-`1000000` (default `0` = off) | Applies to every backend, not only XPU: how long the TaskQueue thread, callers of `sync` and (XPU `l0`) the bridge worker poll before sleeping. `2000` avoids a deep idle-state exit per MoE layer on each of those threads on many-core Xeons (measured on 2x Xeon 6980P + Arc Pro B60: 30-43 ms -> 24-27 ms per token). Must be set before the first `CPUInfer` is created; later changes are not re-read. The polling threads are not pinned, so leave two logical CPUs free beyond `--kt-cpuinfer`. |
 
+**GPU-initiated hand-off (`kt_kernel.kt_xpu_mailbox`).** Built next to the extension when `icpx` is found
+(`-DKTRANSFORMERS_XPU_MAILBOX=OFF` skips it; `-DKT_XPU_AOT_DEVICES=...` picks the ahead-of-time GPU targets). Instead
+of host callbacks, GPU kernels on the caller's queue hand a layer's tokens to a CPU proxy thread through a mailbox and
+wait (bounded) for its answer, so the whole hybrid MoE layer records into an XPU graph. The proxy runs a layer's CPU
+experts through `MOE.forward_entry()`. API: `create(queue, max_tokens, hidden, topk)`, `register_layer(box, layer,
+*moe.forward_entry())`, `dispatch(queue, box, layer, x, ids, ids_bits, weights, n)`, `combine(queue, box, y, n,
+max_polls)` (y += CPU output), `stats(box)`. SGLang uses it with `SGLANG_KT_GPU_INITIATED_MAX_TOKENS`.
+
+| Variable | Values | Description |
+|----------|--------|-------------|
+| `KT_XPU_MAILBOX_DONE` | `device` (default), `host` | Where the CPU's completion word lives. `device`: GPU memory mapped into the host (as Intel SHMEM maps its completion array). `host`: host USM, diagnostic only — devices without `aspect::usm_atomic_host_allocations` (Arc B60) lose CPU stores there, so the proxy re-publishes until the GPU acknowledges |
+| `KT_XPU_MAILBOX_KEEPWARM_CPUS` | comma list of CPU ids (default: none) | Helper threads pinned to these CPUs read a little DRAM while the GPU works between two hand-offs. On a dual-socket Xeon with uncore frequency scaling the uncore otherwise clocks down in each GPU phase and the next CPU step runs ~40% slower. Use CPUs the kt-kernel pools do not use, a few per socket |
+| `KT_XPU_MAILBOX_KEEPWARM_PAUSE_US` | integer (default `1`) | Pause between the helpers' 1 MiB strides |
+| `KT_XPU_MAILBOX_SPIN_US` | integer (default `2000`) | How long the proxy polls after a request before it backs off to 100 µs sleeps |
+| `KT_XPU_MAILBOX_STATS_FILE` | path | Append one JSON line of counters (CPU time, GPU gap, polls, re-publications, timeouts) each time the proxy goes idle |
+| `KT_XPU_MAILBOX_ZERO_ANSWER` | `1` | Answer every request with zeros without running the experts (timing experiments only) |
+
 If the extension was built without `CPUINFER_USE_XPU=1`, `kt_kernel` still works with `xpu` tensors but falls back to
 synchronous submission and logs a one-time warning asking you to rebuild.
 

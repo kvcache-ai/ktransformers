@@ -1214,6 +1214,57 @@ if(KTRANSFORMERS_USE_XPU)
     endif()
 
     message(STATUS "Building for Intel XPU (SYCL/Level Zero stream bridge)")
+
+    # GPU-initiated hand-off (xpu_mailbox/kt_xpu_mailbox.cpp): SYCL device kernels, so unlike the bridge it needs
+    # the SYCL compiler. It is a separate pybind11 module, kt_kernel.kt_xpu_mailbox, built with icpx by a custom
+    # command so that the CPU kernels above stay on the host compiler. Skipped (with a notice) without icpx.
+    option(KTRANSFORMERS_XPU_MAILBOX "ktransformers: build the XPU GPU-initiated hand-off module (needs icpx)" ON)
+    set(KT_XPU_AOT_DEVICES "pvc,bmg,arl-h,mtl-h,lnl-m,ptl-h,ptl-u" CACHE STRING
+        "Intel GPU targets the XPU mailbox kernels are compiled ahead of time for (a JIT image is added as well)")
+    if(KTRANSFORMERS_XPU_MAILBOX)
+        set(_kt_icpx_hints "")
+        foreach(_kt_xpu_root IN LISTS _kt_xpu_roots)
+            list(APPEND _kt_icpx_hints "${_kt_xpu_root}/bin")
+        endforeach()
+        find_program(KT_ICPX NAMES icpx HINTS ${_kt_icpx_hints})
+        if(KT_ICPX)
+            set(_kt_mbx_python "${PYTHON_EXECUTABLE}")
+            if(NOT _kt_mbx_python AND Python_EXECUTABLE)
+                set(_kt_mbx_python "${Python_EXECUTABLE}")
+            endif()
+            execute_process(
+                COMMAND "${_kt_mbx_python}" -c "import sysconfig; print(sysconfig.get_paths()['include']); print(sysconfig.get_config_var('EXT_SUFFIX'))"
+                OUTPUT_VARIABLE _kt_mbx_pyinfo OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE _kt_mbx_pyrc)
+            string(REPLACE "\n" ";" _kt_mbx_pyinfo "${_kt_mbx_pyinfo}")
+            list(GET _kt_mbx_pyinfo 0 _kt_mbx_pyinc)
+            list(GET _kt_mbx_pyinfo 1 _kt_mbx_suffix)
+            if(CMAKE_LIBRARY_OUTPUT_DIRECTORY)
+                set(_kt_mbx_outdir "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}")
+            else()
+                set(_kt_mbx_outdir "${CMAKE_CURRENT_BINARY_DIR}")
+            endif()
+            set(_kt_mbx_out "${_kt_mbx_outdir}/kt_xpu_mailbox${_kt_mbx_suffix}")
+            set(_kt_mbx_src "${CMAKE_CURRENT_SOURCE_DIR}/xpu_mailbox/kt_xpu_mailbox.cpp")
+            set(_kt_mbx_rpath_flags "")
+            foreach(_kt_dir IN LISTS _kt_xpu_rpath_dirs)
+                list(APPEND _kt_mbx_rpath_flags "-Wl,-rpath,${_kt_dir}")
+            endforeach()
+            add_custom_command(
+                OUTPUT "${_kt_mbx_out}"
+                COMMAND "${KT_ICPX}" -fsycl -fsycl-targets=spir64_gen,spir64 "-Xsycl-target-backend=spir64_gen"
+                        "-device ${KT_XPU_AOT_DEVICES}" -O2 -std=c++17 -fPIC -shared -fvisibility=hidden
+                        "-I${CMAKE_CURRENT_SOURCE_DIR}/../third_party/pybind11/include" "-I${_kt_mbx_pyinc}"
+                        "-I${KT_LEVEL_ZERO_INCLUDE_DIR}" "${_kt_mbx_src}" "${KT_ZE_LOADER_LIBRARY}"
+                        ${_kt_mbx_rpath_flags} -o "${_kt_mbx_out}"
+                DEPENDS "${_kt_mbx_src}"
+                COMMENT "Building kt_xpu_mailbox with ${KT_ICPX} (AOT: ${KT_XPU_AOT_DEVICES})"
+                VERBATIM)
+            add_custom_target(kt_xpu_mailbox ALL DEPENDS "${_kt_mbx_out}")
+            message(STATUS "Intel XPU: GPU-initiated hand-off   : kt_xpu_mailbox (${KT_ICPX})")
+        else()
+            message(STATUS "Intel XPU: icpx not found, skipping the GPU-initiated hand-off module (kt_xpu_mailbox)")
+        endif()
+    endif()
 endif()
 if(NOT HOST_IS_X86 AND KTRANSFORMERS_CPU_USE_KML)
     if(KTRANSFORMERS_CPU_DEBUG)
