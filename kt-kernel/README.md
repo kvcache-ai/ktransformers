@@ -558,6 +558,16 @@ python -m sglang.launch_server \
   - `random`: Randomly selects experts with a fixed seed (42).
   - See [Expert Scheduling Tutorial](../doc/en/kt-kernel/experts-sched-Tutorial.md) for strategy comparison.
 
+**Batch-1 decode task split (`--kt-method BF16` on AMX).** At one token per step, `forward_decode` gives each worker
+one whole 256-column block of a projection, so with a few CPU experts per token most of a pool's threads have no work
+(6 experts: 24 tasks for 60 threads). These variables split the work finer; every column is still computed by the
+same kernel over the same K order, so the output is bit-identical. Both are read once per process.
+
+| Variable | Values | Description |
+|----------|--------|-------------|
+| `KT_DECODE_N_SPLIT` | multiple of 32 (default `0` = off) | Split the gate and up projections into tasks of this many columns. `64` on 2x Xeon 6980P (Qwen3-30B-A3B shapes, 60 threads per socket, expert ids redrawn every call so the weights come from DRAM, light DRAM traffic from a separate process on 8 spare CPUs to keep the uncore clock up): 6 CPU experts 212 -> 161 µs per layer, 1 expert 162 -> 80 µs |
+| `KT_DECODE_N_SPLIT_DOWN` | multiple of 32 (default: `KT_DECODE_N_SPLIT`) | The same for the down projection; `0` keeps the shipped split. Finer down chunks were slower on the host above, so use `KT_DECODE_N_SPLIT=64 KT_DECODE_N_SPLIT_DOWN=0` |
+
 ## Direct Python API Usage
 
 For standalone usage without SGLang, you can use KT-Kernel directly via Python API:
@@ -693,6 +703,7 @@ If you prefer manual installation without the `install.sh` script:
 | `CPUINFER_ENABLE_AMX` | `ON`, `OFF` | Enable Intel AMX support |
 | `CPUINFER_ENABLE_ONEDNN_VNNI` | `ON`, `OFF` | Enable oneDNN INT8 BRGEMM on non-AMX AVX512 CPUs |
 | `CPUINFER_ONEDNN_SOURCE_DIR` | Path | Optional oneDNN >= 3.9 source tree |
+| `CPUINFER_USE_XPU` | `0`, `1` | Intel XPU (torch.xpu) stream bridge via SYCL/Level Zero (default: auto-detect; see [Intel XPU](#intel-xpu-arc--data-center-gpu)) |
 | `CPUINFER_BUILD_TYPE` | `Release`, `Debug`, `RelWithDebInfo` | Build type (default: `Release`) |
 | `CPUINFER_PARALLEL` | Number | Parallel build jobs (default: auto-detect) |
 | `CPUINFER_VERBOSE` | `0`, `1` | Verbose build output (default: `0`) |
@@ -735,6 +746,63 @@ pip install -e .
 # Standard installation
 pip install .
 ```
+
+### Intel XPU (Arc / Data Center GPU)
+
+With a PyTorch XPU build, kt-kernel schedules its CPU expert kernels directly from `torch.xpu` streams (the same
+asynchronous `submit_with_cuda_stream` / `sync_with_cuda_stream` path CUDA uses). The CPU kernels are still compiled
+with the host compiler; only `cpu_backend/xpu_stream_bridge.cpp` is compiled against the SYCL and Level Zero headers
+and linked with `libsycl` / `libze_loader` (no icpx involved).
+
+**Prerequisites:**
+- PyTorch with XPU support: `python -c "import torch; print(torch.xpu.is_available())"` prints `True`
+- Intel oneAPI SYCL headers: `source /opt/intel/oneapi/setvars.sh`, or `export CPUINFER_SYCL_ROOT=<oneAPI compiler root>`
+- Level Zero headers and loader: `sudo apt install level-zero-dev`
+
+**Build.** `./install.sh build` (the default x86 path) turns the bridge on automatically when
+`torch.xpu.is_available()` and the SYCL/Level Zero dev files are present, and builds CPU-only (with a message)
+otherwise. It is left off for multi-variant (distribution) builds, which must stay importable on hosts with no
+SYCL runtime; `--manual` leaves the choice to the auto-detection in `setup.py`. A plain `pip install .` cannot auto-detect it either, because pip's build isolation
+hides torch from the build interpreter — pass `CPUINFER_USE_XPU=1` as below, or add `--no-build-isolation`.
+Use `--no-deps`: this project pins `torch==2.9.1`, so a plain install would replace your XPU torch with the
+PyPI build and `torch.xpu.is_available()` would become False.
+```bash
+source /opt/intel/oneapi/setvars.sh
+CPUINFER_USE_XPU=1 pip install . --no-deps
+```
+
+**Verify:**
+```bash
+python -c "import kt_kernel; print(kt_kernel.kt_kernel_ext.gpu_backend)"   # prints: xpu
+```
+
+**Runtime knobs:**
+
+| Variable | Values | Description |
+|----------|--------|-------------|
+| `KT_XPU_BRIDGE` | `l0` (default), `host_task` | Stream bridge mode: `l0` orders CPU work with Level Zero events (~12 µs per edge); `host_task` uses SYCL host tasks (slower; also selected automatically while an XPU graph is being recorded) |
+| `KT_XPU_BRIDGE_EVENTS` | integer >= 2 (default `1024`) | Level Zero event ring size per queue (`l0` mode) |
+| `KT_HANDOFF_SPIN_US` | integer microseconds, `0`-`1000000` (default `0` = off) | Applies to every backend, not only XPU: how long the TaskQueue thread, callers of `sync` and (XPU `l0`) the bridge worker poll before sleeping. `2000` avoids a deep idle-state exit per MoE layer on each of those threads on many-core Xeons (measured on 2x Xeon 6980P + Arc Pro B60: 30-43 ms -> 24-27 ms per token). Must be set before the first `CPUInfer` is created; later changes are not re-read. The polling threads are not pinned, so leave two logical CPUs free beyond `--kt-cpuinfer`. |
+
+**GPU-initiated hand-off (`kt_kernel.kt_xpu_mailbox`).** Built next to the extension when `icpx` is found
+(`-DKTRANSFORMERS_XPU_MAILBOX=OFF` skips it; `-DKT_XPU_AOT_DEVICES=...` picks the ahead-of-time GPU targets). Instead
+of host callbacks, GPU kernels on the caller's queue hand a layer's tokens to a CPU proxy thread through a mailbox and
+wait (bounded) for its answer, so the whole hybrid MoE layer records into an XPU graph. The proxy runs a layer's CPU
+experts through `MOE.forward_entry()`. API: `create(queue, max_tokens, hidden, topk)`, `register_layer(box, layer,
+*moe.forward_entry())`, `dispatch(queue, box, layer, x, ids, ids_bits, weights, n)`, `combine(queue, box, y, n,
+max_polls)` (y += CPU output), `stats(box)`. SGLang uses it with `SGLANG_KT_GPU_INITIATED_MAX_TOKENS`.
+
+| Variable | Values | Description |
+|----------|--------|-------------|
+| `KT_XPU_MAILBOX_DONE` | `device` (default), `host` | Where the CPU's completion word lives. `device`: GPU memory mapped into the host (as Intel SHMEM maps its completion array). `host`: host USM, diagnostic only — devices without `aspect::usm_atomic_host_allocations` (Arc B60) lose CPU stores there, so the proxy re-publishes until the GPU acknowledges |
+| `KT_XPU_MAILBOX_KEEPWARM_CPUS` | comma list of CPU ids (default: none) | Helper threads pinned to these CPUs read a little DRAM while the GPU works between two hand-offs. On 2x Xeon 6980P the uncore clock otherwise falls from 2.2 to about 1.4 GHz while the CPU waits for the GPU (read from `intel_uncore_frequency`), and the next CPU step runs 30-40% slower, also under the `performance` governor. In SGLang decoding (Qwen3-30B-A3B, one B60) the helpers kept the uncore at 1.9-2.2 GHz: 16.3 instead of 18.9 ms per token. Raising every uncore domain's `min_freq_khz` to its maximum (root) gave 15.9 ms, with the CPU packages drawing 681 W while decoding (631 W with the helpers) and 340 W when idle (229-247 W). Use CPUs the kt-kernel pools do not use, a few per socket |
+| `KT_XPU_MAILBOX_KEEPWARM_PAUSE_US` | integer (default `1`) | Pause between the helpers' 1 MiB strides |
+| `KT_XPU_MAILBOX_SPIN_US` | integer (default `2000`) | How long the proxy polls after a request before it backs off to 100 µs sleeps |
+| `KT_XPU_MAILBOX_STATS_FILE` | path | Append one JSON line of counters (CPU time, GPU gap, polls, re-publications, timeouts) each time the proxy goes idle |
+| `KT_XPU_MAILBOX_ZERO_ANSWER` | `1` | Answer every request with zeros without running the experts (timing experiments only) |
+
+If the extension was built without `CPUINFER_USE_XPU=1`, `kt_kernel` still works with `xpu` tensors but falls back to
+synchronous submission and logs a one-time warning asking you to rebuild.
 
 ## Error Troubleshooting
 

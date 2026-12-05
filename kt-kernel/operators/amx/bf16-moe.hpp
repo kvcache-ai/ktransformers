@@ -59,8 +59,7 @@ class AMX_BF16_MOE_TP : public AMX_MOE_BASE<T, AMX_BF16_MOE_TP<T>> {
     // Backend reflects the compile-time GEMM path: AMX tiles when __AMXBF16__ etc. are
     // defined, otherwise the AVX512-BF16 fallback in amx_raw_kernels.hpp::float_mat_vec.
     constexpr const char* backend = amx::AMX_AVAILABLE ? "AMX" : "AVX512-BF16";
-    printf("Created BF16_MOE_TP %d at numa %d (backend=%s)\n", tp_part_idx,
-           numa_node_of_cpu(sched_getcpu()), backend);
+    printf("Created BF16_MOE_TP %d at numa %d (backend=%s)\n", tp_part_idx, numa_node_of_cpu(sched_getcpu()), backend);
   }
 
   ~AMX_BF16_MOE_TP() = default;
@@ -105,6 +104,20 @@ class AMX_BF16_MOE_TP : public AMX_MOE_BASE<T, AMX_BF16_MOE_TP<T>> {
     } else {
       amx::vec_mul(m, config_.intermediate_size, config_.hidden_size, ba, bb, bc, ith, nth);
     }
+  }
+
+  // Decode-only range variants used by the fine task split in forward_decode (KT_DECODE_N_SPLIT).
+  void do_gate_up_gemm_range(bool do_up, int expert_idx, int n_start, int n_end, int qlen) {
+    int m = m_local_num_[expert_idx];
+    auto& bb = do_up ? up_bb_[expert_idx] : gate_bb_[expert_idx];
+    auto& bc = do_up ? up_bc_[expert_idx] : gate_bc_[expert_idx];
+    amx::vec_mul_range(m, config_.intermediate_size, config_.hidden_size, gate_up_ba_[expert_idx], bb, bc, n_start,
+                       n_end);
+  }
+  void do_down_gemm_range(int expert_idx, int n_start, int n_end, int qlen) {
+    int m = m_local_num_[expert_idx];
+    amx::vec_mul_range(m, config_.hidden_size, config_.intermediate_size, down_ba_[expert_idx], down_bb_[expert_idx],
+                       down_bc_[expert_idx], n_start, n_end);
   }
 
   void do_down_gemm(int expert_idx, int ith, int nth, int qlen) {
