@@ -565,7 +565,7 @@ same kernel over the same K order, so the output is bit-identical. Both are read
 
 | Variable | Values | Description |
 |----------|--------|-------------|
-| `KT_DECODE_N_SPLIT` | multiple of 32 (default `0` = off) | Split the gate and up projections into tasks of this many columns. `64` on 2x Xeon 6980P (Qwen3-30B-A3B shapes, 60 threads per socket): 6 CPU experts 196 -> 156 µs per layer, 1 expert 127 -> 70 µs |
+| `KT_DECODE_N_SPLIT` | multiple of 32 (default `0` = off) | Split the gate and up projections into tasks of this many columns. `64` on 2x Xeon 6980P (Qwen3-30B-A3B shapes, 60 threads per socket, expert ids redrawn every call so the weights come from DRAM, `KT_XPU_MAILBOX_KEEPWARM_CPUS` on): 6 CPU experts 212 -> 161 µs per layer, 1 expert 162 -> 80 µs |
 | `KT_DECODE_N_SPLIT_DOWN` | multiple of 32 (default: `KT_DECODE_N_SPLIT`) | The same for the down projection; `0` keeps the shipped split. Finer down chunks were slower on the host above, so use `KT_DECODE_N_SPLIT=64 KT_DECODE_N_SPLIT_DOWN=0` |
 
 ## Direct Python API Usage
@@ -795,7 +795,7 @@ max_polls)` (y += CPU output), `stats(box)`. SGLang uses it with `SGLANG_KT_GPU_
 | Variable | Values | Description |
 |----------|--------|-------------|
 | `KT_XPU_MAILBOX_DONE` | `device` (default), `host` | Where the CPU's completion word lives. `device`: GPU memory mapped into the host (as Intel SHMEM maps its completion array). `host`: host USM, diagnostic only — devices without `aspect::usm_atomic_host_allocations` (Arc B60) lose CPU stores there, so the proxy re-publishes until the GPU acknowledges |
-| `KT_XPU_MAILBOX_KEEPWARM_CPUS` | comma list of CPU ids (default: none) | Helper threads pinned to these CPUs read a little DRAM while the GPU works between two hand-offs. On a dual-socket Xeon with uncore frequency scaling the uncore otherwise clocks down in each GPU phase and the next CPU step runs ~40% slower. Use CPUs the kt-kernel pools do not use, a few per socket |
+| `KT_XPU_MAILBOX_KEEPWARM_CPUS` | comma list of CPU ids (default: none) | Helper threads pinned to these CPUs read a little DRAM while the GPU works between two hand-offs. On a dual-socket Xeon with uncore frequency scaling the next CPU step otherwise runs 35-40% slower after each GPU phase (most likely because the uncore clocks down; also under the `performance` governor). Use CPUs the kt-kernel pools do not use, a few per socket |
 | `KT_XPU_MAILBOX_KEEPWARM_PAUSE_US` | integer (default `1`) | Pause between the helpers' 1 MiB strides |
 | `KT_XPU_MAILBOX_SPIN_US` | integer (default `2000`) | How long the proxy polls after a request before it backs off to 100 µs sleeps |
 | `KT_XPU_MAILBOX_STATS_FILE` | path | Append one JSON line of counters (CPU time, GPU gap, polls, re-publications, timeouts) each time the proxy goes idle |
