@@ -18,13 +18,15 @@
 //   host              host USM. Devices that do not declare aspect::usm_atomic_host_allocations (Arc B60 does not)
 //                     give no guarantee here: their atomic loads write the value they read back and can lose the
 //                     CPU's store, so the proxy re-publishes "done" until the GPU acknowledges it. Diagnostic only.
-// Plain loads do not observe the CPU's write inside a running kernel; K3 uses acquire loads, which also order
-// K4's plain reads of the result.
+// Plain loads compile to cached loads, so nothing guarantees that they observe the CPU's write inside a running
+// kernel (on Arc B60 they did only in runs where another process used, or may have used, the card). K3 uses
+// acquire loads, which also order K4's plain reads of the result.
 //
 // Keep-warm (KT_XPU_MAILBOX_KEEPWARM_CPUS=c0,c1,...): while the GPU works between two hand-offs, helper threads
 // pinned to the listed CPUs read one cache line per 4 KiB page of a private buffer, pausing
-// KT_XPU_MAILBOX_KEEPWARM_PAUSE_US (default 1) between 1 MiB strides. On a dual-socket Xeon with uncore frequency
-// scaling this keeps the uncore from clocking down in the GPU phase, which otherwise slows the next CPU step.
+// KT_XPU_MAILBOX_KEEPWARM_PAUSE_US (default 1) between 1 MiB strides. On 2x Xeon 6980P the uncore clock otherwise
+// falls from 2.2 to about 1.4 GHz while the CPU waits for the GPU, and the next CPU step runs 30-40% slower; in
+// SGLang decoding the helpers kept it at 1.9-2.2 GHz. Raising the uncore's minimum frequency does the same.
 // Other knobs: KT_XPU_MAILBOX_SPIN_US (proxy polling before it backs off to 100 us sleeps, default 2000),
 // KT_XPU_MAILBOX_STATS_FILE (JSON line of counters each time the proxy goes idle), KT_XPU_MAILBOX_ZERO_ANSWER=1
 // (answer with zeros without running the experts; timing experiments only).
