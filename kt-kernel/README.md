@@ -565,7 +565,7 @@ same kernel over the same K order, so the output is bit-identical. Both are read
 
 | Variable | Values | Description |
 |----------|--------|-------------|
-| `KT_DECODE_N_SPLIT` | multiple of 32 (default `0` = off) | Split the gate and up projections into tasks of this many columns. `64` on 2x Xeon 6980P (Qwen3-30B-A3B shapes, 60 threads per socket, expert ids redrawn every call so the weights come from DRAM, `KT_XPU_MAILBOX_KEEPWARM_CPUS` on): 6 CPU experts 212 -> 161 µs per layer, 1 expert 162 -> 80 µs |
+| `KT_DECODE_N_SPLIT` | multiple of 32 (default `0` = off) | Split the gate and up projections into tasks of this many columns. `64` on 2x Xeon 6980P (Qwen3-30B-A3B shapes, 60 threads per socket, expert ids redrawn every call so the weights come from DRAM, light DRAM traffic from a separate process on 8 spare CPUs to keep the uncore clock up): 6 CPU experts 212 -> 161 µs per layer, 1 expert 162 -> 80 µs |
 | `KT_DECODE_N_SPLIT_DOWN` | multiple of 32 (default: `KT_DECODE_N_SPLIT`) | The same for the down projection; `0` keeps the shipped split. Finer down chunks were slower on the host above, so use `KT_DECODE_N_SPLIT=64 KT_DECODE_N_SPLIT_DOWN=0` |
 
 ## Direct Python API Usage
