@@ -62,7 +62,7 @@ The binary distribution is available now and the source code will come ASAP! Che
 
 > **Feb 15, 2025**: KTransformers V0.2.1: Longer Context (from 4K to 8K for 24GB VRAM) & Slightly Faster Speed （+15%) (Up to 16 Tokens/s), update docs [here](./doc/en/DeepseekR1_V3_tutorial.md) and [online books](https://kvcache-ai.github.io/ktransformers/).
 
-We speed up the decode and prefill speed a littlt bit. The reason for the limited performance improvement mainly lies in the fact that the inference process is still constrained by the CPU's computational speed and memory bandwidth. The MLA part handled by the GPU accounts for a relatively small proportion.
+We speed up the decode and prefill speed a little bit. The reason for the limited performance improvement mainly lies in the fact that the inference process is still constrained by the CPU's computational speed and memory bandwidth. The MLA part handled by the GPU accounts for a relatively small proportion.
 
 Besides the improvements in speed, we've also significantly updated the documentation to enhance usability, including:<br>
 
@@ -221,7 +221,7 @@ The DeepSeek-AI team provides FP8 safetensors for DeepSeek-R1/V3 models. We achi
   - Attention and Shared-Expert modules use FP8 precision (enhances computational accuracy)
   - Experts modules retain GGML quantization (GGUF format, reside in CPU to save GPU memory)
 
-So those who are persuing the best performance can use the FP8 linear kernel for DeepSeek-V3/R1.
+So those who are pursuing the best performance can use the FP8 linear kernel for DeepSeek-V3/R1.
 
 The detailed guide is [here](./fp8_kernel.md).
 

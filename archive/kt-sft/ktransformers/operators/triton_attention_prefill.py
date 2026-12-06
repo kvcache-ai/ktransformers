@@ -6,7 +6,7 @@
 
 """
 Memory-efficient attention for prefill.
-It supporst page size = 1.
+It supports page size = 1.
 """
 
 # Adapted from
