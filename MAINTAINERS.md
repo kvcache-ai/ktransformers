@@ -17,6 +17,7 @@ This document lists the current maintainers and outlines their responsibilities.
 | Boxin Zhang | [@Atream](https://github.com/Atream) | Maintainer | [MADSys Lab](https://madsys.cs.tsinghua.edu.cn/) @ Tsinghua University | zhangbx24@mails.tsinghua.edu.cn |
 | Jingqi Tang | [@Azure-Tang](https://github.com/Azure-Tang) | Maintainer | [MADSys Lab](https://madsys.cs.tsinghua.edu.cn/) @ Tsinghua University | tangjq25@mails.tsinghua.edu.cn |
 | Jiahao Wang | [@qiyuxinlin](https://github.com/qiyuxinlin) | Maintainer | [Approaching.AI](http://approaching.ai/) | 202241050020@hdu.edu.cn |
+| Yujie Yang | [@yyj6666667](https://github.com/yyj6666667) | Maintainer | [Approaching.AI](http://approaching.ai/) | yyj6666667@gmail.com |
 
 ## Responsibilities
 
