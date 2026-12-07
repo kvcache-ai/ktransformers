@@ -1,3 +1,4 @@
+import ast
 import os
 import subprocess
 import threading
@@ -6,6 +7,8 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 import psutil, signal, sys
+
+
 def kill_process_tree(parent_pid, include_parent: bool = True, skip_pid: int = None):
     """Kill the process and all its child processes."""
     # Remove sigchld handler to avoid spammy logs.
@@ -75,9 +78,27 @@ def run_with_timeout(
     return ret_value[0]
 
 
-def run_unittest_files(
-    files: List[TestFile], timeout_per_file: float, continue_on_error: bool = False
-):
+def _has_standalone_entrypoint(filename):
+    try:
+        with open(filename, "r", encoding="utf-8") as f:
+            tree = ast.parse(f.read(), filename=filename)
+    except SyntaxError:
+        return False
+    return any(
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "__name__"
+        and len(node.test.ops) == 1
+        and isinstance(node.test.ops[0], ast.Eq)
+        and len(node.test.comparators) == 1
+        and isinstance(node.test.comparators[0], ast.Constant)
+        and node.test.comparators[0].value == "__main__"
+        for node in tree.body
+    )
+
+
+def run_unittest_files(files: List[TestFile], timeout_per_file: float, continue_on_error: bool = False):
     """
     Run a list of test files.
 
@@ -100,15 +121,18 @@ def run_unittest_files(
             nonlocal process
 
             filename = os.path.join(os.getcwd(), filename)
+            command = (
+                ["python3", filename]
+                if _has_standalone_entrypoint(filename)
+                else [sys.executable, "-m", "pytest", filename]
+            )
             print(
-                f".\n.\nBegin ({i}/{len(files) - 1}):\npython3 {filename}\n.\n.\n",
+                f".\n.\nBegin ({i}/{len(files) - 1}):\n{' '.join(command)}\n.\n.\n",
                 flush=True,
             )
             tic = time.perf_counter()
 
-            process = subprocess.Popen(
-                ["python3", filename], stdout=None, stderr=None, env=os.environ
-            )
+            process = subprocess.Popen(command, stdout=None, stderr=None, env=os.environ)
             process.wait()
             elapsed = time.perf_counter() - tic
 
@@ -119,9 +143,7 @@ def run_unittest_files(
             return process.returncode
 
         try:
-            ret_code = run_with_timeout(
-                run_one_file, args=(filename,), timeout=timeout_per_file
-            )
+            ret_code = run_with_timeout(run_one_file, args=(filename,), timeout=timeout_per_file)
             if ret_code != 0:
                 print(
                     f"\n✗ FAILED: {filename} returned exit code {ret_code}\n",
