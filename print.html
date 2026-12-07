@@ -36,10 +36,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-098aa1bd.js";
+            window.path_to_searchindex_js = "searchindex-7eca713e.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-78d73750.js"></script>
+        <script src="toc-56f4e97a.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -2053,6 +2053,269 @@ use_cpu: false
 <h4 id="a35-kt_model_max_length-与-cutoff_len-不一致"><a class="header" href="#a35-kt_model_max_length-与-cutoff_len-不一致">A.3.5 <code>kt_model_max_length</code> 与 <code>cutoff_len</code> 不一致</a></h4>
 <p>增大 <code>cutoff_len</code> 时同步提高 <code>kt_model_max_length</code>，并按分布式运行时的有效序列长度留出余量。值过小会导致 buffer 或 shape 错误，过大会增加系统内存占用。</p>
 <div style="break-before: page; page-break-before: always;"></div>
+<h1 id="fine-tuning-glm-45-air-with-on-demand-gpu-experts"><a class="header" href="#fine-tuning-glm-45-air-with-on-demand-gpu-experts">Fine-Tuning GLM-4.5-Air with On-Demand GPU Experts</a></h1>
+<p>This tutorial demonstrates how to fine-tune GLM-4.5-Air using LLaMA-Factory and KTransformers with on-demand GPU experts. During training, KT assigns busy routed experts to GPUs while keeping their parameters and optimizer state in CPU memory. This can improve throughput when CPU expert computation becomes the bottleneck.</p>
+<p>The examples use <code>zai-org/GLM-4.5-Air</code> in BF16 on a single server with <strong>8 GPUs, 64 CPU worker threads, and 2 CPU thread pools</strong>. Adjust the CPU settings for your hardware. This feature supports <strong>full-parameter training with gradient accumulation set to 1</strong>.</p>
+<h2 id="table-of-contents"><a class="header" href="#table-of-contents">Table of Contents</a></h2>
+<ul>
+<li><a href="#prerequisites-1">Prerequisites</a></li>
+<li><a href="#step-1-download-model-weights">Step 1: Download Model Weights</a></li>
+<li><a href="#step-2-prepare-the-dataset">Step 2: Prepare the Dataset</a></li>
+<li><a href="#step-3-configure-training">Step 3: Configure Training</a></li>
+<li><a href="#step-4-start-training">Step 4: Start Training</a></li>
+<li><a href="#recommended-parameters">Recommended Parameters</a></li>
+<li><a href="#troubleshooting">Troubleshooting</a></li>
+<li><a href="#additional-resources">Additional Resources</a></li>
+</ul>
+<h2 id="prerequisites-1"><a class="header" href="#prerequisites-1">Prerequisites</a></h2>
+<p>Before starting, ensure you have:</p>
+<ol>
+<li><strong>A Linux x86-64 server</strong> with glibc 2.35+, Python 3.11, a C++20-capable compiler, and eight NVIDIA GPUs supporting BF16. The PR was benchmarked on RTX 5090 and RTX 4090 servers with AVX512 or AMX CPUs.</li>
+<li><strong>Sufficient host RAM and shared memory.</strong> GLM-4.5-Air needs approximately <strong>400 GB of shared memory for expert weights and gradients</strong>, plus buffers and activations. The 5090 reference server has approximately 1.5 TiB RAM. A <code>/dev/shm</code> limit of 512 GiB is a starting point, provided enough physical RAM is available.</li>
+<li><strong>Persistent storage</strong> for the original model, environment, and training output. Allow roughly 500 GiB for the BF16 model, one weight-only output, and working space; additional checkpoints need more.</li>
+</ol>
+<p>Check the machine before installing:</p>
+<pre><code class="language-bash">nvidia-smi
+lscpu
+free -h
+df -h /dev/shm .
+</code></pre>
+<p>For containers, configure shared memory when creating the container, for example with <code>--shm-size=512g</code>. All training processes must share the same <code>/dev/shm</code> mount. Increasing this limit does not increase physical RAM.</p>
+<h3 id="install-the-training-environment"><a class="header" href="#install-the-training-environment">Install the training environment</a></h3>
+<p>Create a working directory on persistent storage. Run all commands below from this directory, in the same terminal.</p>
+<pre><code class="language-bash">mkdir kt-gpu-experts-tutorial
+cd kt-gpu-experts-tutorial
+python3.11 -m venv .venv
+source .venv/bin/activate
+unset PYTHONPATH PYTHONHOME
+export PYTHONNOUSERSITE=1
+
+python -m pip install --upgrade pip
+python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
+  torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1
+python -m pip install 'ktransformers[sft]==0.7.2'
+python -m pip install 'setuptools&gt;=77' wheel 'cmake&gt;=3.16,&lt;4' pybind11 ninja
+</code></pre>
+<p>The SFT package installs the matching LLaMA-Factory, Transformers, Accelerate, PEFT, and TRL variants. Keep these versions together.</p>
+<p><strong>Install the PR kernel:</strong> the published <code>0.7.2</code> wheel does not include on-demand GPU experts. The commands below install the implementation from <a href="https://github.com/kvcache-ai/ktransformers/pull/2297">PR #2297</a>, pinned to commit <code>273a6a3</code>.</p>
+<p>On Debian/Ubuntu, install the build prerequisites if needed:</p>
+<pre><code class="language-bash">sudo apt-get update
+sudo apt-get install -y build-essential git pkg-config libhwloc-dev libnuma-dev
+</code></pre>
+<pre><code class="language-bash">git clone https://github.com/kvcache-ai/ktransformers.git ktransformers-pr2297
+git -C ktransformers-pr2297 fetch origin refs/pull/2297/head
+git -C ktransformers-pr2297 checkout --detach 273a6a396a139f9ec4e22ee8db4f5b6850755ebf
+git -C ktransformers-pr2297 submodule update --init --recursive \
+  third_party/llama.cpp third_party/pybind11
+
+CPUINFER_CPU_INSTRUCT=NATIVE CPUINFER_USE_CUDA=0 CPUINFER_PARALLEL=8 \
+  python -m pip install --no-deps --no-build-isolation --force-reinstall \
+  ./ktransformers-pr2297/kt-kernel
+python -m pip check
+</code></pre>
+<p>Build on the training server so <code>NATIVE</code> selects its CPU instructions. <code>CPUINFER_USE_CUDA=0</code> disables the extension’s CUDA inference kernels; GPU expert training uses CUDA PyTorch. Install the <code>kt-kernel</code> subdirectory as shown to preserve the companion packages.</p>
+<p>Verify that the new modules and CUDA are available:</p>
+<pre><code class="language-bash">python - &lt;&lt;'PY'
+import torch
+from kt_kernel.sft import gpu_offload, shm_hub
+from accelerate.utils.dataclasses import KTransformersPlugin
+
+print('GPU experts:', gpu_offload.__file__)
+print('Shared-memory hub:', shm_hub.__file__)
+print('CUDA:', torch.version.cuda, 'GPUs:', torch.cuda.device_count())
+assert torch.cuda.is_available() and torch.cuda.device_count() &gt;= 8
+assert torch.cuda.is_bf16_supported()
+PY
+</code></pre>
+<h2 id="step-1-download-model-weights"><a class="header" href="#step-1-download-model-weights">Step 1: Download Model Weights</a></h2>
+<p>Download the original BF16 checkpoint. If you already have the complete model, skip this command.</p>
+<pre><code class="language-bash">hf download zai-org/GLM-4.5-Air \
+  --local-dir /path/to/GLM-4.5-Air
+</code></pre>
+<p><strong>Note:</strong> Replace <code>/path/to/GLM-4.5-Air</code> with your actual model directory throughout this tutorial. Use the BF16 checkpoint, not an FP8 or GGUF variant.</p>
+<h2 id="step-2-prepare-the-dataset"><a class="header" href="#step-2-prepare-the-dataset">Step 2: Prepare the Dataset</a></h2>
+<p>This example uses <a href="https://huggingface.co/datasets/yahma/alpaca-cleaned">Alpaca Cleaned</a>, an instruction-following dataset. You can replace it with your own data using the same <code>instruction</code>, <code>input</code>, and <code>output</code> fields.</p>
+<pre><code class="language-bash">mkdir -p data configs outputs
+hf download yahma/alpaca-cleaned alpaca_data_cleaned.json \
+  --repo-type dataset --local-dir ./data
+</code></pre>
+<p>Create <strong><code>data/dataset_info.json</code></strong> to register the dataset with LLaMA-Factory:</p>
+<pre><code class="language-json">{
+  "alpaca_cleaned": {
+    "file_name": "alpaca_data_cleaned.json",
+    "formatting": "alpaca",
+    "columns": {
+      "prompt": "instruction",
+      "query": "input",
+      "response": "output"
+    }
+  }
+}
+</code></pre>
+<h2 id="step-3-configure-training"><a class="header" href="#step-3-configure-training">Step 3: Configure Training</a></h2>
+<p>Create two YAML files: one for the training task and one for multi-GPU execution.</p>
+<h3 id="training-configuration"><a class="header" href="#training-configuration">Training configuration</a></h3>
+<p>Save the following as <strong><code>configs/glm-full.yaml</code></strong>:</p>
+<pre><code class="language-yaml">model_name_or_path: /path/to/GLM-4.5-Air
+stage: sft
+do_train: true
+finetuning_type: full
+flash_attn: sdpa
+
+# Dataset
+dataset_dir: ./data
+dataset: alpaca_cleaned
+template: glm4_moe
+cutoff_len: 4096
+packing: false
+train_on_prompt: false
+preprocessing_num_workers: 1
+dataloader_num_workers: 0
+
+# Output: the launch command supplies a new output directory
+output_dir: ./outputs/glm-full
+logging_steps: 1
+save_strategy: 'no'
+save_only_model: true
+overwrite_output_dir: false
+report_to: none
+
+# Training
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 1
+num_train_epochs: 1.0
+learning_rate: 1.0e-5
+lr_scheduler_type: cosine
+warmup_ratio: 0.03
+optim: adamw_torch
+max_grad_norm: 1.0
+bf16: true
+pure_bf16: true
+disable_gradient_checkpointing: false
+use_reentrant_gc: false
+seed: 42
+data_seed: 42
+ddp_timeout: 1800
+
+# KTransformers
+use_kt: true
+kt_cpu_activation: retain
+kt_config:
+  kt_backend: auto
+  kt_expert_weight_format: bf16
+  kt_num_gpu_experts: 0
+  kt_num_threads: 64
+  kt_tp_enabled: true
+  kt_threadpool_count: 2
+  kt_max_cache_depth: 2
+  kt_share_backward_bb: true
+</code></pre>
+<p>Keep <code>kt_cpu_activation: retain</code> and gradient checkpointing enabled. Set <code>kt_num_threads</code> to your CPU worker budget and <code>kt_threadpool_count</code> to the number of NUMA nodes on your server.</p>
+<p><strong>Important:</strong> <code>kt_num_gpu_experts: 0</code> is intentional. It controls the existing static placement setting; this PR’s dynamic GPU experts are enabled separately in Step 4.</p>
+<h3 id="multi-gpu-configuration"><a class="header" href="#multi-gpu-configuration">Multi-GPU configuration</a></h3>
+<p>Save the following as <strong><code>configs/fsdp2-8gpu.yaml</code></strong>:</p>
+<pre><code class="language-yaml">compute_environment: LOCAL_MACHINE
+distributed_type: FSDP
+fsdp_config:
+  fsdp_auto_wrap_policy: TRANSFORMER_BASED_WRAP
+  fsdp_transformer_layer_cls_to_wrap: Glm4MoeDecoderLayer
+  fsdp_cpu_ram_efficient_loading: true
+  fsdp_offload_params: false
+  fsdp_reshard_after_forward: true
+  fsdp_state_dict_type: FULL_STATE_DICT
+  fsdp_version: 2
+machine_rank: 0
+mixed_precision: bf16
+num_machines: 1
+num_processes: 8
+rdzv_backend: static
+same_network: true
+use_cpu: false
+</code></pre>
+<p>Keep all KT settings in the training YAML. Accelerate handles GPU process launching and FSDP2; KT manages the routed experts in CPU memory.</p>
+<h2 id="step-4-start-training"><a class="header" href="#step-4-start-training">Step 4: Start Training</a></h2>
+<p>Enable the shared-memory hub and GPU experts, then launch training on GPUs 0–7:</p>
+<pre><code class="language-bash">export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export USE_KT=1
+export KT_SHM_HUB=1 KT_GPU_EXPERTS=1
+export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+unset KT_GPU_EXPERTS_TOPK KT_GPU_EXPERTS_LAYERS
+unset FORCE_TORCHRUN USE_MCA USE_MEGATRON_BRIDGE USE_V1
+unset FSDP_ACTIVATION_CHECKPOINTING
+
+export KT_SHM_TAG="glm-full-$(date +%Y%m%d-%H%M%S)-$$"
+export KT_RUN_DIR="$PWD/outputs/$KT_SHM_TAG"
+export KT_GPU_EXPERTS_TIMING_DIR="$KT_RUN_DIR/expert-timing"
+mkdir "$KT_RUN_DIR" || exit 1
+
+set -o pipefail
+accelerate launch --config_file configs/fsdp2-8gpu.yaml --main_process_port 0 \
+  --no_python "$VIRTUAL_ENV/bin/llamafactory-cli" train configs/glm-full.yaml \
+  output_dir="$KT_RUN_DIR" \
+  2&gt;&amp;1 | tee "$KT_RUN_DIR/train.log"
+</code></pre>
+<p><code>USE_KT=1</code> lets Accelerate handle multi-process launching without LLaMA-Factory starting another launcher. The global batch size is <strong>8</strong>: eight GPUs × one sample per GPU × one accumulation step.</p>
+<p>For a short first run, append <code>max_steps=3 cutoff_len=512</code> after <code>output_dir="$KT_RUN_DIR"</code> and before the log redirection. Each launch should use a new <code>KT_SHM_TAG</code> and output directory.</p>
+<h3 id="check-training-progress"><a class="header" href="#check-training-progress">Check training progress</a></h3>
+<p>The log should show training steps, loss, and gradient norms. Model loading and shared-memory setup can take time before the first step.</p>
+<p>To confirm GPU experts participated in both forward and backward computation, inspect the timing files:</p>
+<pre><code class="language-bash">python - &lt;&lt;'PY'
+import json
+import os
+from collections import Counter
+from pathlib import Path
+
+counts = Counter(
+    json.loads(line)['kind']
+    for path in Path(os.environ['KT_GPU_EXPERTS_TIMING_DIR']).glob('rank*.jsonl')
+    for line in path.read_text().splitlines()
+)
+print(dict(counts))
+print('GPU experts active:', counts['gpu_fwd'] &gt; 0 and counts['gpu_bwd'] &gt; 0)
+PY
+</code></pre>
+<p><strong>Note:</strong> short inputs may stay entirely on the CPU. <code>cutoff_len: 4096</code> is a length limit, not padding to 4096 tokens. Alpaca examples are often short; use representative long sequences when evaluating the performance benefit.</p>
+<h3 id="training-output"><a class="header" href="#training-output">Training output</a></h3>
+<p>After training, the result is saved in <code>$KT_RUN_DIR</code>. Keep the ordinary model/config/tokenizer files together with <strong><code>kt_full_experts.index.json</code></strong> and its referenced expert shard files.</p>
+<p><code>save_strategy: 'no'</code> disables periodic checkpoints; LLaMA-Factory still saves the final model. This example saves weights only. For resumable training, set <code>save_only_model: false</code>, choose <code>save_strategy: steps</code> and <code>save_steps</code>, and reserve space for the additional checkpoints.</p>
+<h2 id="recommended-parameters"><a class="header" href="#recommended-parameters">Recommended Parameters</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Parameter</th><th>Recommended setting</th><th>Usage</th></tr>
+</thead>
+<tbody>
+<tr><td><code>KT_SHM_HUB</code> / <code>KT_GPU_EXPERTS</code></td><td>Both <code>1</code></td><td>Enable shared-memory communication and on-demand GPU experts. Both default to <code>0</code>.</td></tr>
+<tr><td><code>gradient_accumulation_steps</code></td><td><code>1</code></td><td>Required by this PR.</td></tr>
+<tr><td><code>kt_cpu_activation</code></td><td><code>retain</code></td><td>Required with the checkpointed GPU expert path.</td></tr>
+<tr><td><code>disable_gradient_checkpointing</code> / <code>use_reentrant_gc</code></td><td>Both <code>false</code></td><td>Use KT’s non-reentrant checkpoint path.</td></tr>
+<tr><td><code>cutoff_len</code></td><td><code>4096</code>; reduce for a first run or OOM</td><td>Longer actual sequences can benefit more from GPU expert computation.</td></tr>
+<tr><td><code>kt_num_threads</code> / <code>kt_threadpool_count</code></td><td><code>64</code> / <code>2</code> in this example</td><td>Adjust for available CPU cores and NUMA nodes.</td></tr>
+<tr><td><code>KT_GPU_EXPERTS_TIMING_DIR</code></td><td>A directory per run</td><td>Record expert activity. Unset it after checking the setup to avoid diagnostic logging overhead.</td></tr>
+<tr><td><code>KT_GPU_EXPERTS_TOPK</code></td><td>Unset</td><td>Use automatic placement. A fixed count is useful for diagnosis.</td></tr>
+</tbody>
+</table>
+</div>
+<p>The default scheduler coefficients were calibrated on the RTX 5090 reference server. Other machines can tune <code>KT_GPU_EXPERTS_C_CPU</code>, <code>KT_GPU_EXPERTS_C_GPU</code>, <code>KT_GPU_EXPERTS_P</code>, and <code>KT_GPU_EXPERTS_Q</code> using per-layer timings. Start with the defaults and compare performance on your own workload.</p>
+<h2 id="troubleshooting"><a class="header" href="#troubleshooting">Troubleshooting</a></h2>
+<p><strong>The GPU expert modules cannot be imported</strong></p>
+<p>Reinstall <code>./ktransformers-pr2297/kt-kernel</code> in the active environment and repeat the import check. The PR kernel still reports version <code>0.7.2</code>, so checking the version alone is insufficient.</p>
+<p><strong>No GPU expert activity appears</strong></p>
+<p>Check that both feature flags are <code>1</code> and multiple GPU processes are running. For short inputs, try <code>export KT_GPU_EXPERTS_TOPK=8</code> after the <code>unset</code> commands and before launching a new run. This assigns up to eight active experts per layer across all GPUs. Run <code>unset KT_GPU_EXPERTS_TOPK</code> afterward to restore automatic scheduling.</p>
+<p><strong>Shared-memory allocation or <code>cudaHostRegister</code> fails</strong></p>
+<p>Check <code>free -h</code>, <code>df -h /dev/shm</code>, container memory limits, and <code>ulimit -l</code>. All processes must share the same memory mount and tag. After a crash, remove a leftover <code>/dev/shm/&lt;tag&gt;</code> only after confirming all owning processes have exited and no mappings remain.</p>
+<p><strong>CUDA out of memory</strong></p>
+<p>Reduce <code>cutoff_len</code> or per-device batch size, and remove any forced expert count. Keep gradient accumulation at <strong>1</strong>. Host-memory exhaustion requires separate attention: reducing sequence length does not remove the fixed expert-weight and optimizer-state cost.</p>
+<p><strong>Checkpointing or gradient accumulation error</strong></p>
+<p>Use the checkpoint settings from the training YAML above. Do not add <code>gradient_checkpointing: true</code>, <code>gradient_checkpointing_kwargs</code>, or an FSDP activation-checkpointing setting. Keep <code>kt_cpu_activation: retain</code> and <code>gradient_accumulation_steps: 1</code>.</p>
+<h2 id="additional-resources"><a class="header" href="#additional-resources">Additional Resources</a></h2>
+<ul>
+<li><a href="https://huggingface.co/zai-org/GLM-4.5-Air">GLM-4.5-Air Model Card</a></li>
+<li><a href="https://huggingface.co/datasets/yahma/alpaca-cleaned">Alpaca Cleaned Dataset</a></li>
+<li><a href="#ktransformers--llamafactory-moe-fine-tuning-cookbook">KTransformers Fine-Tuning Cookbook</a></li>
+<li><a href="https://github.com/kvcache-ai/ktransformers/pull/2297">PR #2297: On-Demand GPU Experts</a></li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div>
 <h1 id="qwen35-moe-kt-lora-serving-with-sglang-kt"><a class="header" href="#qwen35-moe-kt-lora-serving-with-sglang-kt">Qwen3.5 MoE KT LoRA Serving with SGLang-KT</a></h1>
 <p>Last updated: 2026-06-23</p>
 <p>This guide documents the current KT-FT loop for Qwen3.5 MoE: train with KT SFT, convert the output once, and serve the fine-tuned result through SGLang with a single merged adapter path.</p>
@@ -3213,7 +3476,7 @@ python -m sglang.launch_server \
 <div style="break-before: page; page-break-before: always;"></div>
 <h1 id="running-ktransformers-on-avx2-cpus"><a class="header" href="#running-ktransformers-on-avx2-cpus">Running KTransformers on AVX2 CPUs</a></h1>
 <p>This tutorial explains how to run KTransformers on machines that only support AVX2 (without AVX512 or AMX).</p>
-<h2 id="table-of-contents"><a class="header" href="#table-of-contents">Table of Contents</a></h2>
+<h2 id="table-of-contents-1"><a class="header" href="#table-of-contents-1">Table of Contents</a></h2>
 <ul>
 <li><a href="#supported-precision-formats">Supported Precision Formats</a></li>
 <li><a href="#hardware-requirements">Hardware Requirements</a></li>
