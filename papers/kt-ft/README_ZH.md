@@ -1,12 +1,12 @@
 # KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning
 
-[English](README.md) · [阅读 PDF](ktransformers-finetune.pdf) · [下载 PDF](https://raw.githubusercontent.com/kvcache-ai/ktransformers/paper-ktft-v1.1/papers/kt-ft/ktransformers-finetune.pdf) · [微调 Cookbook](https://github.com/kvcache-ai/ktransformers/blob/main/doc/zh/KTransformers-Fine-Tuning_Cookbook_zh.md) · [引用](#引用)
+[English](README.md) · [arXiv:2612.13730](https://arxiv.org/abs/2612.13730) · [arXiv PDF](https://arxiv.org/pdf/2612.13730) · [微调 Cookbook](https://github.com/kvcache-ai/ktransformers/blob/main/doc/zh/KTransformers-Fine-Tuning_Cookbook_zh.md) · [引用](#引用)
 
-Peilin Li, Xingxing Hao, Hongtao Chen, Weiyu Xie, Yaowei Zheng, Bowen Wu, Yujie Yang, Huanming Shen, Qingliang Ou, Boxin Zhang, Jingqi Tang, Ziwei Yuan, Jianwei Dong, Dongdong Kuang, Zhangchi Feng, Jiaheng Dai, Qianrui Yang, Shaoyuan Chen, Jiahao Wang, Yaochen Han, Yuening Zhu, Jiaqi Liao, Xianglin Chen, Zhiyuan Ai, Yongwei Wu, Mingxing Zhang。
+Peilin Li, Xingxing Hao, Hongtao Chen, Weiyu Xie, Yaowei Zheng, Bowen Wu, Yujie Yang, Huanming Shen, Qingliang Ou, Boxin Zhang, Jingqi Tang, Ziwei Yuan, Dongdong Kuang, Zhangchi Feng, Jiaheng Dai, Qianrui Yang, Jianwei Dong, Shaoyuan Chen, Jiahao Wang, Yaochen Han, Yuening Zhu, Jiaqi Liao, Xianglin Chen, Zhiyuan Ai, Yongwei Wu, Mingxing Zhang。
 
-作者预印本 · GitHub 发布日期：2026 年 10 月 8 日 · 更新日期：2026 年 10 月 10 日 · 版本：`paper-ktft-v1.1`。
+通讯作者：Mingxing Zhang。
 
-公开 arXiv 链接可用后将补充。通讯作者：Mingxing Zhang。
+下方简介和图件对应 [GitHub 预印本](ktransformers-finetune.pdf)。该版本于 2026 年 10 月 8 日首发，10 月 10 日修订。[下载 paper-ktft-v1.1](https://raw.githubusercontent.com/kvcache-ai/ktransformers/paper-ktft-v1.1/papers/kt-ft/ktransformers-finetune.pdf)
 
 **KTransformers-FineTune（KT-FT）让超大 MoE 模型的本地微调拥有更低的显存门槛和更高的训练效率。** MoE 的稀疏激活减少了计算量，offload 范式仍需经 PCIe 搬运大量专家权重。KT-FT 让计算靠近数据：由 CPU 执行路由专家、GPU 执行注意力，形成 Co-computation 范式。但传统 PyTorch+OneDNN 实现的 CPU 计算效率不足，难以满足较长上下文的微调吞吐需求。KT-FT 通过贯穿不同设备、不同阶段的布局优化，以及应对专家负载不均的动态调度，将协同计算的潜力转化为实际训练效率。
 
@@ -26,16 +26,17 @@ LoRA Experts 将剩余显存用于共享的模型适配路径，通过系统-算
 
 ## 引用
 
-完整的 26 作者 BibTeX 见 [CITATION.bib](CITATION.bib)。
+[下载 CITATION.bib](CITATION.bib) · [从 arXiv 导出 BibTeX](https://arxiv.org/bibtex/2612.13730)
 
 ```bibtex
 @misc{li2026ktft,
-  title = {{KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning}},
-  author = {Li, Peilin and Hao, Xingxing and Chen, Hongtao and Xie, Weiyu and Zheng, Yaowei and Wu, Bowen and Yang, Yujie and Shen, Huanming and Ou, Qingliang and Zhang, Boxin and Tang, Jingqi and Yuan, Ziwei and Dong, Jianwei and Kuang, Dongdong and Feng, Zhangchi and Dai, Jiaheng and Yang, Qianrui and Chen, Shaoyuan and Wang, Jiahao and Han, Yaochen and Zhu, Yuening and Liao, Jiaqi and Chen, Xianglin and Ai, Zhiyuan and Wu, Yongwei and Zhang, Mingxing},
-  year = {2026},
-  note = {Author preprint, version paper-ktft-v1.1},
-  howpublished = {Author preprint, GitHub},
-  url = {https://github.com/kvcache-ai/ktransformers/tree/paper-ktft-v1.1/papers/kt-ft}
+      title={KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning},
+      author={Peilin Li and Xingxing Hao and Hongtao Chen and Weiyu Xie and Yaowei Zheng and Bowen Wu and Yujie Yang and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Dongdong Kuang and Zhangchi Feng and Jiaheng Dai and Qianrui Yang and Jianwei Dong and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
+      year={2026},
+      eprint={2612.13730},
+      archivePrefix={arXiv},
+      primaryClass={cs.DC},
+      url={https://arxiv.org/abs/2612.13730},
 }
 ```
 
