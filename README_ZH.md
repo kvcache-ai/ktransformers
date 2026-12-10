@@ -87,7 +87,7 @@ pip install .
 
 ### 🎓 [SFT](./doc/zh/KTransformers-Fine-Tuning_Cookbook_zh.md) - LlamaFactory 微调
 
-**研究论文：** [KTransformers-FineTune（KT-FT）](./papers/kt-ft/README_ZH.md) · [PDF](./papers/kt-ft/ktransformers-finetune.pdf)。
+**研究论文：** [KTransformers-FineTune（KT-FT）](./papers/kt-ft/README_ZH.md) · [arXiv:2612.13730](https://arxiv.org/abs/2612.13730) · [PDF](https://arxiv.org/pdf/2612.13730)。
 
 KTransformers × LlamaFactory 集成，面向超大 MoE 模型微调。新的 Cookbook 提供从硬件检查、环境安装到 BF16/FP8/INT8 配置、LoRA/全量训练、资源规划和故障排查的易用流程。
 
@@ -143,16 +143,17 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch \
 
 ### 微调论文
 
-[KTransformers-FineTune（KT-FT）](./papers/kt-ft/README_ZH.md) · [完整 BibTeX](./papers/kt-ft/CITATION.bib)
+[KTransformers-FineTune（KT-FT）](./papers/kt-ft/README_ZH.md) · [arXiv:2612.13730](https://arxiv.org/abs/2612.13730) · [完整 BibTeX](./papers/kt-ft/CITATION.bib)
 
 ```bibtex
 @misc{li2026ktft,
-  title = {{KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning}},
-  author = {Li, Peilin and Hao, Xingxing and Chen, Hongtao and Xie, Weiyu and Zheng, Yaowei and Wu, Bowen and Yang, Yujie and Shen, Huanming and Ou, Qingliang and Zhang, Boxin and Tang, Jingqi and Yuan, Ziwei and Dong, Jianwei and Kuang, Dongdong and Feng, Zhangchi and Dai, Jiaheng and Yang, Qianrui and Chen, Shaoyuan and Wang, Jiahao and Han, Yaochen and Zhu, Yuening and Liao, Jiaqi and Chen, Xianglin and Ai, Zhiyuan and Wu, Yongwei and Zhang, Mingxing},
-  year = {2026},
-  note = {Author preprint, version paper-ktft-v1.1},
-  howpublished = {Author preprint, GitHub},
-  url = {https://github.com/kvcache-ai/ktransformers/tree/paper-ktft-v1.1/papers/kt-ft}
+      title={KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning},
+      author={Peilin Li and Xingxing Hao and Hongtao Chen and Weiyu Xie and Yaowei Zheng and Bowen Wu and Yujie Yang and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Dongdong Kuang and Zhangchi Feng and Jiaheng Dai and Qianrui Yang and Jianwei Dong and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
+      year={2026},
+      eprint={2612.13730},
+      archivePrefix={arXiv},
+      primaryClass={cs.DC},
+      url={https://arxiv.org/abs/2612.13730},
 }
 ```
 
