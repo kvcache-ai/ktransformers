@@ -302,6 +302,35 @@ def test_static_export_rejects_unknown_standard_module(adapter_export):
         module.export(str(source), str(cache), str(adapter), str(output))
 
 
+@pytest.mark.parametrize("component", ["all", "base"])
+@pytest.mark.parametrize("mismatch", ["missing_weight", "wrong_shape"])
+def test_static_export_validates_standard_pairs_before_writing(adapter_export, component, mismatch):
+    module, source, cache, adapter, output, seal = adapter_export
+    path = adapter / "adapter_model.safetensors"
+    original = path.read_bytes()
+    tensors = {key: value.clone() for key, value in load_file(path).items()}
+    if mismatch == "missing_weight":
+        tensors = {key.replace("q_a_proj", "q_b_proj"): value for key, value in tensors.items()}
+        message = "no matching base weight"
+    else:
+        key = next(key for key in tensors if key.endswith(".lora_B.weight"))
+        tensors[key] = tensors[key][:-1].contiguous()
+        message = "LoRA shape mismatch"
+    save_file(tensors, path)
+    seal()
+
+    with pytest.raises(KTArtifactError, match=message):
+        module.export(str(source), str(cache), str(adapter), str(output), component)
+    assert not output.exists()
+
+    path.write_bytes(original)
+    seal()
+    report = module.export(str(source), str(cache), str(adapter), str(output), component)
+    assert report["status"] == "ready"
+    weights = load_file(output / "model" / "non-experts-000.safetensors")
+    assert torch.all(weights["layers.0.attn.wq_a.weight"] == (1.0 if component == "all" else 0.5))
+
+
 def test_static_baseline_can_match_the_expert_forward_kernel(adapter_export):
     module, source, cache, adapter, output, _ = adapter_export
     report = module.export(
