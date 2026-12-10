@@ -6,6 +6,7 @@ This module provides utilities to:
 - Provide installation instructions when SGLang is not found
 """
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -238,6 +239,9 @@ def check_sglang_and_warn() -> bool:
     return True
 
 
+CACHE_SCHEMA_VERSION = 2
+
+
 def _get_sglang_kt_kernel_cache_path() -> Path:
     """Get the path to the sglang kt-kernel support cache file."""
     cache_dir = Path.home() / ".ktransformers" / "cache"
@@ -245,31 +249,97 @@ def _get_sglang_kt_kernel_cache_path() -> Path:
     return cache_dir / "sglang_kt_kernel_supported"
 
 
+def _get_sglang_cache_identity() -> Optional[dict]:
+    """Describe the interpreter and SGLang installation a verdict belongs to.
+
+    ``~/.ktransformers`` is shared by every virtual environment on the machine,
+    so the cached "supported" verdict is only meaningful for the interpreter
+    and SGLang package that produced it.
+
+    Returns:
+        A dict with ``interpreter``, ``package``, ``version`` and ``module``
+        keys, or None when SGLang cannot be imported.
+    """
+    try:
+        import sglang
+    except Exception:
+        return None
+
+    from importlib import metadata as importlib_metadata
+
+    package = None
+    version = None
+    for dist_name in ("sglang-kt", "sglang"):
+        try:
+            version = importlib_metadata.version(dist_name)
+            package = dist_name
+            break
+        except importlib_metadata.PackageNotFoundError:
+            continue
+
+    module_file = getattr(sglang, "__file__", None)
+    return {
+        "interpreter": sys.executable,
+        "package": package,
+        "version": version,
+        "module": str(Path(module_file).resolve()) if module_file else None,
+    }
+
+
 def _is_sglang_kt_kernel_cache_valid() -> bool:
     """Check if the sglang kt-kernel support cache is valid.
 
     The cache is considered valid if:
-    1. The cache file exists
-    2. The cache file contains 'true' (indicating previous check passed)
+    1. The cache file exists and holds a supported verdict in the current schema
+    2. The verdict was produced by the current interpreter and SGLang package
+
+    A legacy plain-text ``true`` file is not trusted: it carries no identity
+    and may belong to another environment.
 
     Returns:
         True if cache is valid and indicates support, False otherwise.
     """
     cache_path = _get_sglang_kt_kernel_cache_path()
-    if cache_path.exists():
-        try:
-            content = cache_path.read_text().strip().lower()
-            return content == "true"
-        except (OSError, IOError):
-            pass
-    return False
+    if not cache_path.exists():
+        return False
+
+    try:
+        payload = json.loads(cache_path.read_text())
+    except (OSError, ValueError):
+        return False
+
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("schema") != CACHE_SCHEMA_VERSION or payload.get("supported") is not True:
+        return False
+
+    identity = _get_sglang_cache_identity()
+    if identity is None:
+        return False
+    return all(payload.get(key) == value for key, value in identity.items())
 
 
 def _save_sglang_kt_kernel_cache(supported: bool) -> None:
-    """Save the sglang kt-kernel support check result to cache."""
+    """Save the sglang kt-kernel support check result to cache.
+
+    A positive verdict is stored together with the environment identity that
+    produced it. A negative result removes any older verdict so it cannot be
+    reused after the environment changed back.
+    """
     cache_path = _get_sglang_kt_kernel_cache_path()
     try:
-        cache_path.write_text("true" if supported else "false")
+        if not supported:
+            if cache_path.exists():
+                cache_path.unlink()
+            return
+
+        identity = _get_sglang_cache_identity()
+        if identity is None:
+            # Cannot bind the verdict to an environment; do not cache it.
+            return
+
+        payload = {"schema": CACHE_SCHEMA_VERSION, "supported": True, **identity}
+        cache_path.write_text(json.dumps(payload))
     except (OSError, IOError):
         pass  # Ignore cache write errors
 
@@ -291,7 +361,8 @@ def check_sglang_kt_kernel_support(use_cache: bool = True, silent: bool = False)
     output contains the `--kt-gpu-prefill-token-threshold` parameter. This parameter
     is only available in the kvcache-ai/sglang fork, not in the official sglang.
 
-    The result is cached after the first successful check to avoid repeated checks.
+    A successful result is cached for the current interpreter and SGLang
+    package (see ``_get_sglang_cache_identity``) to avoid repeated checks.
 
     Args:
         use_cache: If True, use cached result if available. Default is True.
@@ -332,9 +403,9 @@ def check_sglang_kt_kernel_support(use_cache: bool = True, silent: bool = False)
         # Check if --kt-gpu-prefill-token-threshold is in the help output
         supported = "--kt-gpu-prefill-token-threshold" in help_output
 
-        # Save to cache if supported
-        if supported:
-            _save_sglang_kt_kernel_cache(True)
+        # Cache the verdict for this interpreter and SGLang package; drop any
+        # older verdict when the check fails.
+        _save_sglang_kt_kernel_cache(supported)
 
         return {
             "supported": supported,
