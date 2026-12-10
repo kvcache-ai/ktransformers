@@ -19,8 +19,15 @@ from typing import Optional, Tuple
 from abc import ABC, abstractmethod
 
 from ..experts_base import KExpertsCPUBuffer, _MoEBase
+from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
 from .shm_hub import get_shm_hub, shm_hub_enabled
-from .backend import is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
+
+
+_ARM_SFT = is_arm_sft_build()
+
+
+def _non_blocking_copy(device):
+    return not _ARM_SFT or torch.device(device).type != "npu"
 
 
 def _supports_authoritative_optimizer_grads(
@@ -620,6 +627,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     ) -> torch.device:
         """Copy inputs to CPU buffer, return input device."""
         input_device = hidden_states.device
+        # The CPU worker consumes these buffers as soon as the copies return.
+        asynchronous = _non_blocking_copy(input_device)
         buffer.bsz_tensor[0] = qlen
         # Shared-memory hub: rows the ranks already wrote in place are not copied.
         for src, dst, dtype in (
@@ -628,7 +637,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             (weights, buffer.weights_cpu, torch.float32),
         ):
             if not _is_buffer_prefix(src, dst):
-                dst[:qlen].copy_(src.to(dtype), non_blocking=True)
+                dst[:qlen].copy_(src.to(dtype), non_blocking=asynchronous)
         if input_device.type == "cuda":
             torch.cuda.synchronize(input_device)
         return input_device
@@ -646,7 +655,9 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         if isinstance(output_device, str) and output_device == RETURN_BUFFER_VIEW:
             return buffer.output_cpu[:qlen]
         if output_device is not None:
-            return buffer.output_cpu[:qlen].to(device=output_device, non_blocking=True)
+            return buffer.output_cpu[:qlen].to(
+                device=output_device, non_blocking=_non_blocking_copy(output_device)
+            )
         else:
             return buffer.output_cpu[:qlen].clone()
 
@@ -716,7 +727,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         assert output is not None
         try:
             if output_device is not None:
-                return output.to(device=output_device, non_blocking=True)
+                return output.to(device=output_device, non_blocking=_non_blocking_copy(output_device))
             return output
         except Exception as exc:
             self.poison_checkpoint_output(exc)
@@ -733,8 +744,12 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         if isinstance(output_device, str) and output_device == RETURN_BUFFER_VIEW:
             return buffer.grad_input_cpu[:qlen], buffer.grad_weights[:qlen]
         if output_device is not None:
-            grad_input = buffer.grad_input_cpu[:qlen].to(device=output_device, non_blocking=True)
-            grad_weights = buffer.grad_weights[:qlen].to(device=output_device, non_blocking=True)
+            grad_input = buffer.grad_input_cpu[:qlen].to(
+                device=output_device, non_blocking=_non_blocking_copy(output_device)
+            )
+            grad_weights = buffer.grad_weights[:qlen].to(
+                device=output_device, non_blocking=_non_blocking_copy(output_device)
+            )
         else:
             grad_input = buffer.grad_input_cpu[:qlen].clone()
             grad_weights = buffer.grad_weights[:qlen].clone()
