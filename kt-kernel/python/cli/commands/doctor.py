@@ -61,11 +61,11 @@ def _get_kt_kernel_info() -> dict:
         variants = set()
         for so_file in so_files:
             basename = os.path.basename(so_file)
-            if "_kt_kernel_ext_" in basename:
+            if basename.startswith("_kt_kernel_ext_"):
                 # Extract variant from _kt_kernel_ext_amx.cpython-311-x86_64-linux-gnu.so
-                parts = basename.split("_")
-                if len(parts) >= 4:
-                    variant = parts[3]  # "amx" from "_kt_kernel_ext_amx..."
+                module_name = basename.split(".", 1)[0]
+                variant = module_name.removeprefix("_kt_kernel_ext_")
+                if variant:
                     if variant.startswith("avx"):
                         # Normalize avx variants
                         if variant in ["avx512", "avx512_bf16", "avx512_vbmi", "avx512_vnni", "avx512_base"]:
