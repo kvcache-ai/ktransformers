@@ -41,7 +41,7 @@ class UserModel:
 
     def __post_init__(self):
         """Ensure ID is set after initialization"""
-        if self.id is None:
+        if not self.id:
             import uuid
 
             self.id = str(uuid.uuid4())
@@ -101,17 +101,10 @@ class UserModelRegistry:
 
             # Load models
             models_data = data.get("models", [])
+            needs_save = any(not m.get("id") for m in models_data)
             self.models = [UserModel.from_dict(m) for m in models_data]
 
-            # Migrate: ensure all models have UUIDs (for backward compatibility)
-            needs_save = False
-            for model in self.models:
-                if model.id is None:
-                    import uuid
-
-                    model.id = str(uuid.uuid4())
-                    needs_save = True
-
+            # Migrate: persist generated UUIDs for legacy entries without one
             if needs_save:
                 self.save()
 
