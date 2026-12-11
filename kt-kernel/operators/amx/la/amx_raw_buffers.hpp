@@ -395,8 +395,8 @@ struct BufferBFP8Impl {
     int k_block_begin = k_begin / K_BLOCK * K_BLOCK;
     k_begin -= k_block_begin;
     int k_block_size = std::min(K_BLOCK, k - k_block_begin);
-    return b + (size_t)n_block_begin * k + (size_t)k_block_begin * n_block_size +
-           (size_t)n_begin * k_block_size + (size_t)k_begin * N_STEP;
+    return b + (size_t)n_block_begin * k + (size_t)k_block_begin * n_block_size + (size_t)n_begin * k_block_size +
+           (size_t)k_begin * N_STEP;
   }
 
   /**
@@ -491,8 +491,8 @@ struct BufferBFP8Impl {
     if (k_group_size != FP8_BLOCK || src.k_group_size != FP8_BLOCK) {
       throw std::invalid_argument("FP8 BufferB transpose requires 128x128 block scales");
     }
-    if (N_BLOCK != FP8_BLOCK || N_STEP != 32 || K_STEP != 32 || n % FP8_BLOCK != 0 ||
-        k % FP8_BLOCK != 0 || src.n % FP8_BLOCK != 0 || src.k % FP8_BLOCK != 0) {
+    if (N_BLOCK != FP8_BLOCK || N_STEP != 32 || K_STEP != 32 || n % FP8_BLOCK != 0 || k % FP8_BLOCK != 0 ||
+        src.n % FP8_BLOCK != 0 || src.k % FP8_BLOCK != 0) {
       throw std::invalid_argument("FP8 BufferB transpose requires 128-aligned local matrix dimensions");
     }
 
@@ -504,8 +504,8 @@ struct BufferBFP8Impl {
 
     for (int dst_bn = dst_bn_begin; dst_bn < dst_bn_end; ++dst_bn) {
       for (int dst_bk = 0; dst_bk < dst_k_blocks; ++dst_bk) {
-        std::memcpy(d + (size_t)dst_bn * dst_k_blocks + dst_bk,
-                    src.d + (size_t)dst_bk * src_k_blocks + dst_bn, sizeof(float));
+        std::memcpy(d + (size_t)dst_bn * dst_k_blocks + dst_bk, src.d + (size_t)dst_bk * src_k_blocks + dst_bn,
+                    sizeof(float));
       }
     }
 
@@ -535,8 +535,7 @@ struct BufferBFP8Impl {
         const uint64_t word = packed_words[8 * column_pair + packed_group];
         for (int row_in_group = 0; row_in_group < 4; ++row_in_group) {
           const uint16_t pair = static_cast<uint16_t>(word >> (16 * row_in_group));
-          const size_t offset =
-              (size_t)(logical_group * 4 + row_in_group) * K_STEP + column_pair * 2;
+          const size_t offset = (size_t)(logical_group * 4 + row_in_group) * K_STEP + column_pair * 2;
           std::memcpy(logical + offset, &pair, sizeof(pair));
         }
       }
@@ -551,8 +550,7 @@ struct BufferBFP8Impl {
         uint64_t word = 0;
         for (int row_in_group = 0; row_in_group < 4; ++row_in_group) {
           uint16_t pair;
-          const size_t offset =
-              (size_t)(logical_group * 4 + row_in_group) * K_STEP + column_pair * 2;
+          const size_t offset = (size_t)(logical_group * 4 + row_in_group) * K_STEP + column_pair * 2;
           std::memcpy(&pair, logical + offset, sizeof(pair));
           word |= static_cast<uint64_t>(pair) << (16 * row_in_group);
         }
@@ -629,6 +627,21 @@ struct BufferCFP32Impl {
     int n_block_size = std::min(N_BLOCK, n - n_block_begin);
     n_begin -= n_block_begin;
     return c + m_block_size * n_block_begin + m_begin * n_block_size + n_begin * M_STEP;
+  }
+
+  // to_mat over an explicit N_STEP-aligned column range that need not be a whole N_BLOCK.
+  void to_mat_range(int m, ggml_bf16_t* dst, int n_start, int n_end) {
+    assert(m <= max_m);
+    for (int m_begin = 0; m_begin < m; m_begin += M_STEP) {
+      for (int n_begin = n_start; n_begin < n_end; n_begin += N_STEP) {
+        float* tile = get_submat(m, n, m_begin, n_begin);
+        for (int i = 0; i < M_STEP && m_begin + i < m; i++) {
+          __m512* x0 = (__m512*)(tile + i * N_STEP);
+          __m512* x1 = (__m512*)(tile + i * N_STEP + 16);
+          avx512_32xfp32_to_32xbf16(x0, x1, (__m512i*)(dst + (m_begin + i) * n + n_begin));
+        }
+      }
+    }
   }
 };
 
