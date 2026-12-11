@@ -180,18 +180,19 @@ def quant(
     moe_result = None  # Store for later use when registering quantized model
     try:
         moe_result = analyze_moe_model(str(input_path), use_cache=True)
-        if not moe_result or not moe_result.get("is_moe"):
-            print_error("Only MoE models can be quantized to AMX format")
-            console.print()
-            console.print(f"  The model at {input_path} is not a MoE model.")
-            console.print("  AMX quantization is designed for MoE models (e.g., DeepSeek-V3).")
-            raise typer.Exit(1)
     except Exception as e:
         print_warning(f"Could not detect MoE information: {e}")
         console.print()
         if not yes:
             if not confirm("Continue quantization anyway?", default=False):
                 raise typer.Exit(1)
+    else:
+        if not moe_result or not moe_result.get("is_moe"):
+            print_error("Only MoE models can be quantized to AMX format")
+            console.print()
+            console.print(f"  The model at {input_path} is not a MoE model.")
+            console.print("  AMX quantization is designed for MoE models (e.g., DeepSeek-V3).")
+            raise typer.Exit(1)
 
     # Detect CPU configuration and resolve output path (only needed in non-interactive mode)
     if not is_interactive:
