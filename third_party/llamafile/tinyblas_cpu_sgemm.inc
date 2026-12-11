@@ -49,6 +49,36 @@
 
 namespace {
 
+#if defined(__AVX2__) && defined(__F16C__)
+float dot_mxfp4_q8_0_avx2(long blocks, const block_mxfp4* weights, const block_q8_0* activations) {
+    // Twice the E2M1 values, with the factor of one half folded into the block scale.
+    const __m128i codes = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask = _mm_set1_epi8(15);
+    float sum = 0.0f;
+    for (long i = 0; i < blocks; ++i) {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(weights[i].qs));
+        const __m128i low = _mm_shuffle_epi8(codes, _mm_and_si128(packed, mask));
+        const __m128i high = _mm_shuffle_epi8(codes, _mm_and_si128(_mm_srli_epi16(packed, 4), mask));
+        const auto* q = reinterpret_cast<const __m128i*>(activations[i].qs);
+        const __m256i first = _mm256_madd_epi16(_mm256_cvtepi8_epi16(low), _mm256_cvtepi8_epi16(_mm_loadu_si128(q)));
+        const __m256i last = _mm256_madd_epi16(_mm256_cvtepi8_epi16(high), _mm256_cvtepi8_epi16(_mm_loadu_si128(q + 1)));
+        const __m256i pairs = _mm256_add_epi32(first, last);
+        __m128i total = _mm_add_epi32(_mm256_castsi256_si128(pairs), _mm256_extracti128_si256(pairs, 1));
+        total = _mm_hadd_epi32(total, total);
+        total = _mm_hadd_epi32(total, total);
+
+        const uint32_t exponent = weights[i].e;
+        const uint32_t bits = exponent < 2 ? (0x00200000u << exponent) : ((exponent - 1) << 23);
+        float half_scale;
+        memcpy(&half_scale, &bits, sizeof(half_scale));
+        // Multiply the scales before the integer dot, even in fast-math builds.
+        const __m128 scale = _mm_mul_ss(_mm_set_ss(half_scale), _mm_set_ss(_cvtsh_ss(activations[i].d)));
+        sum += _mm_cvtss_f32(scale) * _mm_cvtsi128_si32(total);
+    }
+    return sum;
+}
+#endif
+
 template <typename TC>
 bool llamafile_sgemm_impl(long m, long n, long k, const void* A, long lda, const void* B, long ldb, TC* C, long ldc, int ith, int nth, int task, int Atype, int Btype, int Ctype, int precision) {
     switch (Atype) {
@@ -274,6 +304,10 @@ bool llamafile_sgemm_impl(long m, long n, long k, const void* A, long lda, const
                 const long i = job % m;
                 const long j = job / m;
                 float value = 0.0f;
+#if defined(__AVX2__) && defined(__F16C__)
+                // On AVX2/F16C builds, use the specialized MXFP4 dot product instead.
+                value = dot_mxfp4_q8_0_avx2(k, a + i * lda, b + j * ldb);
+#else
                 ggml_vec_dot_mxfp4_q8_0(
                     k * QK_MXFP4,
                     &value,
@@ -283,6 +317,7 @@ bool llamafile_sgemm_impl(long m, long n, long k, const void* A, long lda, const
                     b + j * ldb,
                     0,
                     1);
+#endif
                 C[j * ldc + i] = static_cast<TC>(value);
             }
             return true;
