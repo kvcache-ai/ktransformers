@@ -20,6 +20,10 @@ from kt_kernel.sft.artifacts import (
     project_kt_routed_experts_out_of_device_map,
 )
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 HIDDEN_SIZE = 4
 INTERMEDIATE_SIZE = 3
