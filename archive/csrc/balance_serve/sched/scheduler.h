@@ -46,7 +46,7 @@ struct SampleOptions {
 };
 
 struct Settings {
-  // something is aukward here, kvc2 only use model_name and quant_type to get
+  // something is awkward here, kvc2 only use model_name and quant_type to get
   // model infos.
   ModelName model_name;
   QuantType quant_type;
