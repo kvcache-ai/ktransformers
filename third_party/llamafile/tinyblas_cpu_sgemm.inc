@@ -263,12 +263,118 @@ bool llamafile_sgemm_impl(long m, long n, long k, const void* A, long lda, const
             if (task != GGML_TASK_TYPE_COMPUTE)
                 return true;
 
-            // MXFP4 is an upstream GGML type, but llamafile has no native
-            // tinyBLAS tile for it yet.  Use the GGML vec-dot implementation
-            // (NEON accelerated on AArch64) so LLAMAFILE MoE can consume
-            // MXFP4 GGUF weights instead of rejecting them at first token.
             const block_mxfp4* a = static_cast<const block_mxfp4*>(A);
             const block_q8_0* b = static_cast<const block_q8_0*>(B);
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+            // ARM64 NEON 4-row MXFP4 x Q8_0 microkernel: loads each Q8_0 activation block once
+            // across 4 weight rows, uses a branchless 256-entry E8M0->FP32/2 LUT, and preserves
+            // the exact 2-block (sumv0 + sumv1) accumulation order of ggml_vec_dot_mxfp4_q8_0.
+            static constexpr int8_t kMxfp4Vals[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            static const float* const kE8m0Half = []() -> const float* {
+                alignas(64) static float lut[256];
+                for (int e = 0; e < 256; ++e) {
+                    uint32_t bits = (e < 2) ? (0x00200000u << e) : (static_cast<uint32_t>(e - 1) << 23);
+                    float f;
+                    memcpy(&f, &bits, sizeof(float));
+                    lut[e] = f;
+                }
+                return lut;
+            }();
+            const int8x16_t values = vld1q_s8(kMxfp4Vals);
+            const uint8x16_t m4b = vdupq_n_u8(0x0f);
+            const long nb = k;
+            const long m4 = m & ~3L;
+            const long tiles4 = (m4 >> 2) * n;
+            const int pf_blocks = (nb >= 32) ? 16 : 0;
+            for (long tile = ith; tile < tiles4; tile += nth) {
+                const long i = (tile % (m4 >> 2)) << 2;
+                const long j = tile / (m4 >> 2);
+                const block_mxfp4* __restrict r0 = a + (i + 0) * lda;
+                const block_mxfp4* __restrict r1 = a + (i + 1) * lda;
+                const block_mxfp4* __restrict r2 = a + (i + 2) * lda;
+                const block_mxfp4* __restrict r3 = a + (i + 3) * lda;
+                const block_q8_0* __restrict y = b + j * ldb;
+                if (pf_blocks == 0 && i + 7 < m) {
+                    __builtin_prefetch(a + (i + 4) * lda, 0, 0);
+                    __builtin_prefetch(a + (i + 5) * lda, 0, 0);
+                    __builtin_prefetch(a + (i + 6) * lda, 0, 0);
+                    __builtin_prefetch(a + (i + 7) * lda, 0, 0);
+                }
+                float32x4_t s0_0 = vdupq_n_f32(0.0f), s0_1 = vdupq_n_f32(0.0f);
+                float32x4_t s1_0 = vdupq_n_f32(0.0f), s1_1 = vdupq_n_f32(0.0f);
+                float32x4_t s2_0 = vdupq_n_f32(0.0f), s2_1 = vdupq_n_f32(0.0f);
+                float32x4_t s3_0 = vdupq_n_f32(0.0f), s3_1 = vdupq_n_f32(0.0f);
+                long ib = 0;
+                for (; ib + 1 < nb; ib += 2) {
+                    if (pf_blocks && ib + pf_blocks < nb) {
+                        __builtin_prefetch(r0 + ib + pf_blocks, 0, 0);
+                        __builtin_prefetch(r1 + ib + pf_blocks, 0, 0);
+                        __builtin_prefetch(r2 + ib + pf_blocks, 0, 0);
+                        __builtin_prefetch(r3 + ib + pf_blocks, 0, 0);
+                    }
+                    const int8x16_t y0_lo = vld1q_s8(y[ib + 0].qs);
+                    const int8x16_t y0_hi = vld1q_s8(y[ib + 0].qs + 16);
+                    const int8x16_t y1_lo = vld1q_s8(y[ib + 1].qs);
+                    const int8x16_t y1_hi = vld1q_s8(y[ib + 1].qs + 16);
+                    const float dy0 = GGML_FP16_TO_FP32(y[ib + 0].d);
+                    const float dy1 = GGML_FP16_TO_FP32(y[ib + 1].d);
+
+#define KT_MXFP4_ROW_STEP(RP, S0, S1)                                                                   \
+    do {                                                                                                \
+        const uint8x16_t b0 = vld1q_u8((RP)[ib + 0].qs);                                                \
+        const uint8x16_t b1 = vld1q_u8((RP)[ib + 1].qs);                                                \
+        const int8x16_t q0_lo = vqtbl1q_s8(values, vandq_u8(b0, m4b));                                  \
+        const int8x16_t q0_hi = vqtbl1q_s8(values, vshrq_n_u8(b0, 4));                                  \
+        const int8x16_t q1_lo = vqtbl1q_s8(values, vandq_u8(b1, m4b));                                  \
+        const int8x16_t q1_hi = vqtbl1q_s8(values, vshrq_n_u8(b1, 4));                                  \
+        const int32x4_t p0 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q0_lo, y0_lo), q0_hi, y0_hi);          \
+        const int32x4_t p1 = vdotq_s32(vdotq_s32(vdupq_n_s32(0), q1_lo, y1_lo), q1_hi, y1_hi);          \
+        (S0) = vfmaq_n_f32((S0), vcvtq_f32_s32(p0), kE8m0Half[(RP)[ib + 0].e] * dy0);                   \
+        (S1) = vfmaq_n_f32((S1), vcvtq_f32_s32(p1), kE8m0Half[(RP)[ib + 1].e] * dy1);                   \
+    } while (0)
+                    KT_MXFP4_ROW_STEP(r0, s0_0, s0_1);
+                    KT_MXFP4_ROW_STEP(r1, s1_0, s1_1);
+                    KT_MXFP4_ROW_STEP(r2, s2_0, s2_1);
+                    KT_MXFP4_ROW_STEP(r3, s3_0, s3_1);
+#undef KT_MXFP4_ROW_STEP
+                }
+                float res[4] = {
+                    vaddvq_f32(vaddq_f32(s0_0, s0_1)),
+                    vaddvq_f32(vaddq_f32(s1_0, s1_1)),
+                    vaddvq_f32(vaddq_f32(s2_0, s2_1)),
+                    vaddvq_f32(vaddq_f32(s3_0, s3_1)),
+                };
+                if (ib < nb) {
+                    const block_mxfp4* rows[4] = {r0, r1, r2, r3};
+                    for (int rr = 0; rr < 4; ++rr) {
+                        const float d = GGML_FP16_TO_FP32(y[ib].d) * kE8m0Half[rows[rr][ib].e];
+                        int sumi1 = 0, sumi2 = 0;
+                        for (int q = 0; q < QK_MXFP4 / 2; ++q) {
+                            sumi1 += y[ib].qs[q] * kMxfp4Vals[rows[rr][ib].qs[q] & 0xf];
+                            sumi2 += y[ib].qs[q + QK_MXFP4 / 2] * kMxfp4Vals[rows[rr][ib].qs[q] >> 4];
+                        }
+                        res[rr] += d * (sumi1 + sumi2);
+                    }
+                }
+                TC* dst = C + j * ldc + i;
+                dst[0] = static_cast<TC>(res[0]);
+                dst[1] = static_cast<TC>(res[1]);
+                dst[2] = static_cast<TC>(res[2]);
+                dst[3] = static_cast<TC>(res[3]);
+            }
+            if (m4 < m) {
+                const long rem_m = m - m4;
+                const long rem_jobs = rem_m * n;
+                for (long job = ith; job < rem_jobs; job += nth) {
+                    const long i = m4 + job % rem_m;
+                    const long j = job / rem_m;
+                    float value = 0.0f;
+                    ggml_vec_dot_mxfp4_q8_0(k * QK_MXFP4, &value, 0, a + i * lda, 0, b + j * ldb, 0, 1);
+                    C[j * ldc + i] = static_cast<TC>(value);
+                }
+            }
+            return true;
+#else
             const long jobs = m * n;
             for (long job = ith; job < jobs; job += nth) {
                 const long i = job % m;
@@ -286,6 +392,7 @@ bool llamafile_sgemm_impl(long m, long n, long k, const void* A, long lda, const
                 C[j * ldc + i] = static_cast<TC>(value);
             }
             return true;
+#endif
         }
 
         default:

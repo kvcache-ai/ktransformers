@@ -736,6 +736,59 @@ class BaseMoEWrapper(_MoEBase, ABC):
         allow_pending = 1 if BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx, False) else 0
         self.cpu_infer.sync(allow_pending)
 
+    def launch_pinned_forward_direct_ascend(
+        self,
+        hidden_states: torch.Tensor,
+        stream_handle: int,
+        callback_owners: list,
+    ) -> bool:
+        """Capture a native Ascend callback and retain its owners in the graph's list.
+
+        Call after the input copies on the capture stream. Keep ``callback_owners``
+        alive until the graph is retired and any pending replay has completed.
+        Returns ``False`` when the caller should use the Python callback.
+        """
+        launch = getattr(self.moe, "launch_ascend_graph_forward", None)
+        if (
+            hidden_states.device.type != "npu"
+            or launch is None
+            or self.max_deferred_experts_per_token > 0
+            or BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
+        ):
+            return False
+        self._check_qlen_fits_cpp_buffers(hidden_states)
+        flat_hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        (
+            input_tensor_cpu,
+            immediate_experts_ids_cpu,
+            _deferred_experts_ids_cpu,
+            weights_cpu,
+            output_cpu,
+            bsz_tensor_cpu,
+            _output_gpu,
+        ) = KExpertsCPUBuffer.get_buffer(flat_hidden_states, self.num_experts_per_tok)
+
+        current_slot = self.layer_idx % KExpertsCPUBuffer.buffer_depth
+        bsz_slot_tensor = bsz_tensor_cpu[current_slot]
+        ids_slot = immediate_experts_ids_cpu[current_slot]
+        weights_slot = weights_cpu[current_slot]
+        input_slot = input_tensor_cpu[current_slot]
+        output_slot = output_cpu[current_slot]
+
+        launch(
+            stream_handle,
+            bsz_slot_tensor.data_ptr(),
+            ids_slot.size(-1),
+            ids_slot.data_ptr(),
+            weights_slot.data_ptr(),
+            input_slot.data_ptr(),
+            output_slot.data_ptr(),
+            callback_owners,
+            (bsz_slot_tensor, ids_slot, weights_slot, input_slot, output_slot, self),
+        )
+        BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = False
+        return True
+
     def submit_forward(
         self,
         hidden_states: torch.Tensor,
