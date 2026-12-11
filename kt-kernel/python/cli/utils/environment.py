@@ -394,7 +394,7 @@ def _parse_cpu_flags(flags: list[str]) -> list[str]:
         "avx512vl": "AVX512VL",
         "avx512dq": "AVX512DQ",
         "avx512cd": "AVX512CD",
-        "avx512vnni": "AVX512VNNI",
+        "avx512_vnni": "AVX512VNNI",
         "avx512_bf16": "AVX512BF16",
         "avx512_fp16": "AVX512FP16",
         "avx_vnni": "AVX-VNNI",
