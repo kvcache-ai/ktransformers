@@ -8,6 +8,10 @@ from torch.utils.checkpoint import checkpoint
 
 from kt_kernel.sft.layer import KTMoELayerWrapper
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 class _LoRARouter(torch.nn.Module):
     def __init__(self, base=None, detach_output: bool = False):

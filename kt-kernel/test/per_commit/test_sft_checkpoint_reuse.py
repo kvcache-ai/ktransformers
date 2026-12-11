@@ -23,6 +23,10 @@ from kt_kernel.sft.layer import (
 )
 from kt_kernel.sft.wrapper import _supports_checkpoint_forward_reuse
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=30, suite="default")
+
 
 def test_checkpoint_forward_reuse_supports_pure_full_and_lora_modes():
     assert _supports_checkpoint_forward_reuse(full_weight_grad=True, lora_rank=0)

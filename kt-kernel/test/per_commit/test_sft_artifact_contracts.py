@@ -37,6 +37,10 @@ from kt_kernel.sft.lora import (
 )
 from kt_kernel.sft.weights import get_kt_expert_placeholders
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 def _sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()

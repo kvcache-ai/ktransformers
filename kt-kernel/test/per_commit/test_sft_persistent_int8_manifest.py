@@ -8,6 +8,10 @@ import pytest
 
 from kt_kernel.sft import weight_manifest
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 def _make_tree(
     tmp_path: Path,

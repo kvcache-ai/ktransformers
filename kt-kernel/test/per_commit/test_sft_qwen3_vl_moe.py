@@ -11,6 +11,10 @@ import torch
 from kt_kernel.sft.layer import KTMoELayerWrapper
 from kt_kernel.sft.weights import extract_moe_weights
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 MODULE_PATH = Path(__file__).resolve().parents[2] / "python" / "sft" / "arch.py"
 SPEC = importlib.util.spec_from_file_location("kt_sft_arch_under_test", MODULE_PATH)
