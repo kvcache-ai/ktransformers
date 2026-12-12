@@ -43,7 +43,7 @@ def find_available_port(host: str, start_port: int, max_attempts: int = 100) -> 
         - found: True if an available port was found
         - port_number: The available port number (or start_port if not found)
     """
-    for port in range(start_port, start_port + max_attempts):
+    for port in range(start_port, min(start_port + max_attempts, 65536)):
         if is_port_available(host, port):
             return True, port
 
