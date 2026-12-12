@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import atexit
+import errno
 import json
 import os
 from pathlib import Path
@@ -72,15 +73,36 @@ def _validate_owned_root(
     return resolved
 
 
+def _atomic_write_json(target: Path, data: dict[str, Any]) -> None:
+    temporary = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    payload = json.dumps(data, sort_keys=True, separators=(",", ":"))
+    handle = temporary.open("x", encoding="utf-8")
+    try:
+        with handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    except OSError:
+        # A short write on a full tmpfs must release its blocks before retry.
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def _atomic_write_manifest(root: Path, manifest: dict[str, Any]) -> None:
-    target = root / MANIFEST_NAME
-    temporary = root / f".{MANIFEST_NAME}.{os.getpid()}.tmp"
-    payload = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
-    with temporary.open("x", encoding="utf-8") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, target)
+    _atomic_write_json(root / MANIFEST_NAME, manifest)
+
+
+def _publisher_prefix(run_id: str) -> str:
+    return f".kt-publisher-v{SCHEMA_VERSION}-{os.getuid()}-{run_id}."
+
+
+def _release_lease_block(staging: Path, run_id: str) -> Path:
+    # An empty marker preserves ownership without using a tmpfs data block.
+    marker = staging / f"{_publisher_prefix(run_id)}{os.getpid()}"
+    marker.touch(mode=0o600, exist_ok=False)
+    (staging / STAGING_LEASE_NAME).unlink()
+    return marker
 
 
 def _scan_layer(
@@ -178,7 +200,8 @@ def publish_ephemeral_int8_weights(
         )
     staging = _validate_owned_root(staging_root, run_id=run_id, staging=True)
     lease_path = staging / STAGING_LEASE_NAME
-    if lease_path.exists() or lease_path.is_symlink():
+    leased = lease_path.exists() or lease_path.is_symlink()
+    if leased:
         if lease_path.is_symlink() or not lease_path.is_file():
             raise ValueError(f"unsafe ephemeral staging lease: {lease_path}")
         with lease_path.open("r", encoding="utf-8") as handle:
@@ -194,9 +217,17 @@ def publish_ephemeral_int8_weights(
                     f"ephemeral staging lease {key} mismatch: "
                     f"expected {expected!r}, got {lease.get(key)!r}"
                 )
-        lease_path.unlink()
+        # The converter has exited. Track the publisher until the manifest is complete.
+        try:
+            write_ephemeral_staging_lease(staging, run_id=run_id, producer_pid=os.getpid())
+        except OSError as exc:
+            if exc.errno != errno.ENOSPC:
+                raise
+            lease_path = _release_lease_block(staging, run_id)
     unique_layers = sorted(set(int(index) for index in layer_indices))
     expected_root_entries = {f"_layer_{index}" for index in unique_layers}
+    if leased:
+        expected_root_entries.add(lease_path.name)
     actual_root_entries = {entry.name for entry in staging.iterdir()}
     if actual_root_entries != expected_root_entries:
         raise ValueError(
@@ -231,11 +262,20 @@ def publish_ephemeral_int8_weights(
         "layers": layers,
         "bytes": sum(layer["bytes"] for layer in layers),
     }
-    _atomic_write_manifest(staging, manifest)
+    try:
+        _atomic_write_manifest(staging, manifest)
+    except OSError as exc:
+        if exc.errno != errno.ENOSPC or not leased or lease_path.name != STAGING_LEASE_NAME:
+            raise
+        lease_path = _release_lease_block(staging, run_id)
+        _atomic_write_manifest(staging, manifest)
 
     ready = staging.with_name(f"kt-int8-{run_id}")
     if ready.exists() or ready.is_symlink():
         raise FileExistsError(f"ephemeral INT8 ready root already exists: {ready}")
+    if leased:
+        # The manifest now identifies the publisher until the atomic rename.
+        lease_path.unlink()
     os.replace(staging, ready)
     return ready
 
@@ -277,14 +317,17 @@ def write_ephemeral_staging_lease(
         "owner_uid": os.getuid(),
         "producer_pid": int(producer_pid),
     }
-    target = root / STAGING_LEASE_NAME
-    temporary = root / f".{STAGING_LEASE_NAME}.{os.getpid()}.tmp"
-    payload = json.dumps(lease, sort_keys=True, separators=(",", ":"))
-    with temporary.open("x", encoding="utf-8") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, target)
+    _atomic_write_json(root / STAGING_LEASE_NAME, lease)
+
+
+def _producer_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except (OSError, OverflowError):
+        pass  # An inconclusive probe must preserve staging.
+    return False
 
 
 def reclaim_stale_ephemeral_int8_staging(
@@ -295,10 +338,31 @@ def reclaim_stale_ephemeral_int8_staging(
     """Remove a strict, owned staging tree only when its recorded producer is gone."""
     root = _validate_owned_root(staging_root, run_id=run_id, staging=True)
     lease_path = root / STAGING_LEASE_NAME
+    has_lease = lease_path.exists() or lease_path.is_symlink()
+    markers = [p for p in root.iterdir() if p.name.startswith(".kt-publisher-")]
+    if markers:
+        marker = markers[0]
+        info = marker.lstat()
+        pid = marker.name.removeprefix(_publisher_prefix(run_id))
+        if (
+            len(markers) != 1
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or info.st_size != 0
+            or info.st_nlink != 1
+            or not re.fullmatch(r"[1-9][0-9]*", pid)
+        ):
+            raise RuntimeError(f"refusing to reclaim staging root with invalid publisher marker: {root}")
+        # Both records may exist while releasing the lease block.
+        if not _producer_gone(int(pid)):
+            return False
+        if not has_lease:
+            cleanup_ephemeral_int8_staging(root, run_id=run_id)
+            return True
+    if not has_lease:
+        lease_path = root / MANIFEST_NAME
     if lease_path.is_symlink() or not lease_path.is_file():
-        raise RuntimeError(
-            f"refusing to reclaim staging root without a regular {STAGING_LEASE_NAME}: {root}"
-        )
+        raise RuntimeError(f"refusing to reclaim staging root without a regular {lease_path.name}: {root}")
     with lease_path.open("r", encoding="utf-8") as handle:
         lease = json.load(handle)
     expected = {
@@ -306,6 +370,8 @@ def reclaim_stale_ephemeral_int8_staging(
         "run_id": run_id,
         "owner_uid": os.getuid(),
     }
+    if not has_lease:
+        expected.update(state="ready", expert_weight_format="int8", backend="AMXINT8")
     for key, value in expected.items():
         if lease.get(key) != value:
             raise RuntimeError(
@@ -317,8 +383,24 @@ def reclaim_stale_ephemeral_int8_staging(
         raise RuntimeError(
             "refusing to reclaim staging root with an invalid producer_pid"
         )
-    if Path(f"/proc/{producer_pid}").exists():
+    if not _producer_gone(producer_pid):
         return False
+    if not has_lease:
+        # Only accept the exact tree produced by the interrupted publisher.
+        layers = lease.get("layers")
+        if not isinstance(layers, list) or not layers:
+            raise RuntimeError("refusing to reclaim staging without manifest layers")
+        expected_entries = {MANIFEST_NAME, *(f"_layer_{layer['index']}" for layer in layers)}
+        if {entry.name for entry in root.iterdir()} != expected_entries:
+            raise RuntimeError("refusing to reclaim staging with unexpected entries")
+        numa_count = int(lease["threadpool_count"])
+        expert_num = int(lease["expert_num"])
+        for layer in layers:
+            # Bound the scan to three projections with quant and scale files.
+            if numa_count <= 0 or expert_num <= 0 or len(layer["files"]) != 6 * numa_count * expert_num:
+                raise RuntimeError("refusing to reclaim staging with invalid layer dimensions")
+            if _scan_layer(root, int(layer["index"]), numa_count=numa_count, expert_num=expert_num) != layer:
+                raise RuntimeError("refusing to reclaim staging with a mismatched layer")
     cleanup_ephemeral_int8_staging(root, run_id=run_id)
     return True
 
