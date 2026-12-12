@@ -28,6 +28,33 @@ class TestModelScanner(unittest.TestCase):
 
                     self.assertCountEqual(models[directory][3], [f"model-0.{suffix}", f"model-1.{suffix}"])
 
+    def test_fractional_byte_minimum_rounds_up(self):
+        cases = ((1.5 / 1024**3, 1, 2), (0.1, 107_374_182, 107_374_183))
+        for suffix in ("gguf", "safetensors"):
+            for minimum, below, at in cases:
+                with self.subTest(suffix=suffix, minimum=minimum), TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    (root / "config.json").write_text("{}")
+                    for name, size in (("below", below), ("at", at)):
+                        with (root / f"{name}.{suffix}").open("wb") as model:
+                            model.truncate(size)
+
+                    models = scan_directory_for_models(directory, min_file_size_gb=minimum)
+
+                    self.assertEqual(models[directory][3], [f"at.{suffix}"])
+
+    def test_zero_minimum_excludes_empty_files(self):
+        for suffix in ("gguf", "safetensors"):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as directory:
+                root = Path(directory)
+                (root / "config.json").write_text("{}")
+                (root / f"empty.{suffix}").touch()
+                (root / f"nonempty.{suffix}").write_bytes(b"x")
+
+                models = scan_directory_for_models(directory, min_file_size_gb=0)
+
+                self.assertEqual(models[directory][3], [f"nonempty.{suffix}"])
+
 
 if __name__ == "__main__":
     unittest.main()
