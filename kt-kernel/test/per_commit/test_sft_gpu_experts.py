@@ -51,17 +51,21 @@ def test_expert_math_and_weight_supply():
         # Cancellation can shrink da without shrinking BF16 rounding error. Use the norm of
         # the unsummed terms as a floor, then check the dot against the BF16 output for scale/sign errors.
         da_scale = torch.maximum(da_ref.norm(), (gy.double() * y_ref).norm())
+        # With grad_y = y, da is a sum of squares. Check each token so omissions cannot cancel or be diluted.
+        _, da_energy, _ = expert_backward(x, a, y, w, dw_scale=0.125)
+        energy = y.double().square().sum(dim=-1)
         errs = {
             "y": rel(y, y_ref),
             "dx": rel(dx, dx_ref),
             "da": float((da.double() - da_ref).norm() / da_scale.clamp_min(1e-30)),
             "da_from_y": rel(da, (gy.double() * y.double()).sum(dim=-1)),
+            "da_energy": float(((da_energy.double() - energy).abs() / energy.clamp_min(1e-30)).max()),
             "dW_gate": rel(dw.gate, 0.125 * dwg_ref),
             "dW_up": rel(dw.up, 0.125 * dwu_ref),
             "dW_down": rel(dw.down, 0.125 * dwd_ref),
         }
-        # BF16 storage of inputs/intermediates: expect ~1e-2 relative L2 at most.
-        failures += [f"M={M} {k}={v:.3e}" for k, v in errs.items() if v > 2e-2]
+        # BF16 rounding typically gives ~1e-2 relative error. Require <= so NaNs fail too.
+        failures += [f"M={M} {k}={v:.3e}" for k, v in errs.items() if not v <= 2e-2]
 
     # supply pipeline: copies arrive intact and in order
     E = 5
