@@ -48,10 +48,14 @@ def test_expert_math_and_weight_supply():
         y_ref, dx_ref, da_ref, dwg_ref, dwu_ref, dwd_ref = reference(x, a, gy, w)
         y = expert_forward(x, w)
         dx, da, dw = expert_backward(x, a, gy, w, dw_scale=0.125)
+        # Cancellation can shrink da without shrinking BF16 rounding error. Use the norm of
+        # the unsummed terms as a floor, then check the dot against the BF16 output for scale/sign errors.
+        da_scale = torch.maximum(da_ref.norm(), (gy.double() * y_ref).norm())
         errs = {
             "y": rel(y, y_ref),
             "dx": rel(dx, dx_ref),
-            "da": rel(da, da_ref),
+            "da": float((da.double() - da_ref).norm() / da_scale.clamp_min(1e-30)),
+            "da_from_y": rel(da, (gy.double() * y.double()).sum(dim=-1)),
             "dW_gate": rel(dw.gate, 0.125 * dwg_ref),
             "dW_up": rel(dw.up, 0.125 * dwu_ref),
             "dW_down": rel(dw.down, 0.125 * dwd_ref),
