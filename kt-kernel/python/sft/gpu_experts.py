@@ -72,8 +72,10 @@ class ExpertWeightSupply:
     """Two-slot H2D pipeline over [E, I, H] / [E, H, I] pinned CPU weights."""
 
     def __init__(self, device: torch.device, intermediate: int, hidden: int, dtype=torch.bfloat16):
-        self.device = device
-        self.stream = torch.cuda.Stream(device=device)
+        self.device = torch.device(device)
+        self._runtime = torch.get_device_module(self.device)
+        # CPU streams are synchronous and take no device argument.
+        self.stream = self._runtime.Stream() if self.device.type == "cpu" else self._runtime.Stream(device=self.device)
         self.slots = [
             ExpertWeights(
                 gate=torch.empty(intermediate, hidden, device=device, dtype=dtype),
@@ -82,10 +84,10 @@ class ExpertWeightSupply:
             )
             for _ in range(2)
         ]
-        self._ready = [torch.cuda.Event() for _ in range(2)]
-        self._free = [torch.cuda.Event() for _ in range(2)]
+        self._ready = [self._runtime.Event() for _ in self.slots]
+        self._free = [self._runtime.Event() for _ in self.slots]
         for ev in self._free:
-            ev.record(torch.cuda.current_stream(device))
+            ev.record(self._runtime.current_stream(self.device))
 
     def iterate(self, experts: list[int], gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor):
         """Yield (expert_id, ExpertWeights) with the next expert's copy in flight.
@@ -93,12 +95,12 @@ class ExpertWeightSupply:
         The consumer must finish issuing work on the current stream for a slot
         before advancing; the slot is recycled once that work completes.
         """
-        compute = torch.cuda.current_stream(self.device)
+        compute = self._runtime.current_stream(self.device)
 
         def issue(i: int) -> None:
             slot = i % 2
             e = experts[i]
-            with torch.cuda.stream(self.stream):
+            with self._runtime.stream(self.stream):
                 self.stream.wait_event(self._free[slot])
                 s = self.slots[slot]
                 s.gate.copy_(gate[e], non_blocking=True)
