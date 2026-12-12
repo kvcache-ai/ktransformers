@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import errno
 import importlib.util
+import json
 import os
 from pathlib import Path
 import sys
@@ -35,7 +37,10 @@ def _make_staging(tmp_path: Path, run_id: str = "pytest-run") -> Path:
 
 def _publish(tmp_path: Path, monkeypatch, run_id: str = "pytest-run") -> Path:
     monkeypatch.setattr(ephemeral, "_EPHEMERAL_BASE", tmp_path)
-    staging = _make_staging(tmp_path, run_id)
+    return _publish_staging(_make_staging(tmp_path, run_id), run_id)
+
+
+def _publish_staging(staging, run_id="pytest-run"):
     return ephemeral.publish_ephemeral_int8_weights(
         staging,
         run_id=run_id,
@@ -158,3 +163,155 @@ def test_live_staging_lease_is_never_reclaimed(tmp_path, monkeypatch):
         run_id="pytest-run",
     )
     assert staging.exists()
+
+
+@pytest.fixture
+def leased(tmp_path, monkeypatch):
+    monkeypatch.setattr(ephemeral, "_EPHEMERAL_BASE", tmp_path)
+    staging = _make_staging(tmp_path)
+    # Simulate the converter having exited before its parent publishes.
+    ephemeral.write_ephemeral_staging_lease(staging, run_id="pytest-run", producer_pid=2**30)
+    return staging
+
+
+def _reclaim(staging):
+    return ephemeral.reclaim_stale_ephemeral_int8_staging(staging, run_id="pytest-run")
+
+
+@pytest.mark.parametrize("error", [None, PermissionError, OSError])
+def test_missing_proc_entry_does_not_prove_exit(leased, monkeypatch, error):
+    def probe(pid, sig):
+        assert (pid, sig) == (2**30, 0)
+        if error:
+            raise error
+
+    monkeypatch.setattr(os, "kill", probe)
+    assert not _reclaim(leased)
+    assert leased.is_dir()
+
+
+@pytest.mark.parametrize("point", ["scan", "manifest", "full", "rename"])
+def test_interrupted_publication_is_reclaimable(leased, monkeypatch, point):
+    def stop(*args, **kwargs):
+        if point == "full":
+            raise OSError(errno.ENOSPC, "full")
+        raise InterruptedError
+
+    def exited(pid, sig):
+        assert (pid, sig) == (os.getpid(), 0)
+        raise ProcessLookupError
+
+    if point == "rename":
+        replace = os.replace
+
+        def before_rename(src, dst):
+            if src == leased:
+                assert not (leased / ephemeral.STAGING_LEASE_NAME).exists()
+                stop()
+            replace(src, dst)
+
+        monkeypatch.setattr(os, "replace", before_rename)
+    else:
+        monkeypatch.setattr(ephemeral, "_scan_layer" if point == "scan" else "_atomic_write_manifest", stop)
+    with pytest.raises(OSError if point == "full" else InterruptedError) as exc:
+        _publish_staging(leased)
+    if point == "full":
+        assert exc.value.errno == errno.ENOSPC
+        assert not (leased / ephemeral.STAGING_LEASE_NAME).exists()
+    assert not _reclaim(leased)
+    monkeypatch.setattr(os, "kill", exited)
+    assert _reclaim(leased)
+    assert not leased.exists()
+
+
+@pytest.mark.parametrize("full_at", [None, ephemeral.STAGING_LEASE_NAME, ephemeral.MANIFEST_NAME])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_publish_and_reuse_run_id(leased, monkeypatch, full_at, interrupt):
+    ready = leased.with_name("kt-int8-pytest-run")
+    files = {p.relative_to(leased): p.stat().st_ino for p in leased.rglob("*.kt")}
+    lease = leased / ephemeral.STAGING_LEASE_NAME
+    replace = os.replace
+
+    def publish(src, dst):
+        if dst.name == full_at and lease.exists():
+            raise OSError(errno.ENOSPC, "full")
+        if dst.name == ephemeral.MANIFEST_NAME:
+            assert not _reclaim(leased)
+        replace(src, dst)
+        if dst == ready and interrupt:
+            raise InterruptedError("published")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", publish)
+        if interrupt:
+            with pytest.raises(InterruptedError, match="published"):
+                _publish_staging(leased)
+        else:
+            assert _publish_staging(leased) == ready
+    assert not leased.exists()
+    assert {p.relative_to(ready): p.stat().st_ino for p in ready.rglob("*.kt")} == files
+    store = _open(ready)
+    store.consume_layer(3)
+    store.consume_layer(4)
+    store.finish()
+    assert not ready.exists()
+    leased.mkdir()
+
+
+@pytest.mark.parametrize("case", ["missing", "run", "contents", "symlink", "multiple", "handoff"])
+def test_marker_ownership(leased, case):
+    lease = leased / ephemeral.STAGING_LEASE_NAME
+    run_id = "other-run" if case == "run" else "pytest-run"
+    marker = leased / f".kt-publisher-v{ephemeral.SCHEMA_VERSION}-{os.getuid()}-{run_id}.{os.getpid()}"
+    if case == "handoff":
+        marker.touch()
+        assert not _reclaim(leased)
+        return
+    lease.unlink()
+    if case == "symlink":
+        marker.symlink_to(leased / "missing")
+    elif case != "missing":
+        marker.write_bytes(b"x" if case == "contents" else b"")
+        if case == "multiple":
+            marker.with_suffix(".123456").touch()
+    with pytest.raises(RuntimeError):
+        _reclaim(leased)
+    assert leased.exists()
+
+
+@pytest.mark.parametrize("case", ["run_id", "state", "symlink", "extra", "layer", "count", "size"])
+def test_reclaim_refuses_invalid_manifest(leased, case):
+    _publish_staging(leased).rename(leased)
+    manifest = leased / ephemeral.MANIFEST_NAME
+    data = json.loads(manifest.read_text())
+    data["producer_pid"] = 2**30
+    if case in ("run_id", "state"):
+        data[case] = "invalid"
+    elif case == "count":
+        data["expert_num"] += 1
+    elif case == "size":
+        data["layers"][0]["files"][0]["size_bytes"] += 1
+    manifest.write_text(json.dumps(data))
+    if case == "symlink":
+        target = manifest.rename(leased.parent / "other")
+        manifest.symlink_to(target)
+    elif case in ("extra", "layer"):
+        root = leased if case == "extra" else leased / "_layer_3" / "_numa_0"
+        (root / "unlisted").touch()
+    with pytest.raises((RuntimeError, ValueError)):
+        _reclaim(leased)
+    assert len(list(leased.rglob("*.kt"))) == 48
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_reader_rejects_unlisted_lease(tmp_path, monkeypatch, symlink):
+    ready = _publish(tmp_path, monkeypatch)
+    lease = ready / ephemeral.STAGING_LEASE_NAME
+    if symlink:
+        lease.symlink_to(tmp_path / "other")
+    record = json.loads((ready / ephemeral.MANIFEST_NAME).read_text())
+    record["producer_pid"] = 2**30
+    lease.write_text(json.dumps(record))
+    with pytest.raises(ValueError):
+        _open(ready)
+    assert json.loads(lease.read_text()) == record
