@@ -25,6 +25,7 @@ import os
 
 import torch
 
+from .expert_runtime import synchronize_stream
 from .gpu_experts import ExpertWeights, ExpertWeightSupply, expert_backward, expert_forward
 from .hub_io import HubIO
 from .placement import CPU, CostModel, plan_layer
@@ -49,7 +50,7 @@ class GpuOffload:
         self.io = hub_io
         self.hub = hub_io.hub
         self.rank = hub_io.rank
-        self.device = device
+        self.device = torch.device(device)
         self.num_gpus = num_gpus
         self.model: CostModel | None = None  # built from the first layer's geometry
         self._supply: ExpertWeightSupply | None = None
@@ -215,7 +216,7 @@ class GpuOffload:
             g_gate[e].copy_(dw.gate, non_blocking=True)
             g_up[e].copy_(dw.up, non_blocking=True)
             g_down[e].copy_(dw.down, non_blocking=True)
-        torch.cuda.current_stream(self.device).synchronize()
+        synchronize_stream(self.device)
 
     def clear_stale_gpu_grads(self, layer_idx: int, num_experts: int) -> None:
         """Rank 0: zero grads of experts GPU-written last window and inactive now.
