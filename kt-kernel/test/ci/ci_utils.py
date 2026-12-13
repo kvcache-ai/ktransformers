@@ -121,18 +121,20 @@ def run_unittest_files(files: List[TestFile], timeout_per_file: float, continue_
             nonlocal process
 
             filename = os.path.join(os.getcwd(), filename)
-            command = (
-                ["python3", filename]
-                if _has_standalone_entrypoint(filename)
-                else [sys.executable, "-m", "pytest", filename]
-            )
+            command = [sys.executable, "-m", "pytest", filename]
+            env = os.environ.copy()
+            if _has_standalone_entrypoint(filename):
+                command = [sys.executable, filename]
+                # A direct script adds its own directory, not the suite root.
+                suite_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                env["PYTHONPATH"] = os.pathsep.join(filter(None, (suite_root, env.get("PYTHONPATH"))))
             print(
                 f".\n.\nBegin ({i}/{len(files) - 1}):\n{' '.join(command)}\n.\n.\n",
                 flush=True,
             )
             tic = time.perf_counter()
 
-            process = subprocess.Popen(command, stdout=None, stderr=None, env=os.environ)
+            process = subprocess.Popen(command, stdout=None, stderr=None, env=env)
             process.wait()
             elapsed = time.perf_counter() - tic
 
