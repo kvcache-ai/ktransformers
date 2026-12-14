@@ -27,7 +27,14 @@ def source(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "-q", str(root)], check=True)
     (root / "tracked").write_text("original\n")
     (root / "python").mkdir()
-    (root / "python/pyproject.toml").write_text('[project]\ndependencies = ["kt-kernel==0.1", "torch==2.9.1"]\n')
+    dependencies = [
+        "kt-kernel==0.1",
+        "torch==2.9.1",
+        "accelerate-kt==1.14.0.post4.dev20260928",
+        "transformers-kt==5.6.0.post6.dev20260928",
+        "other==1.0.dev20260928",
+    ]
+    (root / "python/pyproject.toml").write_text("[project]\ndependencies = " + json.dumps(dependencies) + "\n")
     subprocess.run(["git", "-C", str(root), "add", "tracked", "python/pyproject.toml"], check=True)
     subprocess.run(
         [
@@ -61,7 +68,14 @@ def test_exports_pin_preserves_runtime_and_dirty_source(source, tmp_path):
     assert not (output / ".git").exists()
     version = module.runpy.run_path(str(module.REPO_ROOT / "version.py"))["__version__"]
     project = module.tomllib.loads((output / "python/pyproject.toml").read_text())
-    assert project["project"]["dependencies"] == [f"kt-kernel=={version}", "torch==2.9.1"]
+    assert project["project"]["dependencies"] == [
+        f"kt-kernel=={version}",
+        "torch==2.9.1",
+        "accelerate-kt==1.14.0.post3",
+        "transformers-kt==5.6.0.post5",
+        "other==1.0.dev20260928",
+    ]
+    assert (source / "python/pyproject.toml").read_text().count(".dev20260928") == 3
     assert json.loads((output / ".kt-sglang-source.json").read_text()) == {
         "source_commit": module.PINNED_SGLANG,
         "kernel_version": version,

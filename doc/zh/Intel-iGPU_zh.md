@@ -1,5 +1,7 @@
 # Intel iGPU XMX 后端：使用方法
 
+首次配置 Intel NPU？请从[混合推理入门：安装、启动与分流验证](Intel-Hybrid-Inference_zh.md)开始。
+
 本后端在 KTransformers 混合推理中将 routed experts 交给 Intel iGPU，Attention、
 Embedding、LM Head 和配置在 NVIDIA 上的专家仍由 CUDA 执行。当前实现不是纯 Intel GPU 模型运行器。
 
@@ -8,6 +10,7 @@ Embedding、LM Head 和配置在 NVIDIA 上的专家仍由 CUDA 执行。当前�
 group128，单个 CPUInfer/NUMA pool、单请求。其它平台和模型形状尚未获得相同的性能验证。
 
 源码构建、环境版本和驱动检查见 [环境安装](Intel-iGPU-Installation_zh.md)。
+Panther Lake 的实验配置见 [Intel NPU 与 iGPU 混合专家 prefill](Intel-NPU-Prefill_zh.md)。
 
 ## 完整启动命令
 
