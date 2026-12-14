@@ -9,10 +9,29 @@ from ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=0.1, suite="default")
 
-from kt_kernel.cli.utils.model_scanner import scan_directory_for_models
+from kt_kernel.cli.utils.model_scanner import discover_models, scan_directory_for_models
 
 
 class TestModelScanner(unittest.TestCase):
+    def test_discovery_honors_size_and_depth_per_mount(self):
+        with TemporaryDirectory() as tmp:
+            mounts = []
+            for suffix in ("gguf", "safetensors"):
+                mount = Path(tmp) / suffix
+                mounts.append(str(mount))
+                for name, gib in (("small", 1), ("large", 3), ("nested/deep", 5)):
+                    folder = mount / name
+                    folder.mkdir(parents=True)
+                    (folder / "config.json").write_text("{}")
+                    with (folder / f"model.{suffix}").open("wb") as weights:
+                        weights.truncate(gib * 1024**3)
+
+            for minimum, expected in ((1, ["small", "large"]), (4, [])):
+                with self.subTest(minimum=minimum):
+                    models = discover_models(mounts, min_size_gb=minimum, max_depth=2)
+                    paths = [str(Path(d) / name) for d in mounts for name in expected]
+                    self.assertCountEqual([m.path for m in models], paths)
+
     def test_inclusive_minimum_file_size(self):
         for suffix in ("gguf", "safetensors"):
             for minimum in (2, 1.5):
