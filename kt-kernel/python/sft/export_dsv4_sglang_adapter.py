@@ -75,6 +75,11 @@ def _validate_fused_experts(path, config, rank):
                 raise KTArtifactError(f"non-finite fused expert LoRA: {name}")
 
 
+def _validate_lora_shape(module, a, b, shape, rank):
+    if len(shape) != 2 or tuple(a.shape) != (rank, shape[1]) or tuple(b.shape) != (shape[0], rank):
+        raise KTArtifactError(f"LoRA shape mismatch: {module}")
+
+
 def export(
     source_path,
     cache_path,
@@ -158,6 +163,11 @@ def export(
         pair[match[2]] = tensor
     if not pairs or any(set(pair) != {"A", "B"} for pair in pairs.values()):
         raise KTArtifactError("incomplete standard LoRA A/B pairs")
+    for module, pair in pairs.items():
+        spec = plan.manifest["tensors"].get(f"{module}.weight")
+        if spec is None:
+            raise KTArtifactError(f"standard LoRA pair has no matching base weight: {module}")
+        _validate_lora_shape(module, pair["A"], pair["B"], spec["shape"], rank)
     source = inspect_native_checkpoint(source_path)
     _validate_fused_experts(adapter / FUSED_EXPERT_LORA_NAME, source["config"], rank)
     reverse = {
@@ -178,11 +188,7 @@ def export(
             if module in pairs:
                 covered.add(module)
                 a, b = pairs[module]["A"], pairs[module]["B"]
-                if tuple(a.shape) != (rank, weight.shape[1]) or tuple(b.shape) != (
-                    weight.shape[0],
-                    rank,
-                ):
-                    raise KTArtifactError(f"LoRA shape mismatch: {module}")
+                _validate_lora_shape(module, a, b, weight.shape, rank)
                 if component in {"all", "nonexperts"}:
                     weight = (
                         weight.float() + (alpha / rank) * (b.float() @ a.float())

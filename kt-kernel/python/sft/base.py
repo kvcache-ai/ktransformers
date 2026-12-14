@@ -19,8 +19,9 @@ from typing import Optional, Tuple
 from abc import ABC, abstractmethod
 
 from ..experts_base import KExpertsCPUBuffer, _MoEBase
-from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
+from .expert_runtime import synchronize_device
 from .shm_hub import get_shm_hub, shm_hub_enabled
+from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
 
 
 _ARM_SFT = is_arm_sft_build()
@@ -627,8 +628,6 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
     ) -> torch.device:
         """Copy inputs to CPU buffer, return input device."""
         input_device = hidden_states.device
-        # The CPU worker consumes these buffers as soon as the copies return.
-        asynchronous = _non_blocking_copy(input_device)
         buffer.bsz_tensor[0] = qlen
         # Shared-memory hub: rows the ranks already wrote in place are not copied.
         for src, dst, dtype in (
@@ -637,9 +636,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             (weights, buffer.weights_cpu, torch.float32),
         ):
             if not _is_buffer_prefix(src, dst):
-                dst[:qlen].copy_(src.to(dtype), non_blocking=asynchronous)
-        if input_device.type == "cuda":
-            torch.cuda.synchronize(input_device)
+                dst[:qlen].copy_(src.to(dtype), non_blocking=True)
+        synchronize_device(input_device)
         return input_device
 
     def _copy_grad_output_to_cpu(self, buffer: KExpertsSFTBuffer, grad_output: torch.Tensor, qlen: int):
@@ -647,8 +645,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         if _is_buffer_prefix(grad_output, buffer.grad_output_cpu):
             return
         input_device = grad_output.device
-        if input_device.type == "cuda":
-            torch.cuda.synchronize(input_device)
+        synchronize_device(input_device)
         buffer.grad_output_cpu[:qlen].copy_(grad_output.to(torch.bfloat16))
 
     def _return_output(self, buffer: KExpertsSFTBuffer, qlen: int, output_device: Optional[torch.device]):

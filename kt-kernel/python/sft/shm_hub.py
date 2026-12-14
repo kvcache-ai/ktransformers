@@ -1,11 +1,10 @@
-"""Process-shared, CUDA-registered host memory for multi-rank KT SFT.
+"""Process-shared host memory for multi-rank KT SFT.
 
 Rank 0 owns the KT CPU backend.  Tensors that peer ranks must DMA directly
 (expert weights, their authoritative gradients, MoE IO rows) are allocated by
 rank 0 as files under ``/dev/shm/<tag>/`` and mapped ``MAP_SHARED`` by every
-rank.  Each process registers its mapping with ``cudaHostRegister`` so that
-copies between any GPU and the shared memory run at full PCIe bandwidth over
-that GPU's own link.
+rank.  CUDA processes can register their mappings with ``cudaHostRegister``.
+Other runtimes copy directly to and from the shared mappings.
 
 Synchronisation uses :class:`ShmSignal`: one int64 slot per rank, written only
 by its owner.  All ranks perform the same ordered sequence of hub operations,
@@ -19,10 +18,14 @@ import json
 import os
 import shutil
 import time
+from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+
+from .expert_runtime import register_host_memory
 
 __all__ = ["ShmHub", "ShmSignal", "ShmRemoteError", "get_shm_hub", "shm_hub_enabled"]
 
@@ -72,7 +75,7 @@ class ShmHub:
         self.dir = _SHM_ROOT / self.tag
         self.register_cuda = register_cuda
         self._tensors: dict[str, torch.Tensor] = {}
-        self._registered: list[int] = []
+        self._unregister: list[Callable[[], None]] = []
         if self.rank == 0:
             if self.dir.exists():
                 raise RuntimeError(f"KT shm directory already exists: {self.dir}")
@@ -139,25 +142,19 @@ class ShmHub:
     def _map_file(self, path: Path, shape, dtype, numel: int) -> torch.Tensor:
         flat = torch.from_file(str(path), shared=True, size=max(numel, 1), dtype=dtype)
         tensor = flat[:numel].view(shape) if numel else flat[:0].view(shape)
-        if self.register_cuda and numel and torch.cuda.is_available():
-            ptr = flat.data_ptr()
-            err = torch.cuda.cudart().cudaHostRegister(ptr, flat.numel() * flat.element_size(), 0)
-            if int(err) != 0:
-                raise RuntimeError(f"cudaHostRegister failed for {path}: error {int(err)}")
-            self._registered.append(ptr)
+        if self.register_cuda and numel:
+            unregister = register_host_memory(flat, path)
+            if unregister is not None:
+                self._unregister.append(unregister)
         return tensor
 
     # ---------------------------------------------------------------- cleanup
     def cleanup(self) -> None:
         """Unregister local mappings; rank 0 also removes the shm directory."""
-        if torch.cuda.is_available():
-            cudart = torch.cuda.cudart()
-            for ptr in self._registered:
-                try:
-                    cudart.cudaHostUnregister(ptr)
-                except Exception:
-                    pass
-        self._registered.clear()
+        for unregister in self._unregister:
+            with suppress(Exception):
+                unregister()
+        self._unregister.clear()
         self._tensors.clear()
         if self.rank == 0 and self.dir.exists() and not self.dir.is_symlink():
             shutil.rmtree(self.dir, ignore_errors=True)

@@ -1,17 +1,17 @@
-"""GPU math and weight supply for routed experts computed off the CPU backend.
+"""Device math and weight supply for routed experts computed off the CPU backend.
 
 An expert e with routes (token t, slot j, weight a) contributes
 ``Y[t] += a * E(x_t)`` with ``E(x) = W_down (silu(W_gate x) * W_up x)``.
-Backward for one expert (replay + VJP, no saved GPU activations)::
+Backward for one expert (replay + VJP, no saved device activations)::
 
     dE = a * dY[t]           da = <dY[t], E(x_t)>
     dW_down = dE^T h         dh = dE W_down
     dg = dh * u * silu'(g)   du = dh * silu(g)
     dW_gate = dg^T x         dW_up = du^T x       dx = dg W_gate + du W_up
 
-Weights are read from the authoritative BF16 CPU parameters (shared, pinned
-memory) and never owned by the GPU.  ``ExpertWeightSupply`` keeps two device
-slots and prefetches the next expert on a copy stream.
+Weights are read from the authoritative BF16 CPU parameters in shared memory.
+``ExpertWeightSupply`` keeps two device slots and prefetches the next expert
+on a copy stream.
 """
 
 from __future__ import annotations
@@ -69,11 +69,13 @@ def expert_backward(
 
 
 class ExpertWeightSupply:
-    """Two-slot H2D pipeline over [E, I, H] / [E, H, I] pinned CPU weights."""
+    """Two-slot H2D pipeline over [E, I, H] / [E, H, I] shared CPU weights."""
 
     def __init__(self, device: torch.device, intermediate: int, hidden: int, dtype=torch.bfloat16):
-        self.device = device
-        self.stream = torch.cuda.Stream(device=device)
+        self.device = torch.device(device)
+        self._runtime = torch.get_device_module(self.device)
+        # CPU streams are synchronous and take no device argument.
+        self.stream = self._runtime.Stream() if self.device.type == "cpu" else self._runtime.Stream(device=self.device)
         self.slots = [
             ExpertWeights(
                 gate=torch.empty(intermediate, hidden, device=device, dtype=dtype),
@@ -82,10 +84,10 @@ class ExpertWeightSupply:
             )
             for _ in range(2)
         ]
-        self._ready = [torch.cuda.Event() for _ in range(2)]
-        self._free = [torch.cuda.Event() for _ in range(2)]
+        self._ready = [self._runtime.Event() for _ in self.slots]
+        self._free = [self._runtime.Event() for _ in self.slots]
         for ev in self._free:
-            ev.record(torch.cuda.current_stream(device))
+            ev.record(self._runtime.current_stream(self.device))
 
     def iterate(self, experts: list[int], gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor):
         """Yield (expert_id, ExpertWeights) with the next expert's copy in flight.
@@ -93,12 +95,12 @@ class ExpertWeightSupply:
         The consumer must finish issuing work on the current stream for a slot
         before advancing; the slot is recycled once that work completes.
         """
-        compute = torch.cuda.current_stream(self.device)
+        compute = self._runtime.current_stream(self.device)
 
         def issue(i: int) -> None:
             slot = i % 2
             e = experts[i]
-            with torch.cuda.stream(self.stream):
+            with self._runtime.stream(self.stream):
                 self.stream.wait_event(self._free[slot])
                 s = self.slots[slot]
                 s.gate.copy_(gate[e], non_blocking=True)
