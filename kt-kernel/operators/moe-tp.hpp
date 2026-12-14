@@ -207,6 +207,9 @@ class TP_MOE_Common : public MoE_Interface {
     auto start = std::chrono::high_resolution_clock::now();
 #endif
     int qlen = *qlen_ptr;
+    if (maybe_zero_empty_output(qlen, k, expert_ids, output, incremental)) {
+      return;
+    }
 
     auto pool = config.pool;
     pool->dispense_backend()->do_numa_job([this, pool, qlen, k, expert_ids, input, weights](int numa_id) {
@@ -246,6 +249,11 @@ class TP_MOE_Common : public MoE_Interface {
   }
 
   virtual void load_weights() = 0;
+
+  virtual bool maybe_zero_empty_output(int /*qlen*/, int /*k*/, const int64_t* /*expert_ids*/, void* /*output*/,
+                                       bool /*incremental*/) {
+    return false;
+  }
 
   virtual void merge_results(int qlen, void* output) = 0;
 
