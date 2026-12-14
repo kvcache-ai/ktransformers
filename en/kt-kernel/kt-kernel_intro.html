@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-e170bb94.js";
+            window.path_to_searchindex_js = "../../searchindex-1d5b10c9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-56f4e97a.js"></script>
@@ -349,6 +349,20 @@ python -c "import kt_kernel"
 <hr>
 <h3 id="option-2-install-from-source-for-local-use-or-custom-builds"><a class="header" href="#option-2-install-from-source-for-local-use-or-custom-builds">Option 2: Install from Source (For Local Use or Custom Builds)</a></h3>
 <p>Build from source for local installation or when you need AMD (BLIS), ARM (KML), or custom CUDA versions.</p>
+<p>On Linux AArch64 with SVE BF16 and the Ascend toolkit, build the MXFP4 routed-expert training extension with:</p>
+<pre><code class="language-bash">CPUINFER_USE_ASCEND_NPU=1 CPUINFER_ARM_SFT=1 CPUINFER_ARM_SFT_NATIVE_GEMM256=1 pip install .
+</code></pre>
+<p>Use <code>kt_expert_weight_format="mxfp4"</code> with the native checkpoint and a writable
+<code>kt_non_expert_weight_path</code>. For the DeepSeek V4.1 text model, set
+<code>kt_shared_experts_on_cpu=True</code> to compute the shared experts on the host as well.</p>
+<p>Set <code>kt_tp_enabled=True</code> and <code>kt_threadpool_count=2</code> to split the CPU expert
+matrices across two NUMA worker pools. For checkpoints that exceed the memory
+of the worker nodes, launch with <code>numactl --interleave=&lt;nodes&gt;</code> to distribute
+allocations over the selected memory nodes while retaining worker CPU affinity.</p>
+<p>For BF16 expert training on a Linux AArch64 Ascend host with NEON, run this
+from the <code>kt-kernel</code> directory after installing the build prerequisites:</p>
+<pre><code class="language-bash">CPUINFER_USE_ASCEND_NPU=1 CPUINFER_ARM_SFT=1 CPUINFER_ARM_SFT_NEON=1 pip install .
+</code></pre>
 <h4 id="prerequisites"><a class="header" href="#prerequisites">Prerequisites</a></h4>
 <p>First, initialize git submodules and create a conda environment:</p>
 <pre><code class="language-bash">git submodule update --init --recursive
