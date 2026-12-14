@@ -1,4 +1,6 @@
-"""Host-hub expert parallelism: GPUs compute whole experts for all ranks' rows.
+"""On-demand expert parallelism over shared host memory for GPUs and NPUs.
+
+The GPU naming in the placement plan and configuration covers both devices.
 
 Enabled with ``KT_SHM_HUB=1 KT_GPU_EXPERTS=1`` (multi-rank only).  Per layer and
 micro-batch, rank 0 derives a placement ``plan[e] in {-1 (CPU), g (GPU rank)}``
@@ -25,6 +27,7 @@ import os
 
 import torch
 
+from .expert_runtime import synchronize_stream
 from .gpu_experts import ExpertWeights, ExpertWeightSupply, expert_backward, expert_forward
 from .hub_io import HubIO
 from .placement import CPU, CostModel, plan_layer
@@ -43,13 +46,13 @@ def _fixed_topk(layer_idx: int) -> int | None:
 
 
 class GpuOffload:
-    """Per-process GPU expert worker (one per rank / GPU)."""
+    """Per-process expert worker (one device per rank)."""
 
     def __init__(self, hub_io: HubIO, device: torch.device, num_gpus: int):
         self.io = hub_io
         self.hub = hub_io.hub
         self.rank = hub_io.rank
-        self.device = device
+        self.device = torch.device(device)
         self.num_gpus = num_gpus
         self.model: CostModel | None = None  # built from the first layer's geometry
         self._supply: ExpertWeightSupply | None = None
@@ -215,7 +218,7 @@ class GpuOffload:
             g_gate[e].copy_(dw.gate, non_blocking=True)
             g_up[e].copy_(dw.up, non_blocking=True)
             g_down[e].copy_(dw.down, non_blocking=True)
-        torch.cuda.current_stream(self.device).synchronize()
+        synchronize_stream(self.device)
 
     def clear_stale_gpu_grads(self, layer_idx: int, num_experts: int) -> None:
         """Rank 0: zero grads of experts GPU-written last window and inactive now.

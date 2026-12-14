@@ -1,9 +1,7 @@
 """Shared-memory data path for multi-rank KT SFT MoE layers (``KT_SHM_HUB=1``).
 
-Replaces the NCCL gather-to-GPU0 / scatter-from-GPU0 of MoE rows.  Every rank
-copies its own rows directly between its GPU and the rank-0 IO buffer, which
-lives in shared, CUDA-registered host memory; :class:`ShmSignal` orders the
-accesses:
+Each rank copies its own rows directly between its device and the rank-0
+IO buffer in shared host memory.  :class:`ShmSignal` orders the accesses:
 
 * inputs / grad_output: all ranks write their rows, then rendezvous (all wait all).
 * outputs / grad_input: rank 0 computes, posts; peers wait for rank 0 and read.
@@ -17,6 +15,7 @@ from __future__ import annotations
 
 import torch
 
+from .expert_runtime import synchronize_stream
 from .shm_hub import ShmSignal, get_shm_hub
 
 _IO_NAMES = ("input", "expert_ids", "weights", "output", "grad_output", "grad_input", "grad_weights")
@@ -82,8 +81,7 @@ class HubIO:
             return
         target = dst[offset : offset + qlen]
         target.copy_(rows.to(dtype=dst.dtype).reshape(target.shape), non_blocking=True)
-        if rows.device.type == "cuda":
-            torch.cuda.current_stream(rows.device).synchronize()
+        synchronize_stream(rows.device)
 
     @staticmethod
     def read_rows(src: torch.Tensor, offset: int, qlen: int, device: torch.device) -> torch.Tensor:
@@ -91,8 +89,7 @@ class HubIO:
         out = torch.empty((qlen, *src.shape[1:]), dtype=src.dtype, device=device)
         if qlen:
             out.copy_(src[offset : offset + qlen], non_blocking=True)
-            if out.device.type == "cuda":
-                torch.cuda.current_stream(out.device).synchronize()
+            synchronize_stream(out.device)
         return out
 
 
