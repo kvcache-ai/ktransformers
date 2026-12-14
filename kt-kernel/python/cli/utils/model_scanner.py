@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Set, Tuple, Dict
 from collections import defaultdict
+import math
 import os
 import subprocess
 import json
@@ -415,7 +416,7 @@ def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> 
     """
     Scan a directory for models using find command with size filter
 
-    Uses find -size +2G to only locate large model files (>=2GB)
+    Uses a byte threshold to include files exactly at the minimum size.
 
     Args:
         directory: Directory to scan
@@ -426,12 +427,9 @@ def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> 
     """
     model_info = {}
 
-    # Convert GB to find's format (e.g., 2GB = +2G)
-    if min_file_size_gb >= 1.0:
-        size_filter = f"+{int(min_file_size_gb)}G"
-    else:
-        size_mb = int(min_file_size_gb * 1024)
-        size_filter = f"+{size_mb}M"
+    # find -size +Nc means strictly more than N bytes. Keep excluding empty files.
+    min_bytes = math.ceil(min_file_size_gb * 1024**3)
+    size_filter = f"+{max(0, min_bytes - 1)}c"
 
     # 1. Find *.gguf files >= 2GB
     gguf_cmd = ["find", directory, "-name", "*.gguf", "-type", "f", "-size", size_filter, "-printf", "%p\t%s\n"]
@@ -490,7 +488,7 @@ def scan_all_models_with_info(
     Strategy:
     1. Use provided directories or auto-detect root subdirectories
     2. Scan each directory in parallel (one thread per directory)
-    3. Use find -size +2G to find large model files (>=2GB)
+    3. Find large model files (>=2GB)
 
     Args:
         mount_points: Specific directories to scan, or None to auto-detect from / subdirs
