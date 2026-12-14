@@ -19,6 +19,7 @@ from typing import Optional, Tuple
 from abc import ABC, abstractmethod
 
 from ..experts_base import KExpertsCPUBuffer, _MoEBase
+from .expert_runtime import synchronize_device
 from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
 
@@ -629,8 +630,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         ):
             if not _is_buffer_prefix(src, dst):
                 dst[:qlen].copy_(src.to(dtype), non_blocking=True)
-        if input_device.type == "cuda":
-            torch.cuda.synchronize(input_device)
+        synchronize_device(input_device)
         return input_device
 
     def _copy_grad_output_to_cpu(self, buffer: KExpertsSFTBuffer, grad_output: torch.Tensor, qlen: int):
@@ -638,8 +638,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         if _is_buffer_prefix(grad_output, buffer.grad_output_cpu):
             return
         input_device = grad_output.device
-        if input_device.type == "cuda":
-            torch.cuda.synchronize(input_device)
+        synchronize_device(input_device)
         buffer.grad_output_cpu[:qlen].copy_(grad_output.to(torch.bfloat16))
 
     def _return_output(self, buffer: KExpertsSFTBuffer, qlen: int, output_device: Optional[torch.device]):
