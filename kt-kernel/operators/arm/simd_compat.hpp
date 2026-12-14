@@ -57,7 +57,13 @@ inline float32x4_t flush_f32(float32x4_t v) {
   const auto sub = vceqq_u32(vandq_u32(bits, vdupq_n_u32(0x7f800000u)), vdupq_n_u32(0));
   return vreinterpretq_f32_u32(vbslq_u32(sub, vandq_u32(bits, vdupq_n_u32(0x80000000u)), bits));
 }
-inline float32x4_t widen_bf16(uint16x4_t v) { return flush_f32(vreinterpretq_f32_u32(vshll_n_u16(v, 16))); }
+template <bool Mxfp4Weight = false>
+inline float32x4_t widen_bf16(uint16x4_t v) {
+  const auto value = vreinterpretq_f32_u32(vshll_n_u16(v, 16));
+  if constexpr (Mxfp4Weight) return value;
+  return flush_f32(value);
+}
+template <bool Mxfp4Weight = false>
 inline __m512 dpbf16(__m512 source, __m512bh a, __m512bh b) {
   auto out = simde__m512_to_private(source);
   auto ap = simde__m512bh_to_private(a);
@@ -66,8 +72,8 @@ inline __m512 dpbf16(__m512 source, __m512bh a, __m512bh b) {
     const auto av = vld2_u16(reinterpret_cast<const uint16_t*>(&ap) + 2 * lane);
     const auto bv = vld2_u16(reinterpret_cast<const uint16_t*>(&bp) + 2 * lane);
     auto sum = flush_f32(vld1q_f32(reinterpret_cast<float*>(&out) + lane));
-    sum = flush_f32(vfmaq_f32(sum, widen_bf16(av.val[1]), widen_bf16(bv.val[1])));
-    sum = flush_f32(vfmaq_f32(sum, widen_bf16(av.val[0]), widen_bf16(bv.val[0])));
+    sum = flush_f32(vfmaq_f32(sum, widen_bf16(av.val[1]), widen_bf16<Mxfp4Weight>(bv.val[1])));
+    sum = flush_f32(vfmaq_f32(sum, widen_bf16(av.val[0]), widen_bf16<Mxfp4Weight>(bv.val[0])));
     vst1q_f32(reinterpret_cast<float*>(&out) + lane, sum);
   }
   return simde__m512_from_private(out);
@@ -89,6 +95,7 @@ inline svbfloat16_t flush_bf16(svbfloat16_t value) {
 
 // VDPBF16PS accumulates the high product before the low product. BFDOT has
 // different rounding semantics; widening BFMLAL preserves the two FMA steps.
+template <bool Mxfp4Weight = false>
 inline __m512 dpbf16(__m512 source, __m512bh a, __m512bh b) {
   auto result = simde__m512_to_private(source);
   const auto ap = simde__m512bh_to_private(a);
@@ -101,7 +108,8 @@ inline __m512 dpbf16(__m512 source, __m512bh a, __m512bh b) {
     const auto pg = svwhilelt_b32(i, uint64_t(16));
     const auto hp = svwhilelt_b16(i * 2, uint64_t(32));
     const auto av = flush_bf16(svreinterpret_bf16_u16(svld1_u16(hp, aptr + i * 2)));
-    const auto bv = flush_bf16(svreinterpret_bf16_u16(svld1_u16(hp, bptr + i * 2)));
+    auto bv = svreinterpret_bf16_u16(svld1_u16(hp, bptr + i * 2));
+    if constexpr (!Mxfp4Weight) bv = flush_bf16(bv);
     auto acc = flush_fp32(svld1_f32(pg, rptr + i));
     acc = flush_fp32(svbfmlalt_f32(acc, av, bv));
     acc = flush_fp32(svbfmlalb_f32(acc, av, bv));

@@ -164,7 +164,10 @@ struct GemmKernel224MXFP4SmallKGroup {
 
   __attribute__((always_inline)) static inline __m512 mxfp4_dot_bf16(const DequantizedWeight& w,
                                                                      const ActivationBF16& act) {
-#if (defined(__AVX512BF16__) || defined(KT_ARM_SFT))
+#if defined(KT_ARM_SFT)
+    // Unscaled E2M1 weights are signed zeros or normal BF16 values. Group scaling follows the dot.
+    return kt::arm::dpbf16<true>(_mm512_setzero_ps(), act.a, w.d);
+#elif defined(__AVX512BF16__)
     return _mm512_dpbf16_ps(_mm512_setzero_ps(), act.a, w.d);
 #else
     __m512 dot = _mm512_mul_ps(act.a_odd, w.w_odd);
