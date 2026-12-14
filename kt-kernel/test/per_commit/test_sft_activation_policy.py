@@ -80,6 +80,19 @@ def test_activation_policy_defaults_to_recompute_recompute():
     assert policy == config.KTActivationPolicy(cpu="recompute", gpu="recompute")
 
 
+def test_skip_expert_loading_keeps_its_positional_argument(monkeypatch):
+    monkeypatch.setattr(config, "configure_omp_threads", lambda *args, **kwargs: 1)
+    # The eleventh positional argument predates shared-expert CPU placement.
+    args = (None,) * 10 + (True,)
+    legacy = config.KTConfig(*args)
+    assert legacy.kt_skip_expert_loading is True
+    assert legacy.kt_shared_experts_on_cpu is False
+
+    with_shared = config.KTConfig(*args, kt_shared_experts_on_cpu=True)
+    assert with_shared.kt_skip_expert_loading is True
+    assert with_shared.kt_shared_experts_on_cpu is True
+
+
 def _make_mxfp4_config(**overrides):
     values = {
         "kt_backend": "auto",

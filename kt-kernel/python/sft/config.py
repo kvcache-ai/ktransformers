@@ -306,6 +306,8 @@ class KTConfig:
     kt_wrap_fn: Callable[..., Any] | None = None
     kt_wrap_kwargs: dict[str, Any] | None = None
 
+    kt_shared_experts_on_cpu: bool = False
+
     @classmethod
     def from_object(cls, obj: Any) -> "KTConfig":
         """Create KTConfig from a mapping or compatible public container."""
