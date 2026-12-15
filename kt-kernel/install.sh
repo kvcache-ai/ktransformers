@@ -214,6 +214,15 @@ other_gpu_backend_requested() {
   return 1
 }
 
+# True iff CPUINFER_BUILD_ALL_VARIANTS asks for a multi-variant (distribution) build. Accepts the
+# same truthy spellings as setup.py's _env_get_bool.
+multi_variant_build_requested() {
+  case "$(printf '%s' "${CPUINFER_BUILD_ALL_VARIANTS:-}" | tr '[:upper:]' '[:lower:]')" in
+    1|on|true|yes|y|enable|enabled) return 0 ;;
+  esac
+  return 1
+}
+
 # True iff the dev files the KTRANSFORMERS_USE_XPU CMake branch requires are present: the SYCL
 # headers, the Level Zero headers and the ze_loader link library. Sets KT_XPU_MISSING for the
 # caller's message. (setup.py's find_xpu_prerequisites() applies the same test.)
@@ -475,6 +484,12 @@ build_step() {
     # Backends are mutually exclusive; auto-enabling XPU next to an explicitly requested one
     # would abort the build with "GPU backends are mutually exclusive".
     echo "  XPU: ✗ Skipped ($KT_OTHER_GPU_BACKEND was requested explicitly)"
+    export CPUINFER_USE_XPU=0
+  elif multi_variant_build_requested; then
+    # Distribution builds must stay portable: a wheel linked against libsycl cannot be imported on
+    # a host without a SYCL runtime, even for CPU-only use. Exporting 1 here would also bypass
+    # setup.py's own multi-variant guard, which only runs when CPUINFER_USE_XPU is unset.
+    echo "  XPU: ✗ Skipped (multi-variant build; set CPUINFER_USE_XPU=1 to build the bridge into every variant)"
     export CPUINFER_USE_XPU=0
   elif detect_torch_xpu; then
     # torch.xpu alone is not enough: CMake needs the SYCL and Level Zero dev files too. Enabling

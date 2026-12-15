@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Intel XPU auto-detection through both build entry points: ``install.sh build`` and ``pip install .``.
+
+Both entry points end in setup.py, so each case runs the real install.sh and setup.py with the same
+environment: a ``python3`` whose torch reports an XPU, the SYCL and Level Zero dev files the XPU
+branch needs, and a ``cmake`` that records its configure arguments instead of building.
+"""
+
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=20, suite="default")
+
+KT_KERNEL = Path(__file__).resolve().parents[2]
+XPU_ON = "-DKTRANSFORMERS_USE_XPU=ON"
+MULTI_VARIANT_COUNT = 6
+TIMEOUT_S = 100
+
+_cuda_toolkit_visible = bool(
+    os.environ.get("CUDA_HOME") or shutil.which("nvcc") or Path("/usr/local/cuda/bin/nvcc").exists()
+)
+# With a CUDA toolkit present both entry points pick CUDA, which hides the XPU decision under test.
+needs_no_cuda = pytest.mark.skipif(_cuda_toolkit_visible, reason="a CUDA toolkit is visible on this host")
+# install.sh only runs XPU detection in its x86 branch.
+needs_x86 = pytest.mark.skipif(platform.machine().lower() not in ("x86_64", "amd64"), reason="x86-only path")
+
+_FAKE_PYTHON = """\
+#!{real}
+import json, os, sys
+args = sys.argv[1:]
+real = os.environ["XPU_TEST_REAL_PYTHON"]
+if args[:1] == ["-c"] and "torch.xpu.is_available()" in args[1]:
+    sys.exit(0)  # install.sh's and setup.py's torch.xpu probe: report an XPU
+if args[:2] == ["-m", "pip"]:
+    env = {{k: v for k, v in os.environ.items() if k.startswith("CPUINFER_")}}
+    with open(os.environ["XPU_TEST_EVENTS"], "a") as f:
+        f.write(json.dumps({{"kind": "pip", "args": args, "env": env}}) + "\\n")
+    os.execv(real, [real, os.environ["XPU_TEST_DRIVER"]])  # what pip would do next: run setup.py
+os.execv(real, [real, *args])
+"""
+
+_FAKE_CMAKE = """\
+#!{real}
+import json, os, sys
+with open(os.environ["XPU_TEST_EVENTS"], "a") as f:
+    f.write(json.dumps({{"kind": "cmake", "args": sys.argv[1:]}}) + "\\n")
+if sys.argv[1:2] == ["--version"]:
+    print("cmake version 3.28.0")
+"""
+
+# Runs setup.py the way pip's build backend would, with the torch.xpu probe going to the fake python3.
+_DRIVER = """\
+import os, runpy, sys
+setup_py = os.environ["XPU_TEST_SETUP_PY"]
+sys.executable = os.environ["XPU_TEST_FAKE_PYTHON"]
+os.chdir(os.path.dirname(setup_py))
+sys.argv = [setup_py, "build_ext", "--build-temp", os.environ["XPU_TEST_BUILD_TEMP"],
+            "--build-lib", os.environ["XPU_TEST_BUILD_LIB"]]
+runpy.run_path(setup_py, run_name="__main__")
+"""
+
+
+@pytest.fixture
+def build_env(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name, body in (("python3", _FAKE_PYTHON), ("cmake", _FAKE_CMAKE)):
+        (tools / name).write_text(body.format(real=sys.executable))
+        (tools / name).chmod(0o755)
+    driver = tmp_path / "driver.py"
+    driver.write_text(_DRIVER)
+
+    sycl = tmp_path / "oneapi-compiler"
+    conda = tmp_path / "conda-env"
+    for path in (
+        sycl / "include/sycl/sycl.hpp",
+        sycl / "include/level_zero/ze_api.h",
+        conda / "include/level_zero/ze_api.h",
+        conda / "lib/libze_loader.so",
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("")
+
+    # Copy install.sh so its build-directory cleanup cannot touch the checkout.
+    installer = tmp_path / "kt-kernel"
+    installer.mkdir()
+    shutil.copy2(KT_KERNEL / "install.sh", installer / "install.sh")
+
+    scrub = ("CPUINFER_", "KT_", "CMAKE_ARGS", "SYCL_ROOT", "CMPLR_ROOT", "ONEAPI_ROOT", "LEVEL_ZERO_ROOT")
+    env = {k: v for k, v in os.environ.items() if not k.startswith(scrub)}
+    env.update(
+        PATH=str(tools) + os.pathsep + env["PATH"],
+        CONDA_PREFIX=str(conda),
+        CPUINFER_SYCL_ROOT=str(sycl),
+        CPUINFER_PARALLEL="1",
+        XPU_TEST_EVENTS=str(tmp_path / "events.jsonl"),
+        XPU_TEST_REAL_PYTHON=sys.executable,
+        XPU_TEST_FAKE_PYTHON=str(tools / "python3"),
+        XPU_TEST_DRIVER=str(driver),
+        XPU_TEST_SETUP_PY=str(KT_KERNEL / "setup.py"),
+        XPU_TEST_BUILD_TEMP=str(tmp_path / "build-temp"),
+        XPU_TEST_BUILD_LIB=str(tmp_path / "build-lib"),
+    )
+    return installer, env
+
+
+def run_entry(build_env, entry, extra):
+    installer, env = build_env
+    env = env | extra
+    if entry == "install.sh":
+        cmd = ["bash", str(installer / "install.sh"), "build"]
+    else:
+        cmd = [env["XPU_TEST_FAKE_PYTHON"], "-m", "pip", "install", "."]
+    result = subprocess.run(cmd, cwd=installer, env=env, text=True, capture_output=True, timeout=TIMEOUT_S)
+    events_file = Path(env["XPU_TEST_EVENTS"])
+    events = [json.loads(line) for line in events_file.read_text().splitlines()] if events_file.exists() else []
+    pip = [e for e in events if e["kind"] == "pip"]
+    configures = [
+        e["args"] for e in events if e["kind"] == "cmake" and e["args"][:1] not in (["--version"], ["--build"])
+    ]
+    output = result.stdout + result.stderr
+    assert len(pip) == 1, output
+    return pip[0]["env"], configures, output
+
+
+ENTRIES = [pytest.param("install.sh", marks=needs_x86), "pip"]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("spelling", ["1", "ON", "true"])
+def test_multi_variant_build_does_not_auto_enable_xpu(build_env, entry, spelling):
+    env, configures, output = run_entry(build_env, entry, {"CPUINFER_BUILD_ALL_VARIANTS": spelling})
+    assert env.get("CPUINFER_USE_XPU") in (None, "0"), output
+    assert len(configures) == MULTI_VARIANT_COUNT, output
+    assert not any(XPU_ON in args for args in configures), output
+    assert "multi-variant" in output
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_multi_variant_build_keeps_an_explicit_xpu_opt_in(build_env, entry):
+    extra = {"CPUINFER_BUILD_ALL_VARIANTS": "1", "CPUINFER_USE_XPU": "1"}
+    env, configures, output = run_entry(build_env, entry, extra)
+    assert env["CPUINFER_USE_XPU"] == "1", output
+    assert len(configures) == MULTI_VARIANT_COUNT, output
+    assert all(XPU_ON in args for args in configures), output
+
+
+@needs_no_cuda
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_single_variant_build_auto_enables_xpu(build_env, entry):
+    # Positive control: the same environment without CPUINFER_BUILD_ALL_VARIANTS enables the bridge,
+    # so the multi-variant cases above are not passing because detection never fires.
+    env, configures, output = run_entry(build_env, entry, {})
+    assert len(configures) == 1, output
+    assert XPU_ON in configures[0], output
+    if entry == "install.sh":
+        assert env["CPUINFER_USE_XPU"] == "1", output
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))
