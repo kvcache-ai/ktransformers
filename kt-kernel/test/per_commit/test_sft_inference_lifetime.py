@@ -2,6 +2,7 @@
 """Async native tasks must outlive shared-buffer replacement."""
 
 from contextlib import nullcontext
+from functools import partial
 import gc
 from types import SimpleNamespace
 import weakref
@@ -96,12 +97,52 @@ def test_inflight_cpu_scalar_survives_shape_change_until_completion(runtime):
     assert len(wrapper._inference_inflight) == 1
 
 
-def test_pending_submission_cannot_be_overwritten(runtime):
+def _use_synchronous_fallback(wrapper, device_type):
+    """Route ``submit_forward_inference`` to its synchronous path, run through the real
+    ``submit_forward``/``sync_forward``, so a second submit would replace the pending batch."""
+    if device_type == "cpu":
+        del wrapper.cpu_infer.submit_with_cuda_stream  # an extension built without the stream API
+    submitted = []
+    wrapper._cache_depth = 0
+    wrapper._get_buffer = lambda qlen: SimpleNamespace(qlen=qlen)
+    wrapper._copy_inputs_to_buffer = lambda buffer, hidden, *args: setattr(buffer, "hidden", hidden)
+    wrapper._make_forward_task = lambda buffer, save_for_backward: ("forward", buffer.qlen)
+    wrapper._return_output = lambda buffer, qlen, output_device: buffer.hidden
+    wrapper.cpu_infer.submit = submitted.append
+    wrapper.cpu_infer.sync = lambda: None
+    wrapper.submit_forward = partial(BaseSFTMoEWrapper.submit_forward, wrapper)
+    wrapper.sync_forward = partial(BaseSFTMoEWrapper.sync_forward, wrapper)
+
+    def hidden(rows):
+        if device_type == "xpu":
+            return _xpu_hidden_states(rows, 4)
+        return torch.ones(rows, 4, dtype=torch.bfloat16)
+
+    return submitted, hidden
+
+
+@pytest.mark.parametrize("path", ["stream", "xpu-fallback", "no-stream-api-fallback"])
+def test_pending_submission_cannot_be_overwritten(runtime, path):
     wrapper, _, submit, _ = runtime
-    submit(2)
-    with pytest.raises(RuntimeError, match="already pending"):
-        submit(3)
-    BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1)
+    if path == "stream":
+        submit(2)
+        with pytest.raises(RuntimeError, match="already pending"):
+            submit(3)
+        assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1).shape[0] == 2
+    else:
+        submitted, hidden = _use_synchronous_fallback(wrapper, "xpu" if path == "xpu-fallback" else "cpu")
+
+        def submit_fallback(batch):
+            BaseSFTMoEWrapper.submit_forward_inference(
+                wrapper, batch, torch.zeros(batch.shape[0], 2, dtype=torch.int64), torch.ones(batch.shape[0], 2), 1
+            )
+
+        first = hidden(2)
+        submit_fallback(first)
+        with pytest.raises(RuntimeError, match="already pending"):
+            submit_fallback(hidden(3))
+        assert submitted == [("forward", 2)]  # the rejected batch never reached the CPU
+        assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1) is first
     with pytest.raises(RuntimeError, match="No pending inference"):
         BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1)
 
@@ -120,12 +161,12 @@ def test_capture_does_not_query_captured_events(runtime, monkeypatch):
 def _xpu_hidden_states(rows, width):
     """An ``xpu`` input for ``submit_forward_inference``'s device-type branch.
 
-    That branch only reads ``hidden_states.device`` before handing the batch to ``submit_forward``,
-    which this file stubs out anyway, so a device stand-in is enough on a host without an Intel GPU.
+    That branch and the stubbed ``submit_forward`` path only read ``hidden_states.device`` and
+    ``.shape``, so a stand-in with those two is enough on a host without an Intel GPU.
     """
     if getattr(torch, "xpu", None) is not None and torch.xpu.is_available():
         return torch.ones(rows, width, dtype=torch.bfloat16, device="xpu")
-    return SimpleNamespace(device=torch.device("xpu"))
+    return SimpleNamespace(device=torch.device("xpu"), shape=(rows, width))
 
 
 def test_xpu_inference_takes_the_synchronous_fallback(runtime, monkeypatch):

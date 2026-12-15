@@ -905,6 +905,11 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         GPU output buffer. It deliberately avoids the training-oriented
         torch.cuda.synchronize() in _copy_inputs_to_buffer().
         """
+        # Checked before either path is chosen: the synchronous path goes through submit_forward(),
+        # which would replace the pending batch, so the first sync would return the second batch.
+        if getattr(self, "_pending_inference_fallback", False) or hasattr(self, "_pending_inference_buffer"):
+            raise RuntimeError("An inference forward is already pending; call sync_forward_inference() first.")
+
         # The stream path below is written against torch.cuda streams and events (ExternalStream,
         # Event, record_stream), which torch.xpu does not provide; xpu takes the synchronous path.
         if not hasattr(self.cpu_infer, "submit_with_cuda_stream") or hidden_states.device.type == "xpu":
@@ -914,8 +919,6 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             return
 
         self._validate_forward_inputs(hidden_states, expert_ids, weights)
-        if hasattr(self, "_pending_inference_buffer"):
-            raise RuntimeError("An inference forward is already pending; call sync_forward_inference() first.")
         if not torch.cuda.is_current_stream_capturing():
             self._inference_inflight = [
                 (event, buffer) for event, buffer in self._inference_inflight if not event.query()
