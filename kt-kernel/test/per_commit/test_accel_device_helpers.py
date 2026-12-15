@@ -272,6 +272,118 @@ def test_wait_device_xpu_synchronizes_unless_capturing(monkeypatch):
     assert len(_synchronize_calls(fake)) == 1
 
 
+class _RecordingCPUInfer:
+    """CPUInfer stand-in for the synchronous path: records every CPU task it is given."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def submit(self, task):
+        self.events.append(("submit", task))
+
+    def sync(self, allow_pending=0):
+        self.events.append(("sync", allow_pending))
+
+
+class _FakeMoE:
+    def forward_task(self, *args):
+        return "cpu-moe-task"
+
+
+class _FakeXpuTensor:
+    """Just enough of an xpu tensor for the wrapper's host-side bookkeeping."""
+
+    device = None
+    shape = (1, 8)
+
+    def __init__(self):
+        self.device = torch.device("xpu")
+
+    def view(self, *shape):
+        return self
+
+
+def _fake_cpu_buffers():
+    tensors = [torch.zeros(2, 1, 8) for _ in range(5)]
+    bsz = torch.zeros(2, 1, dtype=torch.int32)
+    # input, immediate ids, deferred ids, weights, output, bsz, output_gpu
+    return (tensors[0], tensors[1], tensors[2], tensors[3], tensors[4], bsz, None)
+
+
+def _make_recording_wrapper(monkeypatch, events):
+    """A BaseMoEWrapper whose copies and CPU submissions are recorded, with no extension behind it."""
+
+    class _Wrapper(experts_base.BaseMoEWrapper):
+        def load_weights_from_tensors(self, *args, **kwargs):
+            pass
+
+        def load_weights(self, *args, **kwargs):
+            pass
+
+    monkeypatch.setattr(experts_base.BaseMoEWrapper, "_layer_has_pending_deferred", {})
+    wrapper = object.__new__(_Wrapper)
+    wrapper.layer_idx = 0
+    wrapper.num_experts_per_tok = 1
+    wrapper.max_deferred_experts_per_token = 0
+    wrapper.moe = _FakeMoE()
+    wrapper.cpu_infer = _RecordingCPUInfer(events)
+    wrapper._check_qlen_fits_cpp_buffers = lambda hidden_states: None
+
+    def prepare(hidden_states, topk_ids, topk_weights):
+        events.append(("stage_copies",))
+        return topk_ids, None, _fake_cpu_buffers(), 0, 1
+
+    wrapper._prepare_forward_cpu_buffers = prepare
+    monkeypatch.setattr(experts_base.KExpertsCPUBuffer, "get_buffer", lambda *args, **kwargs: _fake_cpu_buffers())
+    return wrapper
+
+
+def _select_sync_path(monkeypatch, reason):
+    """Make xpu take the synchronous submit/sync path: no bridge in the build, or forced."""
+    if reason == "no-bridge":
+        monkeypatch.delenv("KT_FORCE_SYNC_SUBMIT", raising=False)
+        _install_fake_ext(monkeypatch, experts_base, gpu_backend=None, cpu_infer_cls=_FakeCPUInferNoStream)
+    else:
+        monkeypatch.setenv("KT_FORCE_SYNC_SUBMIT", "1")
+        _install_fake_ext(monkeypatch, experts_base, gpu_backend="xpu", cpu_infer_cls=_FakeCPUInferWithStream)
+    _reset_xpu_bridge_memo(monkeypatch, experts_base)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reason", ["no-bridge", "forced"])
+@pytest.mark.parametrize("capture_source", ["torch", "sglang"])
+def test_sync_path_is_rejected_under_xpu_capture(monkeypatch, reason, capture_source):
+    """Under capture the synchronous path would submit the CPU task now, on unwritten inputs, and
+    never again on replay. It must refuse before it stages a copy or submits anything."""
+    _require_deps()
+    _select_sync_path(monkeypatch, reason)
+    _install_fake_xpu(monkeypatch, capturing=capture_source == "torch")
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: capture_source == "sglang")
+    events = []
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+
+    with pytest.raises(RuntimeError, match="cannot be recorded into an XPU graph"):
+        wrapper.submit_forward(_FakeXpuTensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0)
+    with pytest.raises(RuntimeError, match="cannot be recorded into an XPU graph"):
+        wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), 0)
+    assert events == []
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reason", ["no-bridge", "forced"])
+def test_sync_path_submits_the_cpu_task_after_the_copies_outside_capture(monkeypatch, reason):
+    _require_deps()
+    _select_sync_path(monkeypatch, reason)
+    fake = _install_fake_xpu(monkeypatch, capturing=False)
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = []
+    fake.synchronize = lambda device=None: events.append(("synchronize",))
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+
+    wrapper.submit_forward(_FakeXpuTensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0)
+    assert events == [("stage_copies",), ("synchronize",), ("submit", "cpu-moe-task")]
+
+
 @pytest.mark.cpu
 def test_wait_device_cpu_is_noop(monkeypatch):
     _require_deps()

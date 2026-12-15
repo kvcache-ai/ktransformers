@@ -239,14 +239,37 @@ def _wait_device(device: torch.device) -> None:
             return
         torch.cuda.synchronize(device)
     elif device.type == "xpu":
-        try:
-            if torch.xpu.is_current_stream_capturing():
-                return
-        except Exception:
-            pass
-        if _sglang_is_capture_mode():
+        if _xpu_is_capturing():
             return
         torch.xpu.synchronize(device)
+
+
+def _xpu_is_capturing() -> bool:
+    """True while the current xpu stream, or sglang's capture loop, records a graph."""
+    try:
+        if torch.xpu.is_current_stream_capturing():
+            return True
+    except Exception:
+        pass
+    return _sglang_is_capture_mode()
+
+
+def _reject_sync_path_under_xpu_capture(device: torch.device) -> None:
+    """Raise if the synchronous submit/sync path is about to be recorded into an XPU graph.
+
+    That path submits the CPU task from this host thread once ``_wait_device`` has seen the input
+    copies finish. During capture the copies are only recorded and ``_wait_device`` returns at once,
+    so the task would read inputs that have not been copied yet, and graph replays would never
+    submit it again. CUDA and NPU are left as they are.
+    """
+    if device.type != "xpu" or not _xpu_is_capturing():
+        return
+    raise RuntimeError(
+        "kt-kernel: the synchronous CPU-MoE path cannot be recorded into an XPU graph. It submits "
+        "the CPU task from the host at capture time, before the recorded input copies have run, "
+        "and graph replays would not submit it again. Run this layer outside graph capture. This "
+        "path is taken when the extension has no XPU stream bridge or KT_FORCE_SYNC_SUBMIT=1."
+    )
 
 
 def generate_gpu_experts_masks(
@@ -720,6 +743,8 @@ class BaseMoEWrapper(_MoEBase, ABC):
         bsz_slot_tensor = bsz_tensor_cpu[current_slot]
 
         bypass = _should_bypass_stream_callback(hidden_states.device)
+        if bypass:
+            _reject_sync_path_under_xpu_capture(hidden_states.device)
         incremental = BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
         immediate_task = self.moe.forward_task(
             bsz_slot_tensor.data_ptr(),
@@ -896,6 +921,10 @@ class BaseMoEWrapper(_MoEBase, ABC):
             topk_weights: Top-k expert weights [batch_size, num_experts_per_tok]
             cuda_stream: CUDA stream for synchronization
         """
+        bypass = _should_bypass_stream_callback(hidden_states.device)
+        if bypass:
+            # Before any copy is staged, so a rejected call leaves the buffers untouched.
+            _reject_sync_path_under_xpu_capture(hidden_states.device)
         _immediate_ids, deferred_ids, _buffers, current_slot, next_slot = self._prepare_forward_cpu_buffers(
             hidden_states, topk_ids, topk_weights
         )
@@ -910,7 +939,6 @@ class BaseMoEWrapper(_MoEBase, ABC):
         ) = _buffers
         bsz_slot_tensor = bsz_tensor_cpu[current_slot]
 
-        bypass = _should_bypass_stream_callback(hidden_states.device)
         # NPU only: submit the CPU-MoE synchronously on this host thread.
         # ``submit_with_cuda_stream`` enqueues it via an ACL host callback whose
         # firing is not host-observable (NO_BLOCK) -> a later host-side drain can
