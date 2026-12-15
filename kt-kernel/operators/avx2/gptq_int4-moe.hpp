@@ -6,7 +6,7 @@
  * @Copyright (c) 2024 by KVCache.AI, All Rights Reserved.
  *
  * Supports GPTQ symmetric (sym=true, desc_act=false) INT4 quantization.
- * qweight [K/8, N] int32 + scales [K/gs, N] fp32. No qzeros needed.
+ * Source qweight [K/8, N] int32 + scales [K/gs, N] fp32 (repacked into BufferB [N, K/8]). No qzeros needed.
  **/
 #ifndef CPUINFER_OPERATOR_AVX2_GPTQ_INT4_MOE_H
 #define CPUINFER_OPERATOR_AVX2_GPTQ_INT4_MOE_H
@@ -47,7 +47,7 @@ struct GemmKernelAVX2GPTQInt4 {
     size_t k = 0;
 
     BufferA() = default;
-    BufferA(size_t m, size_t k_, void* ptr) : max_m(m), k(k_), data((ggml_bf16_t*)ptr) {}
+    BufferA(size_t m, size_t k_, void* ptr) : max_m(m), k(k_) { set_data(ptr); }
 
     static size_t required_size(size_t m, size_t k) {
       return m * k * sizeof(ggml_bf16_t);
@@ -67,11 +67,11 @@ struct GemmKernelAVX2GPTQInt4 {
   };
 
   // ========================================================================
-  // BufferB: GPTQ INT4 weights [K/8, N] int32 + scales [num_groups, N] fp32
+  // BufferB: column-major GPTQ INT4 weights and scales
   // ========================================================================
   struct BufferB {
-    uint32_t* qweight = nullptr;  // [K/8, N] packed int32
-    float* scales = nullptr;      // [num_groups, N] fp32
+    uint32_t* qweight = nullptr;  // [N, K/8] packed int32
+    float* scales = nullptr;     // [N, num_groups] fp32
     int n = 0;
     int k = 0;
     int group_size = 128;
@@ -93,24 +93,25 @@ struct GemmKernelAVX2GPTQInt4 {
       return k_packed * n * sizeof(uint32_t) + num_groups * n * sizeof(float);
     }
 
-    // Load qweight and scales from separate source pointers
+    // Each task owns complete columns, independent of the GEMM partition.
     void from_mat(const uint32_t* src_qweight, const float* src_scales, int ith, int nth) {
-      // Split by N dimension
       auto [n_start, n_end] = split_range(n, ith, nth);
-      int n_len = n_end - n_start;
+      transpose_columns(src_qweight, qweight, k_packed, n_start, n_end);
+      transpose_columns(src_scales, scales, num_groups, n_start, n_end);
+    }
 
-      // Copy qweight rows [K/8 rows, each row = N int32]
-      for (int kr = 0; kr < k_packed; kr++) {
-        std::memcpy(qweight + kr * n + n_start,
-                    src_qweight + kr * n + n_start,
-                    n_len * sizeof(uint32_t));
-      }
-
-      // Copy scales rows [num_groups rows, each row = N float]
-      for (int g = 0; g < num_groups; g++) {
-        std::memcpy(scales + g * n + n_start,
-                    src_scales + g * n + n_start,
-                    n_len * sizeof(float));
+   private:
+    template <typename T>
+    void transpose_columns(const T* src, T* dst, int rows, int n_start, int n_end) {
+      constexpr int tile = 16;
+      for (int j = n_start; j < n_end; j += tile) {
+        for (int i = 0; i < rows; i += tile) {
+          for (int row = i; row < std::min(i + tile, rows); ++row) {
+            for (int col = j; col < std::min(j + tile, n_end); ++col) {
+              dst[(size_t)col * rows + row] = src[(size_t)row * n + col];
+            }
+          }
+        }
       }
     }
   };
@@ -124,7 +125,7 @@ struct GemmKernelAVX2GPTQInt4 {
     size_t n = 0;
 
     BufferC() = default;
-    BufferC(size_t m, size_t n_, void* ptr) : max_m(m), n(n_), data((float*)ptr) {}
+    BufferC(size_t m, size_t n_, void* ptr) : max_m(m), n(n_) { set_data(ptr); }
 
     static size_t required_size(size_t m, size_t n) {
       return m * n * sizeof(float);
@@ -154,43 +155,99 @@ struct GemmKernelAVX2GPTQInt4 {
 // C[m,n] = sum_k A_bf16[m,k] * dequant(B_int4[k,n])
 // ============================================================================
 
+template <int Rows, int Cols>
+static inline void gptq_int4_accumulate(const ggml_bf16_t* a, size_t a_stride, const uint32_t* w, size_t w_stride,
+                                       __m256 (&acc)[Rows][Cols]) {
+  __m256 weights[Cols];
+  for (int j = 0; j < Cols; ++j) {
+    weights[j] = gptq_sym_unpack_8x4bit(w[j * w_stride]);
+  }
+  for (int i = 0; i < Rows; ++i) {
+    const __m256 activations = load_bf16_to_fp32(a + i * a_stride);
+    for (int j = 0; j < Cols; ++j) {
+      acc[i][j] = _mm256_fmadd_ps(activations, weights[j], acc[i][j]);
+    }
+  }
+}
+
+template <int Rows, int Cols>
+static inline void gptq_int4_tile(const ggml_bf16_t* a, size_t a_stride, const GemmKernelAVX2GPTQInt4::BufferB& b,
+                                 float* c, size_t c_stride, int col) {
+  const uint32_t* weights = b.qweight + (size_t)col * b.k_packed;
+  const float* scales = b.scales + (size_t)col * b.num_groups;
+  __m256 total[Rows][Cols]{};
+
+  for (int g = 0; g < b.num_groups; ++g) {
+    const size_t k_base = (size_t)g * b.group_size;
+    const auto* a_group = a + k_base;
+    const auto* w_group = weights + k_base / 8;
+    __m256 group[Rows][Cols]{};
+
+    int ki = 0;
+    if constexpr (Rows == 1) {
+      // Keep two independent K accumulators for decode, where M cannot hide FMA latency.
+      __m256 partial[Rows][Cols]{};
+      for (; ki + 16 <= b.group_size; ki += 16) {
+        gptq_int4_accumulate(a_group + ki, a_stride, w_group + ki / 8, b.k_packed, group);
+        gptq_int4_accumulate(a_group + ki + 8, a_stride, w_group + ki / 8 + 1, b.k_packed, partial);
+      }
+      for (int j = 0; j < Cols; ++j) {
+        group[0][j] = _mm256_add_ps(group[0][j], partial[0][j]);
+      }
+    }
+    for (; ki < b.group_size; ki += 8) {
+      gptq_int4_accumulate(a_group + ki, a_stride, w_group + ki / 8, b.k_packed, group);
+    }
+
+    for (int j = 0; j < Cols; ++j) {
+      const __m256 scale = _mm256_broadcast_ss(scales + (size_t)j * b.num_groups + g);
+      for (int i = 0; i < Rows; ++i) {
+        total[i][j] = _mm256_fmadd_ps(group[i][j], scale, total[i][j]);
+      }
+    }
+  }
+
+  for (int i = 0; i < Rows; ++i) {
+    for (int j = 0; j < Cols; ++j) {
+      c[i * c_stride + j] = hsum_avx2(total[i][j]);
+    }
+  }
+}
+
+template <int Rows>
+static inline void gptq_int4_rows(const GemmKernelAVX2GPTQInt4::BufferA& a,
+                                 const GemmKernelAVX2GPTQInt4::BufferB& b,
+                                 GemmKernelAVX2GPTQInt4::BufferC& c, int row, int n_start, int n_end) {
+  const auto* a_rows = a.data + (size_t)row * a.k;
+  auto* c_rows = c.data + (size_t)row * c.n;
+  int col = n_start;
+  for (; col + 2 <= n_end; col += 2) {
+    gptq_int4_tile<Rows, 2>(a_rows, a.k, b, c_rows + col, c.n, col);
+  }
+  if (col < n_end) {
+    gptq_int4_tile<Rows, 1>(a_rows, a.k, b, c_rows + col, c.n, col);
+  }
+}
+
 static inline void gemm_gptq_sym_int4(
-    int m, int n, int k,
+    int m, int n, int,
     GemmKernelAVX2GPTQInt4::BufferA& a,
     GemmKernelAVX2GPTQInt4::BufferB& b,
     GemmKernelAVX2GPTQInt4::BufferC& c,
     int ith, int nth) {
-
   auto [n_start, n_end] = split_range(n, ith, nth);
-  const int group_size = b.group_size;
-  const int num_groups = b.num_groups;
+  if (n_start == n_end) return;
 
-  for (int ni = n_start; ni < n_end; ni++) {
-    for (int mi = 0; mi < m; mi++) {
-      const ggml_bf16_t* a_row = a.data + (size_t)mi * a.k;
-      float sum = 0.0f;
-
-      for (int g = 0; g < num_groups; g++) {
-        float scale = b.scales[g * n + ni];
-        int k_base = g * group_size;
-
-        __m256 acc1 = _mm256_setzero_ps();
-        __m256 acc2 = _mm256_setzero_ps();
-
-        // group_size/8 iterations (e.g., 128/8 = 16)
-        for (int ki = 0; ki < group_size; ki += 8) {
-          int k_abs = k_base + ki;
-          __m256 a_val = load_bf16_to_fp32(a_row + k_abs);
-          uint32_t packed = b.qweight[(k_abs / 8) * n + ni];
-          __m256 w_val = gptq_sym_dequant_8x4bit(packed, scale);
-          acc1 = _mm256_fmadd_ps(a_val, w_val, acc1);
-        }
-
-        sum += hsum_avx2(acc1);
-      }
-
-      c.data[mi * n + ni] = sum;
-    }
+  int row = 0;
+  for (; row + 4 <= m; row += 4) {
+    gptq_int4_rows<4>(a, b, c, row, n_start, n_end);
+  }
+  if (row + 2 <= m) {
+    gptq_int4_rows<2>(a, b, c, row, n_start, n_end);
+    row += 2;
+  }
+  if (row < m) {
+    gptq_int4_rows<1>(a, b, c, row, n_start, n_end);
   }
 }
 
@@ -251,7 +308,7 @@ class AVX2_GPTQ_INT4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_GPTQ_INT4_MOE_TP<T>> 
   }
 
   // GEMM dispatch
-  void do_gate_up_gemm(bool do_up, int expert_idx, int ith, int nth, int qlen) {
+  void do_gate_up_gemm(bool do_up, int expert_idx, int ith, int nth, int) {
     int m = m_local_num_[expert_idx];
     auto& ba = gate_up_ba_[expert_idx];
     auto& bb = do_up ? up_bb_[expert_idx] : gate_bb_[expert_idx];
@@ -259,7 +316,7 @@ class AVX2_GPTQ_INT4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_GPTQ_INT4_MOE_TP<T>> 
     avx2::gemm_gptq_sym_int4(m, config_.intermediate_size, config_.hidden_size, *ba, *bb, *bc, ith, nth);
   }
 
-  void do_down_gemm(int expert_idx, int ith, int nth, int qlen) {
+  void do_down_gemm(int expert_idx, int ith, int nth, int) {
     int m = m_local_num_[expert_idx];
     avx2::gemm_gptq_sym_int4(m, config_.hidden_size, config_.intermediate_size,
                               *down_ba_[expert_idx], *down_bb_[expert_idx], *down_bc_[expert_idx], ith, nth);
@@ -326,11 +383,9 @@ class AVX2_GPTQ_INT4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_GPTQ_INT4_MOE_TP<T>> 
   // write_weights_to_buffer for layerwise prefill / GPU expert offload
   // Note: GPTQ INT4 GPU offload requires the GPU to support INT4 dequant.
   // For now, this is a placeholder that copies raw packed data.
-  void write_weights_to_buffer(int gpu_tp_count, [[maybe_unused]] int cpu_tp_count, int expert_id,
-                               const GeneralMOEConfig& full_config, const std::vector<uintptr_t>& w13_weight_ptrs,
-                               [[maybe_unused]] const std::vector<uintptr_t>& w13_scale_ptrs,
-                               const std::vector<uintptr_t>& w2_weight_ptrs,
-                               [[maybe_unused]] const std::vector<uintptr_t>& w2_scale_ptrs) const {
+  void write_weights_to_buffer(int, int, int, const GeneralMOEConfig&, const std::vector<uintptr_t>&,
+                               const std::vector<uintptr_t>&, const std::vector<uintptr_t>&,
+                               const std::vector<uintptr_t>&) const {
     // TODO: Implement GPTQ INT4 GPU offload when needed
     // For now, layerwise prefill with GPTQ INT4 is not supported
     throw std::runtime_error("GPTQ INT4 write_weights_to_buffer not yet implemented");
@@ -349,7 +404,6 @@ class TP_MOE<AVX2_GPTQ_INT4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_GPT
   void load_weights() override {
     auto& config = this->config;
     auto& tps = this->tps;
-    auto& tp_count = this->tp_count;
     auto pool = config.pool;
     const uint64_t* physical_to_logical_map = (const uint64_t*)config.physical_to_logical_map;
 
@@ -498,10 +552,8 @@ class TP_MOE<AVX2_GPTQ_INT4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_GPT
     this->weights_loaded = true;
   }
 
-  void write_weight_scale_to_buffer(int gpu_tp_count, int expert_id, const std::vector<uintptr_t>& w13_weight_ptrs,
-                                    const std::vector<uintptr_t>& w13_scale_ptrs,
-                                    const std::vector<uintptr_t>& w2_weight_ptrs,
-                                    const std::vector<uintptr_t>& w2_scale_ptrs) {
+  void write_weight_scale_to_buffer(int, int, const std::vector<uintptr_t>&, const std::vector<uintptr_t>&,
+                                    const std::vector<uintptr_t>&, const std::vector<uintptr_t>&) {
     // GPTQ INT4 GPU offload not yet supported
     throw std::runtime_error("GPTQ INT4 write_weight_scale_to_buffer not yet implemented");
   }

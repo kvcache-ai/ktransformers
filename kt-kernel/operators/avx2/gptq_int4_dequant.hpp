@@ -20,6 +20,14 @@
 
 namespace avx2 {
 
+// Unpack the centered INT4 values for kernels that apply scale after the group dot product.
+static inline __m256 gptq_sym_unpack_8x4bit(uint32_t packed_weight) {
+  const __m256i shifts = _mm256_set_epi32(28, 24, 20, 16, 12, 8, 4, 0);
+  const __m256i packed = _mm256_set1_epi32(packed_weight);
+  const __m256i nibbles = _mm256_and_si256(_mm256_srlv_epi32(packed, shifts), _mm256_set1_epi32(0xF));
+  return _mm256_sub_ps(_mm256_cvtepi32_ps(nibbles), _mm256_set1_ps(8.0f));
+}
+
 // Dequantize 8 x 4-bit values from a packed int32 (symmetric, zero_point=8)
 // packed_weight contains 8 nibbles: bits [0:3]=val0, [4:7]=val1, ..., [28:31]=val7
 // Result: ((nibble - 8) * scale) for each of the 8 values
