@@ -1048,6 +1048,40 @@ def test_each_device_gets_its_own_output_buffers(monkeypatch):
 
 
 @pytest.mark.cpu
+def test_registering_a_capture_size_retains_the_sets_already_warmed_for_it(monkeypatch):
+    """A batch size warmed before it is registered for capture keeps its set: get_buffer() returns it from the
+    fast hit or as the device's latest set, so a capture records into it. Registering the size must retain it,
+    or the next forward of another size replaces it and frees the tensors the graph points into."""
+    _require_deps()
+    for name in ("zeros", "full"):  # pinning needs an accelerator; these buffers only have to exist
+        real = getattr(torch, name)
+        monkeypatch.setattr(torch, name, lambda *a, _real=real, pin_memory=False, **k: _real(*a, **k))
+    cache = experts_base.KExpertsCPUBuffer
+    for attr, value in (
+        ("capture_bs", []),
+        ("capture_buffers", {}),
+        ("temp_bs", 0),
+        ("temp_device", None),
+        ("temp_buffer", ()),
+        ("_temp_buffers", {}),
+    ):
+        monkeypatch.setattr(cache, attr, value, raising=False)
+    monkeypatch.setattr(cache, "_qlen_cache", {})
+
+    def get(device, batch_size):
+        return cache.get_buffer(torch.zeros(batch_size, 8, device=device), 2)
+
+    warmed_other = get("meta", 4)  # the latest set of meta, no longer the fast hit
+    warmed = get("cpu", 4)  # the fast hit
+    experts_base.BaseMoEWrapper.set_capture_batch_sizes([4])
+    assert get("cpu", 4) is warmed and get("meta", 4) is warmed_other  # what a capture would record into
+    get("cpu", 3), get("meta", 5)  # forwards of other sizes on both devices
+    assert get("cpu", 4) is warmed, "the warmed set was replaced after its size was registered"
+    assert get("meta", 4) is warmed_other, "the other device's warmed set was replaced"
+    assert cache.capture_buffers == {(4, torch.device("cpu")): warmed, (4, torch.device("meta")): warmed_other}
+
+
+@pytest.mark.cpu
 def test_npu_inputs_on_an_xpu_build_run_their_copies_on_the_given_npu_stream(monkeypatch):
     """An XPU-built extension sends NPU inputs down the synchronous path, whose copies must run on the
     caller's NPU stream: a Stream is entered, the current stream's handle used as it is, and another handle

@@ -552,6 +552,21 @@ class KExpertsCPUBuffer:
         return cur_buffer
 
     @classmethod
+    def set_capture_batch_sizes(cls, capture_bs: List[int]):
+        """Register the batch sizes a graph may capture, and retain the sets already warmed for them.
+
+        get_buffer() retains a set in capture_buffers only when it allocates one for a registered size. A set
+        warmed before its size was registered stays the one get_buffer() returns for it (the temp_* fast hit, or
+        the device's latest set), so it is the one a capture records into; a forward of another size would then
+        replace it and free the tensors the graph points into. So it is retained here, at no cost per forward.
+        temp_buffer is always the latest set of temp_device, so _temp_buffers covers it.
+        """
+        cls.capture_bs = capture_bs
+        for device, (batch_size, buf) in cls._temp_buffers.items():
+            if batch_size in capture_bs:
+                cls.capture_buffers.setdefault((batch_size, device), buf)
+
+    @classmethod
     def _alloc_cpu_tensors(cls, batch_size, hidden_size, num_experts_per_tok):
         pin_memory = True
         input_tensor_cpu = [
@@ -1334,7 +1349,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
         Example:
             >>> BaseMoEWrapper.set_capture_batch_sizes([1, 2, 4, 8, 16])
         """
-        KExpertsCPUBuffer.capture_bs = capture_bs
+        KExpertsCPUBuffer.set_capture_batch_sizes(capture_bs)
 
     @staticmethod
     def get_capture_batch_sizes() -> List[int]:
