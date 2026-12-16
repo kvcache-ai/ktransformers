@@ -297,6 +297,43 @@ def test_cuda_fallback_runs_its_copies_on_the_given_stream(runtime, monkeypatch)
     assert entered == [0x1234, None, 0x1234, None], "each copy must run inside the stream, and leave it after"
 
 
+@pytest.mark.parametrize("capture_source", ["torch", "sglang"])
+@pytest.mark.parametrize("device_type", ["xpu", "cuda"])
+def test_fallback_is_rejected_under_capture(runtime, monkeypatch, device_type, capture_source):
+    """The synchronous fallback copies the inputs and waits for the device from the host, so under capture it would
+    run once, on inputs the graph has not copied yet, and never on replay. For xpu inputs, and for every input of an
+    XPU-built extension, it must refuse before anything is staged, asking about the caller's stream."""
+    wrapper, _, _, _ = runtime
+    capturing = {"now": True}
+    monkeypatch.setattr(
+        experts_base, "_sglang_is_capture_mode", lambda: capture_source == "sglang" and capturing["now"]
+    )
+    if device_type == "xpu":
+        stream = _current_xpu_stream(monkeypatch)
+        hidden = _xpu_hidden_states(2, 4)
+        graph = "an XPU graph"
+    else:
+        for module in (sft_base, experts_base):
+            monkeypatch.setattr(module, "_xpu_native_bridge_available", lambda: True)
+        stream = 0x1234
+        hidden = SimpleNamespace(device=torch.device("cuda"), shape=(2, 4))
+        graph = "a cuda graph"
+    if capture_source == "torch":
+        mod = getattr(torch, device_type)
+        monkeypatch.setattr(mod, "is_current_stream_capturing", lambda: capturing["now"], raising=False)
+    submitted = []
+    wrapper.submit_forward = lambda hidden, *args, **kwargs: submitted.append(hidden.shape[0])
+    ids, weights = torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2)
+
+    with pytest.raises(RuntimeError, match=f"SFT inference forward cannot be recorded into {graph}"):
+        BaseSFTMoEWrapper.submit_forward_inference(wrapper, hidden, ids, weights, stream)
+    assert submitted == [] and not getattr(wrapper, "_pending_inference_fallback", False)
+
+    capturing["now"] = False
+    BaseSFTMoEWrapper.submit_forward_inference(wrapper, hidden, ids, weights, stream)
+    assert submitted == [2] and wrapper._pending_inference_fallback is True
+
+
 def test_xpu_fallback_rejects_a_stream_that_is_not_current(runtime, monkeypatch):
     """The fallback copies on the current stream, so another caller stream would race those copies."""
     wrapper, _, _, _ = runtime

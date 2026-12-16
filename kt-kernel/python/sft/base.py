@@ -18,7 +18,13 @@ import torch
 from typing import Optional, Tuple
 from abc import ABC, abstractmethod
 
-from ..experts_base import KExpertsCPUBuffer, _MoEBase, _fallback_stream_scope, _xpu_native_bridge_available
+from ..experts_base import (
+    KExpertsCPUBuffer,
+    _MoEBase,
+    _fallback_stream_scope,
+    _sync_path_capture_graph,
+    _xpu_native_bridge_available,
+)
 from .expert_runtime import synchronize_device
 from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
@@ -921,6 +927,15 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         ):
             # The copies run on the caller's stream (see experts_base._fallback_stream_scope).
             with _fallback_stream_scope(hidden_states.device, cuda_stream, "submit_forward_inference"):
+                # Asked of the caller's stream, the one that may be recording; before anything is staged.
+                graph = _sync_path_capture_graph(hidden_states.device)
+                if graph is not None:
+                    raise RuntimeError(
+                        f"kt-kernel: the SFT inference forward cannot be recorded into {graph}. For xpu inputs, and "
+                        "for every input of an XPU-built extension, submit_forward_inference() copies the inputs "
+                        "and waits for the device from the host at capture time, before the recorded work has run, "
+                        "and graph replays would not run the CPU forward again. Run this layer outside graph capture."
+                    )
                 self.submit_forward(hidden_states, expert_ids, weights, save_for_backward=False)
             self._pending_inference_fallback = True
             self._pending_inference_fallback_device = hidden_states.device
