@@ -570,6 +570,43 @@ def test_reverse_backend_sync_path_is_rejected_under_capture(monkeypatch, captur
     assert _work_done(events) == [], "nothing staged or submitted"
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("reason", ["no-bridge", "forced"])
+def test_sync_path_waits_for_the_pinned_input_copies(monkeypatch, reason):
+    """forward_on_pinned_buffers() runs on buffers that copy_inputs_to_cpu_buffers() fills with nonblocking copies.
+    On the xpu synchronous path both tasks read them at once, so the device must be synchronised first."""
+    _require_deps()
+    _select_sync_path(monkeypatch, reason)
+    fake = _install_fake_xpu(monkeypatch, capturing=False)
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = []
+    fake.synchronize = lambda device=None: events.append(("synchronize",))
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+    wrapper.max_deferred_experts_per_token = 1
+
+    wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), FAKE_SYCL_QUEUE)
+    assert events == [("synchronize",), ("submit", "cpu-moe-task"), ("submit", "cpu-moe-task")]
+
+
+@pytest.mark.cpu
+def test_reverse_backend_sync_path_waits_for_the_pinned_input_copies(monkeypatch):
+    """The same for CUDA inputs given to an XPU-built extension, on the caller's stream."""
+    _require_deps()
+    _select_xpu_built_extension(monkeypatch)
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = []
+    _install_fake_cuda(monkeypatch, events)
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+
+    wrapper.forward_on_pinned_buffers(_FakeXpuTensor("cuda"), 0x1234)
+    assert events == [
+        ("enter_stream", 0x1234),
+        ("synchronize",),
+        ("leave_stream",),
+        ("submit", "cpu-moe-task"),
+    ]
+
+
 def _work_done(events):
     """The recorded copies and CPU work, without entering and leaving streams."""
     return [e for e in events if e[0] not in ("enter_stream", "leave_stream")]
@@ -853,6 +890,26 @@ def test_deferred_forward_on_the_bridge_takes_any_queue_handle(monkeypatch):
 
     wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), other)
     assert events == [("submit_with_cuda_stream", other, FAKE_SYCL_QUEUE)] * 2
+    assert experts_base.BaseMoEWrapper._layer_has_pending_deferred[0] is True
+
+
+@pytest.mark.cpu
+def test_bridge_path_queues_the_deferred_task_while_its_ids_are_still_being_copied(monkeypatch):
+    """On the bridge, both tasks run behind the caller's input copies, which may not have run when
+    forward_on_pinned_buffers() returns; a fresh deferred-ID buffer still holds -1 then. The deferred task must be
+    queued whenever deferral is on, not only when the IDs already read as valid on the host."""
+    _require_deps()
+    fake = _install_fake_xpu(monkeypatch)
+    _add_fake_xpu_streams(fake, recording=set())
+    events = []
+    wrapper = _make_bridge_wrapper(monkeypatch, events, fake)
+    wrapper.max_deferred_experts_per_token = 1
+    buffers = list(_fake_cpu_buffers())
+    buffers[2] = torch.full_like(buffers[2], -1)  # the deferred IDs, before their copy has run
+    monkeypatch.setattr(experts_base.KExpertsCPUBuffer, "get_buffer", lambda *args, **kwargs: tuple(buffers))
+
+    wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), FAKE_SYCL_QUEUE)
+    assert events == [("submit_with_cuda_stream", FAKE_SYCL_QUEUE, FAKE_SYCL_QUEUE)] * 2
     assert experts_base.BaseMoEWrapper._layer_has_pending_deferred[0] is True
 
 

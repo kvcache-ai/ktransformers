@@ -255,6 +255,26 @@ def _device_is_capturing(device: torch.device) -> bool:
     return _sglang_is_capture_mode()
 
 
+def _xpu_sync_path(device: torch.device) -> bool:
+    """True iff a synchronous submit/sync path for ``device`` is one the XPU support added: xpu inputs, and inputs on
+    another accelerator given to an XPU-built extension (see ``_should_bypass_stream_callback``). The synchronous paths
+    CUDA and NPU had before (``KT_FORCE_SYNC_SUBMIT=1``, a degraded Ascend worker) are not."""
+    return device.type == "xpu" or (device.type != "cpu" and _xpu_native_bridge_available())
+
+
+def _sync_path_capture_graph(device: torch.device) -> Optional[str]:
+    """The graph such a synchronous path for ``device`` would be recorded into now, or None.
+
+    It asks about the current stream, so call it inside ``_fallback_stream_scope``: the stream the caller passes is
+    the one that may be recording.
+    """
+    if not _xpu_sync_path(device):
+        return None
+    if device.type == "xpu":
+        return "an XPU graph" if _xpu_is_capturing(device) else None
+    return f"a {device.type} graph" if _device_is_capturing(device) else None
+
+
 def _reject_sync_path_under_capture(device: torch.device) -> None:
     """Raise if the synchronous submit/sync path is about to be recorded into a graph.
 
@@ -267,16 +287,13 @@ def _reject_sync_path_under_capture(device: torch.device) -> None:
     worker) are left as they are. It asks about the current stream, so call it inside
     ``_fallback_stream_scope``: the stream the caller passes is the one that may be recording.
     """
-    if device.type == "xpu":
-        if not _xpu_is_capturing(device):
-            return
-        graph, reason = "an XPU graph", "the extension has no XPU stream bridge or KT_FORCE_SYNC_SUBMIT=1"
-    elif device.type != "cpu" and _xpu_native_bridge_available():
-        if not _device_is_capturing(device):
-            return
-        graph, reason = f"a {device.type} graph", f"an XPU-built extension is given {device.type} inputs"
-    else:
+    graph = _sync_path_capture_graph(device)
+    if graph is None:
         return
+    if device.type == "xpu":
+        reason = "the extension has no XPU stream bridge or KT_FORCE_SYNC_SUBMIT=1"
+    else:
+        reason = f"an XPU-built extension is given {device.type} inputs"
     raise RuntimeError(
         f"kt-kernel: the synchronous CPU-MoE path cannot be recorded into {graph}. It submits "
         "the CPU task from the host at capture time, before the recorded input copies have run, "
@@ -903,6 +920,10 @@ class BaseMoEWrapper(_MoEBase, ABC):
             # Asked of the caller's stream, the one that may be recording (see submit_forward).
             with _fallback_stream_scope(hidden_states.device, cuda_stream, "forward_on_pinned_buffers"):
                 _reject_sync_path_under_capture(hidden_states.device)
+                if _xpu_sync_path(hidden_states.device):
+                    # The tasks below read the pinned inputs at once, and the copies copy_inputs_to_cpu_buffers()
+                    # queued may still be running (an NPU host callback runs after them, so it does not wait).
+                    _wait_device(hidden_states.device)
         elif hidden_states.device.type == "xpu":
             # Nothing is staged here, so only the queue handle matters. Resolved (and a Stream of another device
             # rejected) before either task is submitted, so a bad stream leaves no half-submitted forward.
@@ -943,9 +964,15 @@ class BaseMoEWrapper(_MoEBase, ABC):
                 self.cpu_infer.submit(immediate_task)
 
         BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = False
-        has_deferred = (
-            self.max_deferred_experts_per_token > 0 and (deferred_experts_ids_cpu[current_slot] >= 0).any().item()
-        )
+        if hidden_states.device.type == "xpu" and not bypass:
+            # Both tasks run behind the input copies, which may not have run yet (and a graph records this decision
+            # once), so the deferred IDs cannot be read here: queue the deferred task whenever deferral is on, as
+            # _submit_forward() does.
+            has_deferred = self.max_deferred_experts_per_token > 0
+        else:
+            has_deferred = (
+                self.max_deferred_experts_per_token > 0 and (deferred_experts_ids_cpu[current_slot] >= 0).any().item()
+            )
         if has_deferred:
             deferred_task = self.moe.forward_task(
                 bsz_slot_tensor.data_ptr(),
