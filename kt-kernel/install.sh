@@ -377,7 +377,12 @@ build_step() {
     # CANN auto-detection. If found, enable Ascend NPU backend; otherwise
     # build pure CPU and rely on the LLAMA_MOE_TP / llamafile NEON+SDOT path.
     CANN_ROOT="$(detect_cann_root)"
-    if [ -n "$CANN_ROOT" ]; then
+    if [ "$(env_bool CPUINFER_USE_XPU)" = 1 ]; then
+      # GPU backends are mutually exclusive: enabling Ascend next to an explicit XPU request would make
+      # setup.py abort. (XPU auto-detection itself only runs on x86.)
+      echo "ℹ CPUINFER_USE_XPU=$CPUINFER_USE_XPU requested; skipping Ascend NPU auto-detection"
+      export CPUINFER_USE_ASCEND_NPU=0
+    elif [ -n "$CANN_ROOT" ]; then
       echo "✓ CANN detected at: $CANN_ROOT"
       export ASCEND_TOOLKIT_HOME="$CANN_ROOT"
       export CPUINFER_USE_ASCEND_NPU=1

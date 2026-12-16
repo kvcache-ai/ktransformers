@@ -61,9 +61,18 @@ if sys.argv[1:2] == ["--version"]:
     print("cmake version 3.28.0")
 """
 
+# `uname -m` for install.sh's architecture branch; XPU_TEST_ARCH fakes another host.
+_FAKE_UNAME = """\
+#!/bin/sh
+if [ -n "${{XPU_TEST_ARCH:-}}" ] && [ "$1" = "-m" ]; then echo "$XPU_TEST_ARCH"; exit 0; fi
+exec {real} "$@"
+"""
+
 # Runs setup.py the way pip's build backend would, with the torch.xpu probe going to the fake python3.
 _DRIVER = """\
-import os, runpy, sys
+import os, platform, runpy, sys
+if os.environ.get("XPU_TEST_ARCH"):
+    platform.machine = lambda: os.environ["XPU_TEST_ARCH"]  # setup.py's architecture checks
 setup_py = os.environ["XPU_TEST_SETUP_PY"]
 sys.executable = os.environ["XPU_TEST_FAKE_PYTHON"]
 sys.prefix = os.environ.get("XPU_TEST_PY_PREFIX") or sys.prefix
@@ -81,6 +90,8 @@ def build_env(tmp_path):
     for name, body in (("python3", _FAKE_PYTHON), ("cmake", _FAKE_CMAKE)):
         (tools / name).write_text(body.format(real=sys.executable))
         (tools / name).chmod(0o755)
+    (tools / "uname").write_text(_FAKE_UNAME.format(real=shutil.which("uname")))
+    (tools / "uname").chmod(0o755)
     driver = tmp_path / "driver.py"
     driver.write_text(_DRIVER)
 
@@ -226,3 +237,26 @@ def test_level_zero_under_python_prefix_and_oneapi_lib_is_accepted(build_env, en
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__]))
+
+
+ASCEND_ON = "-DKTRANSFORMERS_USE_ASCEND_NPU=ON"
+
+
+@needs_no_cuda
+@pytest.mark.parametrize("entry", ["install.sh", "pip"])
+def test_xpu_request_keeps_ascend_auto_detection_off_on_arm(build_env, entry, tmp_path):
+    # An ARM host with CANN installed auto-enables Ascend. An explicit CPUINFER_USE_XPU=1 has to turn that off,
+    # as it turns off CUDA auto-detection, or setup.py aborts with "mutually exclusive".
+    cann = tmp_path / "cann"
+    (cann / "include/acl").mkdir(parents=True)
+    (cann / "include/acl/acl_rt.h").write_text("")
+    arm = {"XPU_TEST_ARCH": "aarch64", "ASCEND_TOOLKIT_HOME": str(cann)}
+
+    _, configures, output = run_entry(build_env, entry, arm)  # control: the fake ARM host really selects Ascend
+    assert len(configures) == 1 and ASCEND_ON in configures[0], output
+
+    Path(build_env[1]["XPU_TEST_EVENTS"]).unlink()
+    _, configures, output = run_entry(build_env, entry, arm | {"CPUINFER_USE_XPU": "1"})
+    assert "mutually exclusive" not in output, output
+    assert len(configures) == 1, output
+    assert XPU_ON in configures[0] and ASCEND_ON not in configures[0], output

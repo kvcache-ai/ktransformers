@@ -690,7 +690,12 @@ class CMakeBuild(build_ext):
                 print(f"-- CPUINFER_USE_CUDA not set; auto-detected CUDA toolkit: {'YES' if auto_cuda else 'NO'}")
 
         npu_env = _env_get_bool("CPUINFER_USE_ASCEND_NPU", None)
-        if npu_env is None:
+        if npu_env is None and _env_get_bool("CPUINFER_USE_XPU", False):
+            # Like CUDA above: an explicit XPU request keeps Ascend auto-detection off, or an ARM host with CANN
+            # installed would enable both and abort below with "mutually exclusive".
+            os.environ["CPUINFER_USE_ASCEND_NPU"] = "0"
+            print("-- CPUINFER_USE_ASCEND_NPU not set; CPUINFER_USE_XPU was requested, Ascend auto-detect disabled")
+        elif npu_env is None:
             cann_root = detect_cann_toolkit()
             host_is_arm = platform.machine().lower() in ("aarch64", "arm64")
             cuda_active = os.environ.get("CPUINFER_USE_CUDA") == "1"
