@@ -95,6 +95,36 @@ def _cmake_onoff(flag: bool) -> str:
     return "ON" if flag else "OFF"
 
 
+# The GPU backend switches: CMake option and the CPUINFER_* variable that selects it.
+_GPU_BACKEND_SWITCHES = (
+    ("KTRANSFORMERS_USE_CUDA", "CPUINFER_USE_CUDA"),
+    ("KTRANSFORMERS_USE_SYCL", "CPUINFER_USE_SYCL"),
+    ("KTRANSFORMERS_USE_ROCM", "CPUINFER_USE_ROCM"),
+    ("KTRANSFORMERS_USE_MUSA", "CPUINFER_USE_MUSA"),
+    ("KTRANSFORMERS_USE_MACA", "CPUINFER_USE_MACA"),
+    ("KTRANSFORMERS_USE_ASCEND_NPU", "CPUINFER_USE_ASCEND_NPU"),
+    ("KTRANSFORMERS_USE_XPU", "CPUINFER_USE_XPU"),
+)
+_CMAKE_FALSE_CONSTANTS = ("", "0", "OFF", "NO", "FALSE", "N", "IGNORE", "NOTFOUND")
+
+
+def _cmake_args_bool(option: str) -> bool | None:
+    """What CMAKE_ARGS sets the CMake option to (``-D<option>[:TYPE]=<value>`` or ``-D <option>=...``,
+    the last one wins, as in CMake), or None if it does not set it. Falsy as CMake's if() sees it."""
+    tokens = os.environ.get("CMAKE_ARGS", "").split()
+    value = None
+    for i, token in enumerate(tokens):
+        if token == "-D" and i + 1 < len(tokens):
+            token = "-D" + tokens[i + 1]
+        if not token.startswith("-D"):
+            continue
+        name, sep, raw = token[2:].partition("=")
+        if sep and name.split(":", 1)[0] == option:
+            raw = raw.strip().upper()
+            value = raw not in _CMAKE_FALSE_CONSTANTS and not raw.endswith("-NOTFOUND")
+    return value
+
+
 def _forward_bool_env(cmake_args: list[str], env_name: str, cmake_flag: str) -> bool:
     """If env exists, forward it to CMake as -D<flag>=ON/OFF and return True; else return False."""
     b = _env_get_bool(env_name, None)
@@ -667,6 +697,14 @@ class CMakeBuild(build_ext):
         # If users want to specify CUDA archs, they can set env CPUINFER_CUDA_ARCHS
         # (e.g. "89" or "86;89") or pass it via CMAKE_ARGS.
         auto_moe_kernel_ = False
+        # A backend switch in CMAKE_ARGS is an explicit choice too, and the one CMake ends up with (CMAKE_ARGS
+        # come last on its command line). Adopt it before any auto-detection, which would otherwise enable a
+        # second backend next to it and abort below with "mutually exclusive".
+        for cmake_option, env_name in _GPU_BACKEND_SWITCHES:
+            chosen = _cmake_args_bool(cmake_option)
+            if chosen is not None and _env_get_bool(env_name, None) is not chosen:
+                print(f"-- CMAKE_ARGS sets {cmake_option}={_cmake_onoff(chosen)}; using it for {env_name}")
+                os.environ[env_name] = "1" if chosen else "0"
         # Normalize CPUINFER_USE_CUDA: if unset, auto-detect; otherwise respect truthy/falsey values
         cuda_env = _env_get_bool("CPUINFER_USE_CUDA", None)
         if cuda_env is None:

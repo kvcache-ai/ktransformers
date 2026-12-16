@@ -248,6 +248,49 @@ def test_xpu_opt_out_is_passed_to_cmake(build_env, entry, opt_out):
     assert XPU_OFF in configures[0] and XPU_ON not in configures[0], output
 
 
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize(
+    "cmake_args",
+    ["-DKTRANSFORMERS_USE_ROCM=ON", "-DKTRANSFORMERS_USE_ROCM:BOOL=1", "-D KTRANSFORMERS_USE_ROCM=true"],
+)
+def test_backend_chosen_in_cmake_args_keeps_xpu_off(build_env, entry, cmake_args):
+    # This fake host would auto-enable XPU. A backend chosen in CMAKE_ARGS is as explicit as CPUINFER_USE_ROCM
+    # (and wins on the CMake command line), so XPU must stay off next to it, as it does next to the variable.
+    env, configures, output = run_entry(build_env, entry, {"CMAKE_ARGS": cmake_args})
+    assert "mutually exclusive" not in output, output
+    assert len(configures) == 1, output
+    assert "-DKTRANSFORMERS_USE_ROCM=ON" in configures[0] and XPU_ON not in configures[0], output
+    if entry == "install.sh":
+        assert env["CPUINFER_USE_XPU"] == "0", output
+
+
+@needs_no_cuda
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("cmake_args", [XPU_OFF, "-DKTRANSFORMERS_USE_XPU:BOOL=no"])
+def test_xpu_opt_out_in_cmake_args_is_honoured(build_env, entry, cmake_args):
+    env, configures, output = run_entry(build_env, entry, {"CMAKE_ARGS": cmake_args})
+    assert len(configures) == 1, output
+    assert XPU_OFF in configures[0] and XPU_ON not in configures[0], output
+    if entry == "install.sh":
+        assert env["CPUINFER_USE_XPU"] == "0", output
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_xpu_chosen_in_cmake_args_keeps_cuda_auto_detection_off(build_env, entry):
+    # With nvcc on PATH, an unset CPUINFER_USE_CUDA auto-enables CUDA; an XPU request in CMAKE_ARGS must turn
+    # that off as CPUINFER_USE_XPU=1 does, or CMake gets both backends.
+    installer, env = build_env
+    tools = Path(env["PATH"].split(os.pathsep)[0])
+    (tools / "nvcc").write_text("#!/bin/sh\nexit 0\n")
+    (tools / "nvcc").chmod(0o755)
+    env_out, configures, output = run_entry(build_env, entry, {"CMAKE_ARGS": XPU_ON})
+    assert "mutually exclusive" not in output, output
+    assert len(configures) == 1, output
+    assert XPU_ON in configures[0] and "-DKTRANSFORMERS_USE_CUDA=ON" not in configures[0], output
+    if entry == "install.sh":
+        assert env_out["CPUINFER_USE_XPU"] == "1", output
+
+
 ASCEND_ON = "-DKTRANSFORMERS_USE_ASCEND_NPU=ON"
 
 

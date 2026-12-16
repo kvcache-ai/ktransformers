@@ -203,6 +203,45 @@ env_bool() {
   esac
 }
 
+# What CMAKE_ARGS sets the CMake option $1 to: 1, 0, or nothing if it does not set it. Same rule as
+# setup.py's _cmake_args_bool(): -D<option>[:TYPE]=<value> or -D <option>=<value>, the last one wins,
+# falsy as CMake's if() sees it.
+cmake_args_bool() {
+  local option="$1" value="" prev="" token name raw
+  local -a tokens=()
+  read -r -a tokens <<< "${CMAKE_ARGS:-}" || true
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [ "$prev" = "-D" ]; then token="-D$token"; fi
+    prev="$token"
+    case "$token" in -D?*=*) ;; *) continue ;; esac
+    name="${token#-D}"; raw="${name#*=}"; name="${name%%=*}"; name="${name%%:*}"
+    [ "$name" = "$option" ] || continue
+    raw="$(printf '%s' "$raw" | tr '[:lower:]' '[:upper:]')"
+    case "$raw" in
+      ""|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|*-NOTFOUND) value=0 ;;
+      *) value=1 ;;
+    esac
+  done
+  if [ -n "$value" ]; then echo "$value"; fi
+}
+
+# A backend switch in CMAKE_ARGS is an explicit choice too, and the one CMake ends up with (CMAKE_ARGS come
+# last on its command line). Export it as the CPUINFER_USE_* variable before any auto-detection below, as
+# setup.py does, so that detection cannot enable a second backend next to it.
+adopt_cmake_args_backends() {
+  local pair option name chosen
+  for pair in CUDA:CPUINFER_USE_CUDA SYCL:CPUINFER_USE_SYCL ROCM:CPUINFER_USE_ROCM MUSA:CPUINFER_USE_MUSA \
+              MACA:CPUINFER_USE_MACA ASCEND_NPU:CPUINFER_USE_ASCEND_NPU XPU:CPUINFER_USE_XPU; do
+    option="KTRANSFORMERS_USE_${pair%%:*}"
+    name="${pair#*:}"
+    chosen="$(cmake_args_bool "$option")"
+    if [ -n "$chosen" ] && [ "$(env_bool "$name")" != "$chosen" ]; then
+      echo "ℹ CMAKE_ARGS sets $option=$([ "$chosen" = 1 ] && echo ON || echo OFF); using it for $name"
+      export "$name=$chosen"
+    fi
+  done
+}
+
 # True iff another GPU backend was explicitly requested; sets KT_OTHER_GPU_BACKEND for the message.
 KT_OTHER_GPU_BACKEND=""
 other_gpu_backend_requested() {
@@ -343,6 +382,8 @@ build_step() {
   else
     echo "Skipping clean of $REPO_ROOT/build (requested by --no-clean)"
   fi
+
+  adopt_cmake_args_backends
 
   if [ "$MANUAL_MODE" = "0" ]; then
   # Auto-detection mode
