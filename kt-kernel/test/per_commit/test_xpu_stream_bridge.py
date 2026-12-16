@@ -17,7 +17,8 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
 * ``kt_kernel.current_stream_handle("xpu")`` against real ``torch.xpu`` streams;
 * a failed CPU task raised by ``kt_kernel.synchronize_device("xpu")``, and ``shutdown()`` waiting for the
   host functions already submitted, in both modes;
-* host functions that call back into the bridge, in a child process.
+* host functions that call back into the bridge, in a child process;
+* the GIL released while a stream call blocks.
 
 Requires an XPU build of the extension (``CPUINFER_USE_XPU=1``) and an Intel GPU; skipped otherwise.
 """
@@ -26,6 +27,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -541,6 +543,59 @@ def test_stream_bridge_l0_event_ring_wraps_without_host_sync(bridge_env, moe_und
         torch.xpu.synchronize()
         for i, (staging, inputs) in enumerate(rounds):
             _check_output(staging.out_dev, moe.reference(*inputs), f"[ring of {MIN_BRIDGE_EVENTS}] round {i}")
+
+
+def _spin_rate_per_ms(progress, ms=50):
+    """Steps per millisecond the spinning thread makes while this thread sleeps (and holds no GIL)."""
+    before = progress[0]
+    start = time.perf_counter()
+    time.sleep(ms / 1000)
+    return (progress[0] - before) / ((time.perf_counter() - start) * 1000)
+
+
+@pytest.mark.xpu
+def test_blocking_sync_with_cuda_stream_releases_the_gil(bridge_env, moe_under_test):
+    """``sync_with_cuda_stream`` can block: here a 2-slot event ring wraps while the GPU is busy, so the call
+    waits for the GPU. It must not hold the GIL meanwhile, or no other Python thread runs, and the GPU work
+    it waits for may need one. A spinning thread has to keep making progress during the call."""
+    _select_bridge(bridge_env, "l0", events=MIN_BRIDGE_EVENTS)
+    cpu_infer = moe_under_test.cpu_infer
+    stream = torch.xpu.Stream()
+    progress = [0]
+    stop = threading.Event()
+
+    def spin():
+        while not stop.is_set():
+            progress[0] += 1
+
+    with torch.inference_mode(mode=True), torch.xpu.stream(stream):
+        _busy_gpu()
+        torch.xpu.synchronize()
+        handle = _current_handle()
+        for _ in range(20):  # ~220 ms of GPU work ahead of the syncs
+            _busy_gpu()
+        for _ in range(MIN_BRIDGE_EVENTS):  # fresh slots: these return at once
+            cpu_infer.sync_with_cuda_stream(handle, 0)
+        thread = threading.Thread(target=spin, daemon=True)
+        thread.start()
+        try:
+            before = progress[0]
+            start = time.perf_counter()
+            cpu_infer.sync_with_cuda_stream(handle, 0)  # reuses the first slot: waits for the busy GPU
+            blocked_ms = (time.perf_counter() - start) * 1000
+            during = progress[0] - before
+            rate = _spin_rate_per_ms(progress)
+        finally:
+            stop.set()
+            thread.join()
+        torch.xpu.synchronize()
+
+    assert blocked_ms >= 50, f"the call returned after {blocked_ms:.1f} ms without blocking; nothing was shown"
+    # Holding the GIL, the call lets the spinner run for at most one switch interval (5 ms).
+    assert during >= 0.3 * rate * blocked_ms, (
+        f"another Python thread made {during} steps during a {blocked_ms:.0f} ms call, against "
+        f"{rate * blocked_ms:.0f} when free: sync_with_cuda_stream held the GIL while it waited"
+    )
 
 
 @pytest.mark.xpu
