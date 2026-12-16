@@ -19,7 +19,7 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
   host functions already submitted, in both modes;
 * host functions that call back into the bridge, in a child process;
 * a CPUInfer, or an MoE, that Python drops while its callbacks are still queued, and the tasks they submit,
-  in a child process;
+  in a child process; and an expert mask the MoE must not read after it was built;
 * the GIL released while a stream call or a bridge getter blocks.
 
 Requires an XPU build of the extension (``CPUINFER_USE_XPU=1``) and an Intel GPU; skipped otherwise.
@@ -913,7 +913,10 @@ experts, hidden, inter = 2, 256, 256
 cpu_infer = ext.CPUInfer(4)
 weights = [torch.randn(shape, dtype=torch.bfloat16) / 10 for shape in
            ((experts, inter, hidden), (experts, inter, hidden), (experts, hidden, inter))]
-config = ext.moe.MOEConfig(experts, 1, hidden, inter, 0)
+case = os.environ["KT_TEST_LIFETIME_CASE"]
+# As BaseMoEWrapper passes it: a tensor of the wrapper's, here with every expert on the CPU.
+gpu_experts_mask = torch.zeros(experts, dtype=torch.bool)
+config = ext.moe.MOEConfig(experts, 1, hidden, inter, gpu_experts_mask.data_ptr() if case == "drop_mask" else 0)
 config.max_len = 32
 config.gate_proj, config.up_proj, config.down_proj = (w.data_ptr() for w in weights)
 config.gate_scale = 0
@@ -928,7 +931,6 @@ ids = torch.zeros((qlen, 1), dtype=torch.int64)
 gate = torch.ones((qlen, 1), dtype=torch.float32)
 x = torch.randn((qlen, hidden), dtype=torch.bfloat16) / 10
 outs = [torch.full((qlen, hidden), float("nan"), dtype=torch.bfloat16) for _ in range(2)]
-case = os.environ["KT_TEST_LIFETIME_CASE"]
 
 
 def forward(out):
@@ -947,18 +949,22 @@ with torch.xpu.stream(stream):
     for _ in range(20):  # ~0.2 s of GPU work ahead of both callbacks
         torch.matmul(busy, busy)
     queue = int(stream.sycl_queue)
-    if case in ("submit_and_sync", "drop_moe"):
+    if case in ("submit_and_sync", "drop_moe", "drop_mask"):
         cpu_infer.submit_with_cuda_stream(queue, forward(outs[0]))
         cpu_infer.sync_with_cuda_stream(queue, 0)
         outs = outs[:1]
     else:  # two submits and no sync: the second callback releases the CPUInfer while the first task runs
         cpu_infer.submit_with_cuda_stream(queue, forward(outs[0]))
         cpu_infer.submit_with_cuda_stream(queue, forward(outs[1]))
-if case == "drop_moe":
+if case in ("drop_moe", "drop_mask"):
     del moe  # the forward task only keeps a raw pointer to it
+if case == "drop_mask":
+    # What the dropped wrapper's mask memory may hold next: every expert on the GPU. A forward that still read it
+    # would skip them all.
+    gpu_experts_mask.fill_(True)
 del cpu_infer  # the last Python reference; the callbacks are still queued
 gc.collect()
-if case == "drop_moe":
+if case in ("drop_moe", "drop_mask"):
     # Reuse whatever a destroyed MoE freed, so that a forward reading it no longer matches the reference.
     junk = [torch.full((n,), float("nan"), dtype=torch.float32) for n in (1 << 10, 1 << 14, 1 << 16) * 64]
 mark("released")
@@ -1023,6 +1029,16 @@ def test_moe_outlives_its_queued_forward(bridge_env, mode):
     same forward run before."""
     _, result = _run_lifetime_child(mode, "drop_moe")
     assert result["outputs_match"] == [True], f"[{mode}] the forward did not run on a live MoE: {result}"
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_queued_forward_does_not_read_its_dropped_wrappers_expert_mask(bridge_env, mode):
+    """The MoE's config points to the expert mask BaseMoEWrapper passes, a tensor of the wrapper's. A forward that
+    outlives the MoE's last Python reference outlives that tensor too, so the MoE must not read it after it was
+    built. The child overwrites the mask once it dropped the MoE, and the forward has to match the one before."""
+    _, result = _run_lifetime_child(mode, "drop_mask")
+    assert result["outputs_match"] == [True], f"[{mode}] the forward read the wrapper's expert mask: {result}"
 
 
 @pytest.mark.xpu

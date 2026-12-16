@@ -202,6 +202,24 @@ std::vector<std::vector<T*>> uint_to_void_ptr_nested(const std::vector<std::vect
         self.name = uint_to_void_ptr_nested<void>(val);                                \
       })
 
+#if defined(KTRANSFORMERS_USE_XPU)
+// A bridged or queued task keeps its MoE alive after Python drops the wrapper (register_task_owner, enqueue_owned),
+// but the expert mask the config points to is the wrapper's tensor. So the MoE gets its own copy, freed with it. The
+// mask is fixed once the config is built: num_gpu_experts is computed from it there.
+template <class MoeClass, class Config>
+std::shared_ptr<MoeClass> make_moe_with_own_mask(Config config) {
+  std::shared_ptr<std::vector<uint8_t>> mask;
+  if (config.gpu_experts_mask != nullptr) {
+    mask = std::make_shared<std::vector<uint8_t>>(config.gpu_experts_mask, config.gpu_experts_mask + config.expert_num);
+    config.gpu_experts_mask = mask->data();
+  }
+  return std::shared_ptr<MoeClass>(new MoeClass(config), [mask](MoeClass* moe) { delete moe; });
+}
+#define KT_MOE_INIT(MoeClass, Config) py::init(&make_moe_with_own_mask<MoeClass, Config>)
+#else
+#define KT_MOE_INIT(MoeClass, Config) py::init<Config>()
+#endif
+
 template <class T>
 class MOEBindings {
  public:
@@ -472,7 +490,7 @@ void bind_moe_sft_module(py::module_& moe_module, const char* name) {
   using MoeBindings = MOESFTBindings<MoeSftTP>;
 
   py::class_<MoeClass, MoE_Interface, std::shared_ptr<MoeClass>>(moe_module, name)
-      .def(py::init<MOESFTConfig>())
+      .def(KT_MOE_INIT(MoeClass, MOESFTConfig))
       .def("warm_up_task", &MoeBindings::WarmUpBindings::cpuinfer_interface)
       .def("load_weights_task", &MoeBindings::LoadWeightsBindings::cpuinfer_interface)
       .def("forward_sft_task", &MoeBindings::ForwardSFTBindings::cpuinfer_interface)
@@ -514,7 +532,7 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
 
   auto moe_cls = py::class_<MoeClass, MoE_Interface, std::shared_ptr<MoeClass>>(moe_module, name);
 
-  moe_cls.def(py::init<GeneralMOEConfig>())
+  moe_cls.def(KT_MOE_INIT(MoeClass, GeneralMOEConfig))
       .def("warm_up_task", &MoeBindings::WarmUpBindings::cpuinfer_interface)
       .def("load_weights_task",
            py::overload_cast<std::shared_ptr<MoeClass>>(&MoeBindings::LoadWeightsBindings::cpuinfer_interface))
