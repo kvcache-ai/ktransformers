@@ -481,7 +481,11 @@ def test_sync_path_rejects_an_xpu_stream_that_is_not_current(monkeypatch, reason
 
 
 def _install_fake_cuda(monkeypatch, events, capturing=False):
-    """Replace the torch.cuda stream API the CUDA fallback uses with one that records stream changes."""
+    """Replace the torch.cuda stream API the CUDA fallback uses with one that records stream changes.
+
+    ``capturing`` is a bool (every stream), or the handle of the one stream that records: like torch's, the
+    fake ``is_current_stream_capturing()`` only answers for the current stream.
+    """
 
     class Stream:
         pass
@@ -490,17 +494,29 @@ def _install_fake_cuda(monkeypatch, events, capturing=False):
         def __init__(self, handle, device=None):
             self.handle = handle
 
+    current = {"handle": None}
+
     @contextlib.contextmanager
     def stream(s):
-        events.append(("enter_stream", getattr(s, "handle", s)))
-        yield
-        events.append(("leave_stream",))
+        handle = getattr(s, "handle", s)
+        events.append(("enter_stream", handle))
+        previous, current["handle"] = current["handle"], handle
+        try:
+            yield
+        finally:
+            current["handle"] = previous
+            events.append(("leave_stream",))
+
+    def is_current_stream_capturing():
+        if isinstance(capturing, bool):
+            return capturing
+        return current["handle"] == capturing
 
     monkeypatch.setattr(torch.cuda, "Stream", Stream)
     monkeypatch.setattr(torch.cuda, "ExternalStream", ExternalStream)
     monkeypatch.setattr(torch.cuda, "stream", stream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", is_current_stream_capturing)
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: events.append(("synchronize",)))
 
 
@@ -549,7 +565,88 @@ def test_reverse_backend_sync_path_is_rejected_under_capture(monkeypatch, captur
         wrapper.submit_forward(_FakeXpuTensor("cuda"), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0x1234)
     with pytest.raises(RuntimeError, match="XPU-built extension is given cuda inputs"):
         wrapper.forward_on_pinned_buffers(_FakeXpuTensor("cuda"), 0x1234)
+    assert _work_done(events) == [], "nothing staged or submitted"
+
+
+def _work_done(events):
+    """The recorded copies and CPU work, without entering and leaving streams."""
+    return [e for e in events if e[0] not in ("enter_stream", "leave_stream")]
+
+
+@pytest.mark.cpu
+def test_reverse_backend_capture_check_asks_about_the_given_cuda_stream(monkeypatch):
+    """Only the caller's stream records, and it is not current yet: the check must run after entering it."""
+    _require_deps()
+    _select_xpu_built_extension(monkeypatch)
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = []
+    _install_fake_cuda(monkeypatch, events, capturing=0x1234)
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+
+    with pytest.raises(RuntimeError, match="cannot be recorded into a cuda graph"):
+        wrapper.submit_forward(_FakeXpuTensor("cuda"), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0x1234)
+    with pytest.raises(RuntimeError, match="cannot be recorded into a cuda graph"):
+        wrapper.forward_on_pinned_buffers(_FakeXpuTensor("cuda"), 0x1234)
+    assert _work_done(events) == [], "nothing staged or submitted"
+    assert events == [("enter_stream", 0x1234), ("leave_stream",)] * 2
+
+    # Another stream records: this one may be used.
+    events.clear()
+    _install_fake_cuda(monkeypatch, events, capturing=0x9999)
+    wrapper.submit_forward(_FakeXpuTensor("cuda"), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0x1234)
+    assert _work_done(events) == [("stage_copies",), ("synchronize",), ("submit", "cpu-moe-task")]
+
+
+def _add_fake_xpu_streams(fake, recording):
+    """Give the fake torch.xpu real streams: ``torch.xpu.stream(s)`` makes ``s`` current, and only the streams
+    whose ``sycl_queue`` is in ``recording`` record."""
+
+    class Stream:
+        def __init__(self, sycl_queue):
+            self.sycl_queue = sycl_queue
+
+    fake.current_queue = FAKE_SYCL_QUEUE
+    fake.Stream = Stream
+    fake.current_stream = lambda *args, **kwargs: _FakeStream(fake.current_queue)
+
+    @contextlib.contextmanager
+    def stream(s):
+        previous, fake.current_queue = fake.current_queue, s.sycl_queue
+        try:
+            yield
+        finally:
+            fake.current_queue = previous
+
+    fake.stream = stream
+    fake.is_current_stream_capturing = lambda: fake.current_queue in recording
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("reason", ["no-bridge", "forced"])
+def test_sync_path_capture_check_asks_about_the_given_xpu_stream(monkeypatch, reason):
+    """A recording torch.xpu.Stream that is not current yet: the check must run after entering it."""
+    _require_deps()
+    _select_sync_path(monkeypatch, reason)
+    fake = _install_fake_xpu(monkeypatch)
+    recording = 0x7700
+    _add_fake_xpu_streams(fake, recording={recording})
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = []
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+
+    with pytest.raises(RuntimeError, match="cannot be recorded into an XPU graph"):
+        wrapper.submit_forward(
+            _FakeXpuTensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), fake.Stream(recording)
+        )
+    with pytest.raises(RuntimeError, match="cannot be recorded into an XPU graph"):
+        wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), fake.Stream(recording))
     assert events == []
+    assert fake.current_queue == FAKE_SYCL_QUEUE, "the stream scope was left"
+
+    # A stream that does not record is entered for the copies and the CPU task.
+    fake.synchronize = lambda device=None: events.append(("synchronize", fake.current_queue))
+    wrapper.submit_forward(_FakeXpuTensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), fake.Stream(0x7800))
+    assert events == [("stage_copies",), ("synchronize", 0x7800), ("submit", "cpu-moe-task")]
 
 
 @pytest.mark.cpu

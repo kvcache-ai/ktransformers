@@ -280,7 +280,8 @@ def _reject_sync_path_under_capture(device: torch.device) -> None:
     submit it again. Checked for xpu inputs, and for inputs on another accelerator given to an
     XPU-built extension (which must take this path, see ``_should_bypass_stream_callback``). The
     synchronous paths CUDA and NPU had before (``KT_FORCE_SYNC_SUBMIT=1``, a degraded Ascend
-    worker) are left as they are.
+    worker) are left as they are. It asks about the current stream, so call it inside
+    ``_fallback_stream_scope``: the stream the caller passes is the one that may be recording.
     """
     if device.type == "xpu":
         if not _xpu_is_capturing(device):
@@ -809,7 +810,9 @@ class BaseMoEWrapper(_MoEBase, ABC):
 
         bypass = _should_bypass_stream_callback(hidden_states.device)
         if bypass:
-            _reject_sync_path_under_capture(hidden_states.device)
+            # Asked of the caller's stream, the one that may be recording (see submit_forward).
+            with _fallback_stream_scope(hidden_states.device, cuda_stream, "forward_on_pinned_buffers"):
+                _reject_sync_path_under_capture(hidden_states.device)
         incremental = BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
         immediate_task = self.moe.forward_task(
             bsz_slot_tensor.data_ptr(),
@@ -990,9 +993,11 @@ class BaseMoEWrapper(_MoEBase, ABC):
         if not bypass:
             self._submit_forward(hidden_states, topk_ids, topk_weights, cuda_stream, bypass)
             return
-        # Both before any copy is staged, so a rejected call leaves the buffers untouched.
-        _reject_sync_path_under_capture(hidden_states.device)
+        # The caller's stream first: the capture check asks about the current stream, and the one that may
+        # be recording is the one the copies will run on. Both before any copy is staged, so a rejected call
+        # leaves the buffers untouched.
         with _fallback_stream_scope(hidden_states.device, cuda_stream, "submit_forward"):
+            _reject_sync_path_under_capture(hidden_states.device)
             self._submit_forward(hidden_states, topk_ids, topk_weights, cuda_stream, bypass)
 
     def _submit_forward(
