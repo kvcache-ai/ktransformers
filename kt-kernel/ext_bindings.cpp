@@ -242,6 +242,24 @@ class MOEBindings {
   };
   class ForwardBindings {
    public:
+#if defined(KTRANSFORMERS_USE_XPU)
+    struct Args {
+      CPUInfer* cpuinfer;  // first: CPUInfer::submit() writes it there
+      // Weak, because Args are never freed (a recorded host task replays them). The XPU bridge holds the MoE
+      // (owner_of) until inner() has run, and inner() hands that hold on to the CPU task.
+      std::weak_ptr<TP_MOE<T>> moe;
+      intptr_t qlen;
+      intptr_t expert_ids;
+      intptr_t weights;
+      intptr_t input;
+      intptr_t output;
+      int k;
+      bool incremental;
+    };
+    // One Args is allocated per forward_task() call and never freed: keep the size of the other builds' Args.
+    static_assert(sizeof(Args) == 9 * sizeof(intptr_t), "kt-kernel: forward Args grew");
+    static std::shared_ptr<void> owner_of(void* args) { return ((Args*)args)->moe.lock(); }
+#else
     struct Args {
       CPUInfer* cpuinfer;
       TP_MOE<T>* moe;
@@ -253,15 +271,33 @@ class MOEBindings {
       intptr_t output;
       bool incremental;
     };
+#endif
     static void inner(void* args) {
       Args* args_ = (Args*)args;
+#if defined(KTRANSFORMERS_USE_XPU)
+      // The bridge's hold on the MoE, handed on to the CPU task; a direct submit takes one here.
+      std::shared_ptr<void> owner = kt::xpu::take_task_owner(&inner);
+      if (!owner) owner = args_->moe.lock();
+      if (!owner) throw std::runtime_error("kt-kernel: the MoE was destroyed before its submitted forward task ran");
+      auto* moe = static_cast<TP_MOE<T>*>(owner.get());
+      args_->cpuinfer->enqueue_owned(std::move(owner), &TP_MOE<T>::forward_binding, moe, args_->qlen, args_->k,
+                                     args_->expert_ids, args_->weights, args_->input, args_->output,
+                                     args_->incremental);
+#else
       args_->cpuinfer->enqueue(&TP_MOE<T>::forward_binding, args_->moe, args_->qlen, args_->k, args_->expert_ids,
                                args_->weights, args_->input, args_->output, args_->incremental);
+#endif
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe, intptr_t qlen, int k,
                                                             intptr_t expert_ids, intptr_t weights, intptr_t input,
                                                             intptr_t output, bool incremental = false) {
+#if defined(KTRANSFORMERS_USE_XPU)
+      static const bool owner_registered = (kt::xpu::register_task_owner(&inner, &owner_of), true);
+      (void)owner_registered;
+      Args* args = new Args{nullptr, moe, qlen, expert_ids, weights, input, output, k, incremental};
+#else
       Args* args = new Args{nullptr, moe.get(), qlen, k, expert_ids, weights, input, output, incremental};
+#endif
       return std::make_pair((intptr_t)&inner, (intptr_t)args);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe, intptr_t qlen, int k,

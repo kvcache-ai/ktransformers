@@ -103,6 +103,17 @@ class CPUInfer {
   void enqueue(Func f, Obj* obj, Args... args) {
     task_queue_->enqueue([=]() { std::invoke(f, *obj, args...); });
   }
+#if defined(KTRANSFORMERS_USE_XPU)
+  // enqueue(), holding owner (of *obj) until the task has run. Released right after it: the task queue keeps a
+  // finished task until the next one runs.
+  template <typename Func, typename Obj, typename... Args>
+  void enqueue_owned(std::shared_ptr<void> owner, Func f, Obj* obj, Args... args) {
+    task_queue_->enqueue([=, owner = std::move(owner)]() mutable {
+      std::invoke(f, *obj, args...);
+      owner.reset();
+    });
+  }
+#endif
 
   void submit(std::pair<intptr_t, intptr_t> params) {
     void (*func)(void*) = (void (*)(void*))params.first;

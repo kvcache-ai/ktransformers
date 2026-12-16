@@ -27,7 +27,21 @@ namespace kt::xpu {
 // work already enqueued on the queue; work enqueued afterwards does not wait for it (l0 mode) / waits for it
 // (host_task mode) — callers must not rely on either. keep_alive, if set, is released only once fn has run (for a
 // host task recorded into a graph: once the graph is destroyed): pass the owner of whatever fn(arg) uses.
+// If fn registered a task owner (register_task_owner), that owner is held the same way, unless fn takes it over
+// (take_task_owner).
 void launch_host_func(void* queue, void (*fn)(void*), void* arg, std::shared_ptr<void> keep_alive = nullptr);
+
+// For a host function whose arg leads to a further owner: owner(arg) returns it (or nothing if it is gone), and
+// launch_host_func() holds it next to keep_alive. Anything fn hands on, such as a CPU task, has to hold it itself:
+// take_task_owner() hands it over.
+// Registered once per fn; a repeated registration is ignored. Safe to call concurrently with launch_host_func().
+using TaskOwnerFn = std::shared_ptr<void> (*)(void* arg);
+void register_task_owner(void (*fn)(void*), TaskOwnerFn owner);
+
+// Called by fn while launch_host_func() runs it: the task owner held for it, so that fn can hand it on (to a CPU
+// task, say) without taking a reference of its own. Moved out where the bridge drops it as soon as fn returns; a
+// copy for a host task, which a graph may replay. Empty for any other caller, and on a second call (l0 mode).
+std::shared_ptr<void> take_task_owner(void (*fn)(void*));
 
 // Blocks the queue until drain() returns. drain runs after all previously enqueued work on the queue and after
 // every earlier launch_host_func on the same queue. keep_alive is held like launch_host_func's, until drain has run.

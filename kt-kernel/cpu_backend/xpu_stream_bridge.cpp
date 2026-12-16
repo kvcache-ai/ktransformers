@@ -72,6 +72,8 @@
 // still use the caller's state, before it drops the parked error; a launch that raced it fails the
 // same way. (Host tasks recorded into a graph run on replay: the graph's owner must have finished
 // replaying it.)
+// launch_host_func() holds keep_alive, and the task owner fn registered (register_task_owner: an MoE forward task
+// names its MoE), until fn has run, or for a recorded host task until the graph is destroyed.
 // shutdown() (bound as kt_kernel_ext.shutdown_xpu_stream_bridge and
 // registered with atexit by the Python side) joins the workers and releases the
 // Level Zero objects. The static destructor only joins threads and leaks the
@@ -82,6 +84,7 @@
 #include <level_zero/ze_api.h>
 #include <pthread.h>
 
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -196,6 +199,54 @@ struct ErrorSlot {
   std::string message;
 };
 
+// register_task_owner(): host functions whose argument leads to a further owner. Append-only and read without the
+// lock: launch_host_func() looks fn up on every call, and only registrations take mu.
+struct TaskOwners {
+  struct Entry {
+    HostFn fn = nullptr;
+    TaskOwnerFn owner = nullptr;
+  };
+  std::mutex mu;
+  std::array<Entry, 256> entries;  // one per task function (per MoE type); far more than are bound
+  std::atomic<size_t> count{0};
+};
+
+TaskOwners& task_owners() {
+  static TaskOwners owners;
+  return owners;
+}
+
+std::shared_ptr<void> task_owner_of(HostFn fn, void* arg) {
+  const TaskOwners& t = task_owners();
+  const size_t n = t.count.load(std::memory_order_acquire);
+  for (size_t i = 0; i < n; ++i) {
+    if (t.entries[i].fn == fn) return t.entries[i].owner(arg);
+  }
+  return nullptr;
+}
+
+// The task owner held for the host function running on this thread, for take_task_owner(). movable: the bridge
+// drops it as soon as fn returns (an l0 item), so fn can take it over; a host task keeps it for replays.
+struct RunningTaskOwner {
+  HostFn fn = nullptr;
+  std::shared_ptr<void>* owner = nullptr;
+  bool movable = false;
+};
+thread_local RunningTaskOwner t_running_task_owner;
+
+class TaskOwnerScope {
+ public:
+  TaskOwnerScope(HostFn fn, std::shared_ptr<void>* owner, bool movable) : outer_(t_running_task_owner) {
+    t_running_task_owner = {fn, owner, movable};
+  }
+  ~TaskOwnerScope() { t_running_task_owner = outer_; }
+  TaskOwnerScope(const TaskOwnerScope&) = delete;
+  TaskOwnerScope& operator=(const TaskOwnerScope&) = delete;
+
+ private:
+  const RunningTaskOwner outer_;
+};
+
 // host_task mode: host tasks submitted outside graph recording that have not finished yet.
 // shutdown() waits for them: they may still use the caller's state (fn's argument, the buffers a
 // drain reads) or park an error.
@@ -255,7 +306,7 @@ class Worker {
   // leaked on purpose instead (see ExitGuard).
   ~Worker() = default;
 
-  void launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive);
+  void launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive, std::shared_ptr<void> task_owner);
   void launch_sync(std::function<void()> drain, std::shared_ptr<void> keep_alive);
   // Block until the worker has run everything queued so far. Used when a queue switches to the
   // host_task path (graph recording): host tasks bypass this FIFO, so without draining it first a
@@ -277,6 +328,7 @@ class Worker {
     HostFn fn = nullptr;
     void* arg = nullptr;
     std::shared_ptr<void> keep_alive;    // owner of fn's / drain's state; dropped with the item, after it ran
+    std::shared_ptr<void> task_owner;    // fn's registered task owner (register_task_owner), held the same way
     std::function<void()> drain;         // sync
     ze_event_handle_t signal = nullptr;  // sync: signalled after drain(); the queue waits on it
     // fence: carries no work, just reports that the worker has reached this point in the FIFO.
@@ -398,6 +450,7 @@ void Worker::run() {
       // Like cudaLaunchHostFunc, the host function is not called when the preceding work failed.
       if (ready) {
         try {
+          TaskOwnerScope owner_scope(item.fn, &item.task_owner, /*movable=*/true);
           item.fn(item.arg);
         } catch (...) {
           record_error("host function threw: " + describe(std::current_exception()));
@@ -424,7 +477,8 @@ void Worker::push(Item item) {
   cv_.notify_one();
 }
 
-void Worker::launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive) {
+void Worker::launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive,
+                              std::shared_ptr<void> task_owner) {
   std::lock_guard<std::mutex> lock(submit_mu_);
   throw_if_dead();
   Item item;
@@ -436,6 +490,7 @@ void Worker::launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_a
   item.fn = fn;
   item.arg = arg;
   item.keep_alive = std::move(keep_alive);
+  item.task_owner = std::move(task_owner);
   push(std::move(item));
 }
 
@@ -727,14 +782,42 @@ ExitGuard g_exit_guard;
 void launch_host_func(void* queue, void (*fn)(void*), void* arg, std::shared_ptr<void> keep_alive) {
   reject_reentry("launch_host_func()");
   if (fn == nullptr) throw std::invalid_argument(std::string(kErrPrefix) + "fn must not be null");
+  std::shared_ptr<void> owner = task_owner_of(fn, arg);
   Route r = route(queue);
   if (r.worker) {
-    r.worker->launch_host_func(fn, arg, std::move(keep_alive));
+    r.worker->launch_host_func(fn, arg, std::move(keep_alive), std::move(owner));
   } else {
     if (r.fence_worker) r.fence_worker->drain_fifo();
-    // keep_alive lives as long as the host task, which for a recorded one is as long as the graph.
-    submit_host_task(r, [fn, arg, keep_alive = std::move(keep_alive)] { fn(arg); }, "host function");
+    // keep_alive and owner live as long as the host task, which for a recorded one is as long as the graph.
+    submit_host_task(
+        r,
+        [fn, arg, keep_alive = std::move(keep_alive), owner = std::move(owner)]() mutable {
+          TaskOwnerScope owner_scope(fn, &owner, /*movable=*/false);
+          fn(arg);
+        },
+        "host function");
   }
+}
+
+std::shared_ptr<void> take_task_owner(void (*fn)(void*)) {
+  RunningTaskOwner& running = t_running_task_owner;
+  if (running.fn != fn || running.fn == nullptr || running.owner == nullptr) return nullptr;
+  return running.movable ? std::move(*running.owner) : *running.owner;
+}
+
+void register_task_owner(void (*fn)(void*), TaskOwnerFn owner) {
+  if (fn == nullptr || owner == nullptr) {
+    throw std::invalid_argument(std::string(kErrPrefix) + "register_task_owner(): fn and owner must not be null");
+  }
+  TaskOwners& t = task_owners();
+  std::lock_guard<std::mutex> lock(t.mu);
+  const size_t n = t.count.load(std::memory_order_relaxed);
+  for (size_t i = 0; i < n; ++i) {
+    if (t.entries[i].fn == fn) return;
+  }
+  if (n == t.entries.size()) throw std::length_error(std::string(kErrPrefix) + "too many task owner registrations");
+  t.entries[n] = {fn, owner};
+  t.count.store(n + 1, std::memory_order_release);  // publishes entries[n] to task_owner_of()
 }
 
 void launch_sync(void* queue, std::function<void()> drain, std::shared_ptr<void> keep_alive) {
