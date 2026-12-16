@@ -1005,23 +1005,9 @@ elseif(KTRANSFORMERS_USE_XPU)
             set(_kt_sycl_lib_name "${_kt_sycl_lib_name} (SONAME libsycl.so.${CMAKE_MATCH_1})")
         endif()
     endif()
-    if(_kt_sycl_lib_major)
-        # already resolved from the SONAME
-    elseif(_kt_sycl_lib_name MATCHES "\\.so\\.([0-9]+)")
+    # No SONAME (or no readelf): fall back to a versioned file name.
+    if(NOT _kt_sycl_lib_major AND _kt_sycl_lib_name MATCHES "\\.so\\.([0-9]+)")
         set(_kt_sycl_lib_major "${CMAKE_MATCH_1}")
-    else()
-        # No SONAME and no versioned name; fall back to the old readelf attempt for clarity.
-        if(KT_XPU_READELF)
-            execute_process(
-                COMMAND "${KT_XPU_READELF}" -d "${_kt_sycl_lib_real}"
-                RESULT_VARIABLE _kt_xpu_rv
-                OUTPUT_VARIABLE _kt_sycl_dynamic
-                ERROR_QUIET)
-            if(_kt_xpu_rv EQUAL 0 AND _kt_sycl_dynamic MATCHES "SONAME[^\n]*libsycl\\.so\\.([0-9]+)")
-                set(_kt_sycl_lib_major "${CMAKE_MATCH_1}")
-                set(_kt_sycl_lib_name "${_kt_sycl_lib_name} (SONAME libsycl.so.${CMAKE_MATCH_1})")
-            endif()
-        endif()
     endif()
     if(_kt_sycl_header_major AND _kt_sycl_lib_major)
         if(_kt_sycl_header_major STREQUAL _kt_sycl_lib_major)
