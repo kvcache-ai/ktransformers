@@ -27,6 +27,11 @@
 #endif
 #if defined(KTRANSFORMERS_USE_XPU)
 #include "cpu_backend/vendors/xpu.h"
+// The CPUInfer a task adapter enqueues on: the one its submit or launch names (CPUInfer::submitted_to), because every
+// submit of a task shares its Args. The other builds read the field CPUInfer::submit() wrote into them, as before.
+#define KT_TASK_CPUINFER(inner, args_) CPUInfer::submitted_to(&inner, args_)
+#else
+#define KT_TASK_CPUINFER(inner, args_) args_->cpuinfer
 #endif
 #include "operators/common.hpp"
 
@@ -208,7 +213,7 @@ class MOEBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE<T>::warm_up, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE<T>::warm_up, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe) {
       Args* args = new Args{nullptr, moe.get()};
@@ -223,7 +228,7 @@ class MOEBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE<T>::load_weights, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE<T>::load_weights, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe,
                                                             const uintptr_t physical_to_logical_map = 0) {
@@ -244,7 +249,7 @@ class MOEBindings {
    public:
 #if defined(KTRANSFORMERS_USE_XPU)
     struct Args {
-      CPUInfer* cpuinfer;  // first: CPUInfer::submit() writes it there
+      CPUInfer* cpuinfer;  // first, as in the other builds' Args; XPU builds leave it unset (KT_TASK_CPUINFER)
       // Weak, because Args are never freed (a recorded host task replays them). The XPU bridge holds the MoE
       // (owner_of) until inner() has run, and inner() hands that hold on to the CPU task.
       std::weak_ptr<TP_MOE<T>> moe;
@@ -280,8 +285,7 @@ class MOEBindings {
       if (!owner) owner = args_->moe.lock();
       if (!owner) throw std::runtime_error("kt-kernel: the MoE was destroyed before its submitted forward task ran");
       auto* moe = static_cast<TP_MOE<T>*>(owner.get());
-      // Not args_->cpuinfer: a later submit of the same task, to another instance, overwrites that.
-      CPUInfer* cpuinfer = CPUInfer::submitted_to(&inner, args);
+      CPUInfer* cpuinfer = KT_TASK_CPUINFER(inner, args_);
       cpuinfer->enqueue_owned(std::move(owner), &TP_MOE<T>::forward_binding, moe, args_->qlen, args_->k,
                               args_->expert_ids, args_->weights, args_->input, args_->output, args_->incremental);
 #else
@@ -321,7 +325,7 @@ class MOESFTBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::warm_up, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE_SFT<T>::warm_up, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe) {
       Args* args = new Args{nullptr, moe.get()};
@@ -337,7 +341,7 @@ class MOESFTBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::load_weights, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE_SFT<T>::load_weights, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe) {
       Args* args = new Args{nullptr, moe.get()};
@@ -360,9 +364,9 @@ class MOESFTBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::forward_sft_binding, args_->moe, args_->qlen, args_->k,
-                               args_->expert_ids, args_->weights, args_->input, args_->output,
-                               args_->save_for_backward);
+      KT_TASK_CPUINFER(inner, args_)
+          ->enqueue(&TP_MOE_SFT<T>::forward_sft_binding, args_->moe, args_->qlen, args_->k, args_->expert_ids,
+                    args_->weights, args_->input, args_->output, args_->save_for_backward);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe, intptr_t qlen, int k,
                                                             intptr_t expert_ids, intptr_t weights, intptr_t input,
@@ -394,11 +398,12 @@ class MOESFTBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::backward_binding, args_->moe, args_->grad_output, args_->grad_input,
-                               args_->grad_gate_lora_a, args_->grad_gate_lora_b, args_->grad_up_lora_a,
-                               args_->grad_up_lora_b, args_->grad_down_lora_a, args_->grad_down_lora_b,
-                               args_->grad_weights, args_->grad_gate_proj, args_->grad_up_proj, args_->grad_down_proj,
-                               args_->accumulate_optimizer_grads, args_->optimizer_grad_scale);
+      KT_TASK_CPUINFER(inner, args_)
+          ->enqueue(&TP_MOE_SFT<T>::backward_binding, args_->moe, args_->grad_output, args_->grad_input,
+                    args_->grad_gate_lora_a, args_->grad_gate_lora_b, args_->grad_up_lora_a, args_->grad_up_lora_b,
+                    args_->grad_down_lora_a, args_->grad_down_lora_b, args_->grad_weights, args_->grad_gate_proj,
+                    args_->grad_up_proj, args_->grad_down_proj, args_->accumulate_optimizer_grads,
+                    args_->optimizer_grad_scale);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(
         std::shared_ptr<TP_MOE_SFT<T>> moe, intptr_t grad_output, intptr_t grad_input, intptr_t grad_gate_lora_a,
@@ -445,9 +450,9 @@ class MOESFTBindings {
       // (void*)args_->gate_lora_b); printf("  up_lora_a=%p, up_lora_b=%p\n", (void*)args_->up_lora_a,
       // (void*)args_->up_lora_b); printf("  down_lora_a=%p, down_lora_b=%p\n", (void*)args_->down_lora_a,
       // (void*)args_->down_lora_b);
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::update_lora_weights_binding, args_->moe, args_->gate_lora_a,
-                               args_->gate_lora_b, args_->up_lora_a, args_->up_lora_b, args_->down_lora_a,
-                               args_->down_lora_b);
+      KT_TASK_CPUINFER(inner, args_)
+          ->enqueue(&TP_MOE_SFT<T>::update_lora_weights_binding, args_->moe, args_->gate_lora_a, args_->gate_lora_b,
+                    args_->up_lora_a, args_->up_lora_b, args_->down_lora_a, args_->down_lora_b);
       // printf("[DEBUG UpdateLoRAWeightsBindings::inner] enqueue done\n");
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe, intptr_t gate_lora_a,
@@ -605,9 +610,9 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
 
       static void inner(void* args) {
         Args* args_ = (Args*)args;
-        args_->cpuinfer->enqueue(&MoeClass::write_weight_scale_to_buffer, args_->moe, args_->gpu_tp_count,
-                                 args_->expert_id, args_->w13_weight_ptrs, args_->w13_scale_ptrs, args_->w2_weight_ptrs,
-                                 args_->w2_scale_ptrs);
+        KT_TASK_CPUINFER(inner, args_)
+            ->enqueue(&MoeClass::write_weight_scale_to_buffer, args_->moe, args_->gpu_tp_count, args_->expert_id,
+                      args_->w13_weight_ptrs, args_->w13_scale_ptrs, args_->w2_weight_ptrs, args_->w2_scale_ptrs);
       }
 
       static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<MoeClass> moe, int gpu_tp_count,

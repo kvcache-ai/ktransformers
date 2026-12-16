@@ -114,19 +114,35 @@ class CPUInfer {
     });
   }
 
-  // The instance a task was submitted to. Bridged, the launch's own (submit_with_cuda_stream passes it as
-  // keep_alive): every submit of a task, to any instance, and a graph's replays of it share its arguments.
-  // Otherwise the instance submit() has just written into them.
-  static CPUInfer* submitted_to(void (*fn)(void*), void* args) {
+  // The instance a task adapter enqueues on. Every submit of a task, to any instance, and a graph's replays of it
+  // share its arguments, so XPU builds never write the instance into them: submit() names it while it runs the
+  // task, and a bridged launch carries its own (submit_with_cuda_stream passes it as keep_alive).
+  static CPUInfer* submitted_to(void (*fn)(void*), void* /*args*/) {
+    if (submitting_ != nullptr) return submitting_;
     if (void* self = kt::xpu::running_keep_alive(fn)) return static_cast<CPUInfer*>(self);
-    return *static_cast<CPUInfer**>(args);
+    throw std::runtime_error("kt-kernel: a CPU task ran outside CPUInfer::submit() and submit_with_cuda_stream()");
   }
+
+ private:
+  // The instance whose submit() is running a task on this thread.
+  inline static thread_local CPUInfer* submitting_ = nullptr;
+  struct SubmittingScope {
+    CPUInfer* const previous;
+    explicit SubmittingScope(CPUInfer* self) : previous(submitting_) { submitting_ = self; }
+    ~SubmittingScope() { submitting_ = previous; }
+  };
+
+ public:
 #endif
 
   void submit(std::pair<intptr_t, intptr_t> params) {
     void (*func)(void*) = (void (*)(void*))params.first;
     void* args = (void*)params.second;
+#if defined(KTRANSFORMERS_USE_XPU)
+    SubmittingScope scope(this);  // not written into args, see submitted_to()
+#else
     *((CPUInfer**)args) = this;
+#endif
     func(args);
   }
 #ifndef KTRANSFORMERS_CPU_ONLY
@@ -142,9 +158,12 @@ class CPUInfer {
     // user_cuda_stream is a sycl::queue* (torch.xpu.Stream.sycl_queue); see cpu_backend/xpu_stream_bridge.cpp.
     void (*func)(void*) = (void (*)(void*))params.first;
     void* args = (void*)params.second;
-    *((CPUInfer**)args) = this;  // for a task that does not ask submitted_to()
-    // The host function dereferences this; hold it until then. It is also how the task finds this instance.
-    kt::xpu::launch_host_func(reinterpret_cast<void*>(user_cuda_stream), func, args, weak_from_this().lock());
+    // The task finds this instance through the launch (submitted_to()), not through args. The host function
+    // dereferences it, so hold it until then; an instance no shared_ptr owns is passed unowned, as the other builds
+    // pass it.
+    std::shared_ptr<void> self = weak_from_this().lock();
+    if (!self) self = std::shared_ptr<void>(std::shared_ptr<void>(), this);
+    kt::xpu::launch_host_func(reinterpret_cast<void*>(user_cuda_stream), func, args, std::move(self));
 #endif
   }
 #endif

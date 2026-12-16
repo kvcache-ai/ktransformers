@@ -1095,6 +1095,28 @@ if case == "failed_forward":
     del moe
     gc.collect()
     result["count_after"] = strong_count()
+elif case == "args_untouched":
+    # Each task adapter the MoE has, through both submit paths. An adapter that still read the instance from its
+    # arguments would dereference null here.
+    reference = torch.full_like(out, float("nan"))
+    cpu_infer.submit(moe.forward_task(bsz.data_ptr(), 1, ids.data_ptr(), gate.data_ptr(), x.data_ptr(),
+                                      reference.data_ptr(), False))
+    cpu_infer.sync()
+    tasks = {"warm_up": moe.warm_up_task(), "load_weights": moe.load_weights_task(expert_map.data_ptr()),
+             "forward": task}
+    words = {}
+    for name, t in tasks.items():
+        cpu_infer.submit(t)
+        cpu_infer.sync()
+        words[name + ", submit"] = ctypes.c_uint64.from_address(t[1]).value  # the Args' first word
+        with torch.xpu.stream(stream):
+            cpu_infer.submit_with_cuda_stream(queue, t)
+            cpu_infer.sync_with_cuda_stream(queue, 0)
+        torch.xpu.synchronize()
+        ext.check_xpu_stream_bridge()
+        words[name + ", submit_with_cuda_stream"] = ctypes.c_uint64.from_address(t[1]).value
+    result["args_first_word"] = words
+    result["output_matches"] = bool(torch.equal(out, reference))
 else:  # two_instances
     reference = torch.full_like(out, float("nan"))
     cpu_infer.submit(moe.forward_task(bsz.data_ptr(), 1, ids.data_ptr(), gate.data_ptr(), x.data_ptr(),
@@ -1167,6 +1189,17 @@ def test_a_failed_forward_releases_its_moe(bridge_env, mode):
     assert result["error"] is not None and "Not Loaded" in result["error"], result
     assert result["count_before"] == 1, result
     assert result["count_after"] == 0, f"[{mode}] the failed forward kept its MoE alive: {result}"
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_submits_never_write_the_instance_into_the_task_arguments(bridge_env, mode):
+    """Every submit of a task, to any instance, and a graph's replays of it share its arguments, so neither submit
+    path may write the instance into them: a concurrent submit elsewhere would redirect this one. Each MoE task
+    adapter has to find its instance without them, and still run."""
+    result = _run_task_routing_child(mode, "args_untouched")
+    assert result["args_first_word"] == dict.fromkeys(result["args_first_word"], 0), result
+    assert result["output_matches"], result
 
 
 @pytest.mark.xpu
