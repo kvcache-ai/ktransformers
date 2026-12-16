@@ -37,6 +37,14 @@ _STREAM_HANDLE_ATTR = {
 }
 
 
+# The current xpu queue straight from the runtime: about 0.05 us, against about 2 us for
+# ``torch.xpu.current_stream()``, which builds a Stream object. The bridge path asks on every submit and
+# sync. Only used with the ``torch.xpu`` this module was imported with, not with a replacement module.
+_XPU_MODULE = getattr(torch, "xpu", None)
+_xpu_raw_stream = getattr(torch._C, "_xpu_getCurrentRawStream", None)
+_xpu_get_device = getattr(torch._C, "_xpu_getDevice", None)
+
+
 def _as_device(device: DeviceLike) -> torch.device:
     return device if isinstance(device, torch.device) else torch.device(device)
 
@@ -60,6 +68,14 @@ def current_stream_handle(device: DeviceLike) -> int:
     Raises ValueError for ``cpu`` and for any device type without a stream bridge.
     """
     device = _as_device(device)
+    if (
+        device.type == "xpu"
+        and _xpu_raw_stream is not None
+        and _xpu_get_device is not None
+        and torch.xpu is _XPU_MODULE
+        and _XPU_MODULE.is_initialized()
+    ):
+        return int(_xpu_raw_stream(_xpu_get_device() if device.index is None else device.index))
     mod = device_module(device)
     if mod is None:
         raise ValueError(

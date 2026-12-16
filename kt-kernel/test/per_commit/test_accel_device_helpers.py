@@ -369,8 +369,8 @@ class _FakeXpuTensor:
     device = None
     shape = (1, 8)
 
-    def __init__(self, device_type="xpu"):
-        self.device = torch.device(device_type)
+    def __init__(self, device_type="xpu", device=None):
+        self.device = device if device is not None else torch.device(device_type)
 
     def view(self, *shape):
         return self
@@ -739,6 +739,150 @@ def test_wait_device_asks_whether_the_given_device_is_capturing(monkeypatch, dev
     assert fake.events == [] and fake.current == 0
     experts_base._wait_device(_fake_device(device_type, 0))
     assert fake.events == [("synchronize", 0x3000)]
+
+
+def _select_xpu_bridge(monkeypatch, events, fake):
+    """An XPU-built extension with the stream bridge, whose CPUInfer records the queue each call is given and
+    which stream is current when it is made."""
+    monkeypatch.delenv("KT_FORCE_SYNC_SUBMIT", raising=False)
+
+    class _BridgeCPUInfer:
+        def submit(self, task):
+            events.append(("submit", task))
+
+        def submit_with_cuda_stream(self, queue, task):
+            events.append(("submit_with_cuda_stream", queue, fake.current_queue))
+
+        def sync_with_cuda_stream(self, queue, allow_pending=0):
+            events.append(("sync_with_cuda_stream", queue, fake.current_queue))
+
+    _install_fake_ext(monkeypatch, experts_base, gpu_backend="xpu", cpu_infer_cls=_BridgeCPUInfer)
+    _reset_xpu_bridge_memo(monkeypatch, experts_base)
+    return _BridgeCPUInfer()
+
+
+def _make_bridge_wrapper(monkeypatch, events, fake):
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+    wrapper.cpu_infer = _select_xpu_bridge(monkeypatch, events, fake)
+
+    def prepare(hidden_states, topk_ids, topk_weights):
+        events.append(("stage_copies", fake.current_queue))
+        return topk_ids, None, _fake_cpu_buffers(), 0, 1
+
+    wrapper._prepare_forward_cpu_buffers = prepare
+    wrapper.copy_forward_output_to_device = (
+        lambda hidden_states: events.append(("copy_output", fake.current_queue)) or "output"
+    )
+    return wrapper
+
+
+@pytest.mark.cpu
+def test_bridge_path_runs_on_the_given_xpu_stream(monkeypatch):
+    """The bridge orders the CPU task on the queue it is given, the copies run on the current stream: both must
+    be the caller's. A torch.xpu.Stream that is not current is entered for both edges and handed over as its
+    integer queue handle."""
+    _require_deps()
+    fake = _install_fake_xpu(monkeypatch)
+    _add_fake_xpu_streams(fake, recording=set())
+    events = []
+    wrapper = _make_bridge_wrapper(monkeypatch, events, fake)
+    caller = 0x7800
+
+    wrapper.submit_forward(_FakeXpuTensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), fake.Stream(caller))
+    assert events == [("stage_copies", caller), ("submit_with_cuda_stream", caller, caller)]
+    events.clear()
+    assert wrapper.sync_forward(_FakeXpuTensor(), fake.Stream(caller)) == "output"
+    assert events == [("sync_with_cuda_stream", caller, caller), ("copy_output", caller)]
+    assert fake.current_queue == FAKE_SYCL_QUEUE, "the stream scope was left"
+
+    # The current stream's handle, or none, is used as it is.
+    for stream in (FAKE_SYCL_QUEUE, None):
+        events.clear()
+        wrapper.submit_forward(_FakeXpuTensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), stream)
+        wrapper.sync_forward(_FakeXpuTensor(), stream)
+        q = FAKE_SYCL_QUEUE
+        assert events == [
+            ("stage_copies", q),
+            ("submit_with_cuda_stream", q, q),
+            ("sync_with_cuda_stream", q, q),
+            ("copy_output", q),
+        ]
+
+    # Pinned buffers are already filled, so a deferred task only needs the handle of the Stream it is given.
+    events.clear()
+    wrapper.max_deferred_experts_per_token = 1
+    wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), fake.Stream(caller))
+    assert events == [("submit", "cpu-moe-task"), ("submit_with_cuda_stream", caller, FAKE_SYCL_QUEUE)]
+
+
+@pytest.mark.cpu
+def test_bridge_path_rejects_an_xpu_handle_that_is_not_current(monkeypatch):
+    """torch.xpu cannot make a raw queue handle current, so the copies would run on another queue than the
+    callback. Rejected before anything is staged, submitted or collected."""
+    _require_deps()
+    fake = _install_fake_xpu(monkeypatch)
+    _add_fake_xpu_streams(fake, recording=set())
+    events = []
+    wrapper = _make_bridge_wrapper(monkeypatch, events, fake)
+    other = FAKE_SYCL_QUEUE + 0x40
+
+    with pytest.raises(ValueError, match="current stream"):
+        wrapper.submit_forward(_FakeXpuTensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), other)
+    with pytest.raises(ValueError, match="current stream"):
+        wrapper.sync_forward(_FakeXpuTensor(), other)
+    assert events == []
+
+
+@pytest.mark.cpu
+def test_npu_inputs_on_an_xpu_build_run_their_copies_on_the_given_npu_stream(monkeypatch):
+    """An XPU-built extension sends NPU inputs down the synchronous path, whose copies must run on the
+    caller's NPU stream: a Stream is entered, the current stream's handle used as it is, and another handle
+    (torch.npu has no ExternalStream here) rejected before anything is staged."""
+    _require_deps()
+    fake = _install_fake_accelerator(monkeypatch, "npu")
+    _select_xpu_built_extension(monkeypatch)
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = fake.events
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+    npu = lambda: _FakeXpuTensor(device=_fake_device("npu"))  # noqa: E731
+
+    wrapper.submit_forward(npu(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), fake.Stream(0x3100))
+    assert events == [
+        ("enter_stream", 0x3100),
+        ("stage_copies",),
+        ("synchronize", 0x3100),
+        ("submit", "cpu-moe-task"),
+        ("leave_stream",),
+    ]
+    events.clear()
+    assert wrapper.sync_forward(npu(), fake.Stream(0x3100)) == "output"
+    assert events == [("enter_stream", 0x3100), ("sync", 0), ("copy_output",), ("leave_stream",)]
+
+    events.clear()
+    wrapper.submit_forward(npu(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0x3000)
+    assert events == [("stage_copies",), ("synchronize", 0x3000), ("submit", "cpu-moe-task")]
+
+    events.clear()
+    with pytest.raises(ValueError, match="current stream"):
+        wrapper.submit_forward(npu(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0x3100)
+    with pytest.raises(ValueError, match="current stream"):
+        wrapper.sync_forward(npu(), 0x3100)
+    assert events == []
+
+    # With an ExternalStream, a raw handle is entered through it, as for cuda.
+    class ExternalStream(fake.Stream):
+        def __init__(self, handle, device=None):
+            super().__init__(handle)
+
+    fake.ExternalStream = ExternalStream
+    wrapper.submit_forward(npu(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0x3100)
+    assert events == [
+        ("enter_stream", 0x3100),
+        ("stage_copies",),
+        ("synchronize", 0x3100),
+        ("submit", "cpu-moe-task"),
+        ("leave_stream",),
+    ]
 
 
 @pytest.mark.cpu
