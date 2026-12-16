@@ -213,7 +213,12 @@ std::shared_ptr<MoeClass> make_moe_with_own_mask(Config config) {
     mask = std::make_shared<std::vector<uint8_t>>(config.gpu_experts_mask, config.gpu_experts_mask + config.expert_num);
     config.gpu_experts_mask = mask->data();
   }
-  return std::shared_ptr<MoeClass>(new MoeClass(config), [mask](MoeClass* moe) { delete moe; });
+  // The deleter lives as long as the MoE's control block, which the forward tasks' never-freed Args keep through their
+  // weak_ptr: it frees the mask together with the MoE, not with the control block.
+  return std::shared_ptr<MoeClass>(new MoeClass(config), [mask = std::move(mask)](MoeClass* moe) mutable {
+    delete moe;
+    mask.reset();
+  });
 }
 #define KT_MOE_INIT(MoeClass, Config) py::init(&make_moe_with_own_mask<MoeClass, Config>)
 #else

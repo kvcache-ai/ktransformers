@@ -1067,13 +1067,14 @@ experts, hidden, inter = 2, 256, 256
 cpu_infer = ext.CPUInfer(4)
 weights = [torch.randn(shape, dtype=torch.bfloat16) / 10 for shape in
            ((experts, inter, hidden), (experts, inter, hidden), (experts, hidden, inter))]
-config = ext.moe.MOEConfig(experts, 1, hidden, inter, 0)
+case = os.environ["KT_TEST_ROUTING_CASE"]
+gpu_experts_mask = torch.tensor([False, True])  # expert 1 on the GPU; the forwards below use expert 0
+config = ext.moe.MOEConfig(experts, 1, hidden, inter, gpu_experts_mask.data_ptr() if case == "mask_freed" else 0)
 config.max_len = 32
 config.gate_proj, config.up_proj, config.down_proj = (w.data_ptr() for w in weights)
 config.gate_scale = 0
 config.pool = cpu_infer.backend_
 moe = ext.moe.AMXInt8_MOE(config)
-case = os.environ["KT_TEST_ROUTING_CASE"]
 if case != "failed_forward":  # an MoE whose weights were never loaded fails its forward ("Not Loaded")
     expert_map = torch.arange(experts, dtype=torch.int64)
     cpu_infer.submit(moe.load_weights_task(expert_map.data_ptr()))
@@ -1111,6 +1112,27 @@ if case == "failed_forward":
     del moe
     gc.collect()
     result["count_after"] = strong_count()
+elif case == "mask_freed":
+    # The forward Args keep the MoE's control block (they are never freed, and hold a weak_ptr), and libstdc++ keeps
+    # the shared_ptr's deleter right after the counts. Its only capture is the MoE's copy of the mask, a
+    # shared_ptr<std::vector<uint8_t>>: the vector, then its control block.
+    control = ctypes.c_uint64.from_address(task[1] + 16).value
+
+    def held_mask():
+        vector = ctypes.c_uint64.from_address(control + 16).value
+        if vector == 0:
+            return None
+        begin, end = (ctypes.c_uint64.from_address(vector + offset).value for offset in (0, 8))
+        return list(ctypes.string_at(begin, end - begin)) if end - begin == experts else "not a mask"
+
+    result["mask_while_alive"] = held_mask()
+    cpu_infer.submit(task)
+    cpu_infer.sync()
+    del moe
+    gc.collect()
+    result["count_after"] = strong_count()
+    if result["mask_while_alive"] == [0, 1]:  # the layout above holds; otherwise do not read through it again
+        result["mask_after_drop"] = held_mask()
 elif case == "args_untouched":
     # Each task adapter the MoE has, through both submit paths. An adapter that still read the instance from its
     # arguments would dereference null here.
@@ -1216,6 +1238,17 @@ def test_submits_never_write_the_instance_into_the_task_arguments(bridge_env, mo
     result = _run_task_routing_child(mode, "args_untouched")
     assert result["args_first_word"] == dict.fromkeys(result["args_first_word"], 0), result
     assert result["output_matches"], result
+
+
+@pytest.mark.xpu
+def test_the_mask_copy_is_freed_with_its_moe(bridge_env):
+    """Each MoE owns a copy of its expert mask, held by its shared_ptr's deleter. The forward tasks' Args are never
+    freed and keep the MoE's control block, and with it the deleter, so the deleter has to free the copy as it
+    deletes the MoE: otherwise every MoE that ever made a forward task would leak its mask."""
+    result = _run_task_routing_child("l0", "mask_freed")
+    assert result["mask_while_alive"] == [0, 1], f"the control block layout is not the one expected: {result}"
+    assert result["count_after"] == 0, result
+    assert result["mask_after_drop"] is None, f"the MoE is gone but its mask copy is not: {result}"
 
 
 @pytest.mark.xpu
