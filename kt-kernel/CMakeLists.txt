@@ -784,17 +784,6 @@ elseif(KTRANSFORMERS_USE_XPU)
     endif()
     find_path(KT_SYCL_INCLUDE_DIR NAMES sycl/sycl.hpp PATH_SUFFIXES include)
 
-    set(_kt_xpu_ze_include_hints "")
-    if(DEFINED ENV{LEVEL_ZERO_ROOT})
-        list(APPEND _kt_xpu_ze_include_hints "$ENV{LEVEL_ZERO_ROOT}/include")
-    endif()
-    if(DEFINED ENV{CONDA_PREFIX})
-        list(APPEND _kt_xpu_ze_include_hints "$ENV{CONDA_PREFIX}/include")
-    endif()
-    list(APPEND _kt_xpu_ze_include_hints ${_kt_xpu_root_includes} /usr/include /usr/local/include)
-    find_path(KT_LEVEL_ZERO_INCLUDE_DIR NAMES level_zero/ze_api.h HINTS ${_kt_xpu_ze_include_hints} NO_DEFAULT_PATH)
-    find_path(KT_LEVEL_ZERO_INCLUDE_DIR NAMES level_zero/ze_api.h)
-
     # Prefer the libsycl that PyTorch itself loads (the Python env's lib dir, then torch/lib) so the
     # bridge and torch share one SYCL runtime; the oneAPI roots are the fallback.
     set(_kt_xpu_python "${PYTHON_EXECUTABLE}")
@@ -804,33 +793,76 @@ elseif(KTRANSFORMERS_USE_XPU)
     if(NOT _kt_xpu_python)
         set(_kt_xpu_python "${Python3_EXECUTABLE}")
     endif()
+    set(_kt_xpu_py_prefix "")
     set(_kt_xpu_py_libdirs "")
     set(_kt_xpu_torch_libsycl "")
     if(_kt_xpu_python)
-        # Ask torch which libsycl it actually loads, and link exactly that file. Deriving the path
-        # instead is unreliable: sysconfig's LIBDIR is the *base* interpreter's (so a venv's own
-        # lib/ is missed), and the file is often soname-only (libsycl.so.9), which find_library
-        # does not match. Two SYCL runtimes in one process would mean torch's sycl::queue* is
-        # dereferenced by a different runtime than the one that created it.
         execute_process(
-            COMMAND "${_kt_xpu_python}" -c
-                "import torch; print(next((l.split()[-1] for l in open('/proc/self/maps') if 'libsycl.so' in l), ''))"
+            COMMAND "${_kt_xpu_python}" -c "import sys; print(sys.prefix)"
             RESULT_VARIABLE _kt_xpu_rv
-            OUTPUT_VARIABLE _kt_xpu_torch_libsycl
+            OUTPUT_VARIABLE _kt_xpu_py_prefix
             OUTPUT_STRIP_TRAILING_WHITESPACE
             ERROR_QUIET
+            TIMEOUT 60)
+        if(NOT _kt_xpu_rv EQUAL 0 OR NOT IS_DIRECTORY "${_kt_xpu_py_prefix}")
+            set(_kt_xpu_py_prefix "")
+        endif()
+        # The torch probes have to run where the extension will be imported. pip's build isolation
+        # hides that environment from the build interpreter with a sitecustomize on PYTHONPATH;
+        # `python -E` ignores PYTHONPATH and sees the interpreter's own site-packages again.
+        set(_kt_xpu_torch_flags "")
+        execute_process(
+            COMMAND "${_kt_xpu_python}" -c "import torch"
+            RESULT_VARIABLE _kt_xpu_rv
+            OUTPUT_QUIET ERROR_QUIET
             TIMEOUT 180)
-        if(NOT _kt_xpu_rv EQUAL 0 OR NOT EXISTS "${_kt_xpu_torch_libsycl}")
-            set(_kt_xpu_torch_libsycl "")
+        if(_kt_xpu_rv EQUAL 0)
+            set(_kt_xpu_torch_found TRUE)
+        else()
+            execute_process(
+                COMMAND "${_kt_xpu_python}" -E -c "import torch"
+                RESULT_VARIABLE _kt_xpu_rv
+                OUTPUT_QUIET ERROR_QUIET
+                TIMEOUT 180)
+            if(_kt_xpu_rv EQUAL 0)
+                set(_kt_xpu_torch_found TRUE)
+                set(_kt_xpu_torch_flags "-E")
+                message(STATUS "Intel XPU: torch is hidden from the build interpreter (pip build isolation?); probing its own environment (python -E) for the libsycl PyTorch loads")
+            else()
+                set(_kt_xpu_torch_found FALSE)
+                message(WARNING "Intel XPU: cannot import torch with ${_kt_xpu_python}, so the libsycl PyTorch loads cannot be matched; falling back to a search that may pick a different SYCL runtime. Build in the environment that has PyTorch XPU (pip install --no-build-isolation ...), or pass -DKT_SYCL_LIBRARY=<the libsycl.so.N torch loads>.")
+            endif()
+        endif()
+        if(_kt_xpu_torch_found)
+            # Ask torch which libsycl it actually loads, and link exactly that file. Deriving the path
+            # instead is unreliable: sysconfig's LIBDIR is the *base* interpreter's (so a venv's own
+            # lib/ is missed), and the file is often soname-only (libsycl.so.9), which find_library
+            # does not match. Two SYCL runtimes in one process would mean torch's sycl::queue* is
+            # dereferenced by a different runtime than the one that created it.
+            execute_process(
+                COMMAND "${_kt_xpu_python}" ${_kt_xpu_torch_flags} -c
+                    "import torch; print(next((l.split()[-1] for l in open('/proc/self/maps') if 'libsycl.so' in l), ''))"
+                RESULT_VARIABLE _kt_xpu_rv
+                OUTPUT_VARIABLE _kt_xpu_torch_libsycl
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+                TIMEOUT 180)
+            if(NOT _kt_xpu_rv EQUAL 0 OR NOT EXISTS "${_kt_xpu_torch_libsycl}")
+                set(_kt_xpu_torch_libsycl "")
+            endif()
         endif()
         # Fallback search dirs: the env prefix (where intel-sycl-rt installs libsycl), the base
         # interpreter's libdir, and torch/lib.
-        foreach(_kt_xpu_py_expr
-                "import sys; print(sys.prefix + '/lib')"
-                "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))"
-                "import torch, os; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+        if(_kt_xpu_py_prefix)
+            list(APPEND _kt_xpu_py_libdirs "${_kt_xpu_py_prefix}/lib")
+        endif()
+        set(_kt_xpu_py_exprs "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
+        if(_kt_xpu_torch_found)
+            list(APPEND _kt_xpu_py_exprs "import torch, os; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+        endif()
+        foreach(_kt_xpu_py_expr IN LISTS _kt_xpu_py_exprs)
             execute_process(
-                COMMAND "${_kt_xpu_python}" -c "${_kt_xpu_py_expr}"
+                COMMAND "${_kt_xpu_python}" ${_kt_xpu_torch_flags} -c "${_kt_xpu_py_expr}"
                 RESULT_VARIABLE _kt_xpu_rv
                 OUTPUT_VARIABLE _kt_xpu_py_libdir
                 OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -847,6 +879,21 @@ elseif(KTRANSFORMERS_USE_XPU)
         message(STATUS "Intel XPU: no Python interpreter known to CMake; not searching the Python env for libsycl")
     endif()
 
+    # Level Zero headers, in the order setup.py's find_xpu_prerequisites() and install.sh accept them.
+    set(_kt_xpu_ze_include_hints "")
+    if(DEFINED ENV{LEVEL_ZERO_ROOT})
+        list(APPEND _kt_xpu_ze_include_hints "$ENV{LEVEL_ZERO_ROOT}/include")
+    endif()
+    if(DEFINED ENV{CONDA_PREFIX})
+        list(APPEND _kt_xpu_ze_include_hints "$ENV{CONDA_PREFIX}/include")
+    endif()
+    if(_kt_xpu_py_prefix)
+        list(APPEND _kt_xpu_ze_include_hints "${_kt_xpu_py_prefix}/include")
+    endif()
+    list(APPEND _kt_xpu_ze_include_hints ${_kt_xpu_root_includes} /usr/include /usr/local/include)
+    find_path(KT_LEVEL_ZERO_INCLUDE_DIR NAMES level_zero/ze_api.h HINTS ${_kt_xpu_ze_include_hints} NO_DEFAULT_PATH)
+    find_path(KT_LEVEL_ZERO_INCLUDE_DIR NAMES level_zero/ze_api.h)
+
     # Overwrite a value we picked ourselves on an earlier configure (tracked in KT_SYCL_LIBRARY_AUTO)
     # but never one the user passed with -DKT_SYCL_LIBRARY. Without FORCE a stale cache entry would
     # silently win and the "link what torch loads" rule would stop applying on every re-configure of
@@ -860,29 +907,45 @@ elseif(KTRANSFORMERS_USE_XPU)
         set(KT_SYCL_LIBRARY_AUTO "${_kt_xpu_torch_libsycl}" CACHE INTERNAL
             "KT_SYCL_LIBRARY value chosen automatically from the libsycl PyTorch loads")
     endif()
-    set(_kt_xpu_sycl_lib_hints ${_kt_xpu_py_libdirs} ${_kt_xpu_root_libdirs})
-    if(_kt_xpu_sycl_lib_hints)
-        find_library(KT_SYCL_LIBRARY NAMES sycl HINTS ${_kt_xpu_sycl_lib_hints} NO_DEFAULT_PATH)
-    endif()
+    # Without that answer, search the Python env before the oneAPI roots, and within each group
+    # accept a soname-only file (libsycl.so.9 with no dev symlink, the usual wheel layout, which
+    # find_library cannot see): the env's runtime is the one torch is most likely to load, and an
+    # unversioned libsycl.so from oneAPI must not win over it just because find_library sees it.
+    foreach(_kt_xpu_sycl_group IN ITEMS py root)
+        if(KT_SYCL_LIBRARY)
+            break()
+        endif()
+        if(_kt_xpu_sycl_group STREQUAL "py")
+            set(_kt_xpu_sycl_dirs ${_kt_xpu_py_libdirs})
+        else()
+            set(_kt_xpu_sycl_dirs ${_kt_xpu_root_libdirs})
+        endif()
+        if(NOT _kt_xpu_sycl_dirs)
+            continue()
+        endif()
+        find_library(KT_SYCL_LIBRARY NAMES sycl HINTS ${_kt_xpu_sycl_dirs} NO_DEFAULT_PATH)
+        if(NOT KT_SYCL_LIBRARY)
+            foreach(_kt_xpu_libdir IN LISTS _kt_xpu_sycl_dirs)
+                file(GLOB _kt_xpu_sycl_soname "${_kt_xpu_libdir}/libsycl.so.[0-9]*")
+                if(_kt_xpu_sycl_soname)
+                    list(SORT _kt_xpu_sycl_soname)
+                    list(REVERSE _kt_xpu_sycl_soname)  # highest major first
+                    list(GET _kt_xpu_sycl_soname 0 _kt_xpu_sycl_pick)
+                    set(KT_SYCL_LIBRARY "${_kt_xpu_sycl_pick}" CACHE FILEPATH "SYCL runtime library for the Intel XPU bridge" FORCE)
+                    message(STATUS "Intel XPU: no libsycl.so dev symlink; using ${KT_SYCL_LIBRARY}")
+                    break()
+                endif()
+            endforeach()
+        endif()
+    endforeach()
     find_library(KT_SYCL_LIBRARY NAMES sycl)
-    if(NOT KT_SYCL_LIBRARY)
-        # Soname-only installs (libsycl.so.9 with no dev symlink, the usual wheel layout) are
-        # invisible to find_library; glob for them before giving up.
-        foreach(_kt_xpu_libdir IN LISTS _kt_xpu_sycl_lib_hints)
-            file(GLOB _kt_xpu_sycl_soname "${_kt_xpu_libdir}/libsycl.so.[0-9]*")
-            if(_kt_xpu_sycl_soname)
-                list(SORT _kt_xpu_sycl_soname)
-                list(REVERSE _kt_xpu_sycl_soname)  # highest major first
-                list(GET _kt_xpu_sycl_soname 0 _kt_xpu_sycl_pick)
-                set(KT_SYCL_LIBRARY "${_kt_xpu_sycl_pick}" CACHE FILEPATH "SYCL runtime library for the Intel XPU bridge" FORCE)
-                message(STATUS "Intel XPU: no libsycl.so dev symlink; using ${KT_SYCL_LIBRARY}")
-                break()
-            endif()
-        endforeach()
-    endif()
 
-    set(_kt_xpu_ze_lib_hints ${_kt_xpu_py_libdirs} /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu
-        /usr/lib64 /usr/local/lib ${_kt_xpu_root_libdirs})
+    set(_kt_xpu_ze_lib_hints "")
+    if(DEFINED ENV{CONDA_PREFIX})
+        list(APPEND _kt_xpu_ze_lib_hints "$ENV{CONDA_PREFIX}/lib")
+    endif()
+    list(APPEND _kt_xpu_ze_lib_hints ${_kt_xpu_py_libdirs} /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu
+        /usr/lib64 /usr/local/lib /usr/lib ${_kt_xpu_root_libdirs})
     find_library(KT_ZE_LOADER_LIBRARY NAMES ze_loader HINTS ${_kt_xpu_ze_lib_hints} NO_DEFAULT_PATH)
     find_library(KT_ZE_LOADER_LIBRARY NAMES ze_loader)
 
