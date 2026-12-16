@@ -11,6 +11,7 @@ Provides:
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import math
@@ -18,11 +19,11 @@ import torch
 from typing import Optional, Tuple
 from abc import ABC, abstractmethod
 
-from ..experts_base import KExpertsCPUBuffer, _MoEBase
+from ..accel import current_stream_handle
+from ..experts_base import KExpertsCPUBuffer, _MoEBase, _xpu_native_bridge_available
 from .expert_runtime import synchronize_device
 from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
-
 
 _ARM_SFT = is_arm_sft_build()
 
@@ -48,7 +49,12 @@ def _supports_authoritative_optimizer_grads(
     if method == "AMXBF16_SFT":
         return True
     return (
-        (is_int8_sft_method(method) or is_fp8_sft_method(method) or is_rawint4_sft_method(method) or is_mxfp4_sft_method(method))
+        (
+            is_int8_sft_method(method)
+            or is_fp8_sft_method(method)
+            or is_rawint4_sft_method(method)
+            or is_mxfp4_sft_method(method)
+        )
         and not bool(full_weight_grad)
         and int(lora_rank) > 0
     )
@@ -208,6 +214,30 @@ class _SFTForwardBufferView:
         self.weights_cpu = weights_cpu
         self.input_cpu = input_cpu
         self.output_cpu = output_cpu
+
+
+def _xpu_fallback_stream_scope(device: torch.device, stream, caller: str):
+    """Stream scope for the synchronous inference fallback's copies of an ``xpu`` input.
+
+    The fallback stages its copies on the current stream (``submit_forward()`` and
+    ``sync_forward()``), but the caller names the stream its producer and consumer run on. If the
+    two differ, those copies race the caller's work. torch.xpu has no ``ExternalStream``, so a raw
+    ``sycl_queue`` handle cannot be made current: a ``torch.xpu.Stream`` is entered, a handle must
+    already be the current stream's, and any other handle is rejected rather than raced.
+    """
+    if device.type != "xpu" or stream is None:
+        return nullcontext()
+    stream_cls = getattr(getattr(torch, "xpu", None), "Stream", None)
+    if stream_cls is not None and isinstance(stream, stream_cls):
+        return torch.xpu.stream(stream)
+    current = current_stream_handle(device)
+    if int(stream) == current:
+        return nullcontext()
+    raise ValueError(
+        f"kt_kernel: {caller}() was given xpu stream handle {int(stream):#x}, but the current stream of "
+        f"{device} is {current:#x}. The synchronous xpu path stages its copies on the current stream; "
+        "pass the torch.xpu.Stream itself, or call it inside torch.xpu.stream(...)."
+    )
 
 
 class BaseSFTMoEWrapper(_MoEBase, ABC):
@@ -652,9 +682,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         if isinstance(output_device, str) and output_device == RETURN_BUFFER_VIEW:
             return buffer.output_cpu[:qlen]
         if output_device is not None:
-            return buffer.output_cpu[:qlen].to(
-                device=output_device, non_blocking=_non_blocking_copy(output_device)
-            )
+            return buffer.output_cpu[:qlen].to(device=output_device, non_blocking=_non_blocking_copy(output_device))
         else:
             return buffer.output_cpu[:qlen].clone()
 
@@ -702,9 +730,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             if self._checkpoint_cache_state is _CheckpointCacheState.POISONED:
                 self.validate_checkpoint_output(qlen)
             if self._checkpoint_cache_state is not _CheckpointCacheState.EMPTY:
-                raise RuntimeError(
-                    "Cannot replace a live checkpoint forward cache before backward consumes it"
-                )
+                raise RuntimeError("Cannot replace a live checkpoint forward cache before backward consumes it")
             if output_cpu.device.type != "cpu":
                 raise ValueError("checkpoint CPU expert output must reside on CPU")
             if output_cpu.shape[0] < qlen:
@@ -912,8 +938,15 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
 
         # The stream path below is written against torch.cuda streams and events (ExternalStream,
         # Event, record_stream), which torch.xpu does not provide; xpu takes the synchronous path.
-        if not hasattr(self.cpu_infer, "submit_with_cuda_stream") or hidden_states.device.type == "xpu":
-            self.submit_forward(hidden_states, expert_ids, weights, save_for_backward=False)
+        # So does every input when the extension was built for XPU: its stream methods take a
+        # sycl::queue*, and a cudaStream_t handed to them would be dereferenced as one.
+        if (
+            not hasattr(self.cpu_infer, "submit_with_cuda_stream")
+            or hidden_states.device.type == "xpu"
+            or _xpu_native_bridge_available()
+        ):
+            with _xpu_fallback_stream_scope(hidden_states.device, cuda_stream, "submit_forward_inference"):
+                self.submit_forward(hidden_states, expert_ids, weights, save_for_backward=False)
             self._pending_inference_fallback = True
             self._pending_inference_fallback_device = hidden_states.device
             return
@@ -978,10 +1011,17 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         staging work ordered through CPUInfer's stream synchronization.
         """
         if getattr(self, "_pending_inference_fallback", False):
-            self._pending_inference_fallback = False
             output_device = getattr(self, "_pending_inference_fallback_device", None)
+            # Validated before the pending state is consumed, so a rejected stream can be retried.
+            scope = _xpu_fallback_stream_scope(
+                output_device if output_device is not None else torch.device("cpu"),
+                cuda_stream,
+                "sync_forward_inference",
+            )
+            self._pending_inference_fallback = False
             self._pending_inference_fallback_device = None
-            return self.sync_forward(output_device=output_device)
+            with scope:
+                return self.sync_forward(output_device=output_device)
 
         if not hasattr(self, "_pending_inference_output_cpu"):
             raise RuntimeError("No pending inference forward. Call submit_forward_inference() first.")

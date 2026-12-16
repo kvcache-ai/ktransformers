@@ -10,7 +10,22 @@ import weakref
 import pytest
 import torch
 
+from kt_kernel.sft import base as sft_base
 from kt_kernel.sft.base import BaseSFTMoEWrapper, KExpertsCPUBuffer
+
+FAKE_XPU_QUEUE = 0x5A5A0001
+
+
+def _has_xpu():
+    return getattr(torch, "xpu", None) is not None and torch.xpu.is_available()
+
+
+def _current_xpu_stream(monkeypatch):
+    """A handle the xpu fallback accepts: the current stream's, real or (without an XPU) faked."""
+    if _has_xpu():
+        return int(torch.xpu.current_stream().sycl_queue)
+    monkeypatch.setattr(sft_base, "current_stream_handle", lambda device: FAKE_XPU_QUEUE)
+    return FAKE_XPU_QUEUE
 
 
 @pytest.fixture
@@ -45,6 +60,8 @@ def runtime(monkeypatch):
         return arena.latest
 
     monkeypatch.setattr(KExpertsCPUBuffer, "get_buffer", get_buffer)
+    # The stubbed cpu_infer below stands for a CUDA build, whatever extension is installed here.
+    monkeypatch.setattr(sft_base, "_xpu_native_bridge_available", lambda: False)
     monkeypatch.setattr(torch.cuda, "Stream", Stream)
     monkeypatch.setattr(torch.cuda, "ExternalStream", Stream)
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
@@ -122,7 +139,7 @@ def _use_synchronous_fallback(wrapper, device_type):
 
 
 @pytest.mark.parametrize("path", ["stream", "xpu-fallback", "no-stream-api-fallback"])
-def test_pending_submission_cannot_be_overwritten(runtime, path):
+def test_pending_submission_cannot_be_overwritten(runtime, path, monkeypatch):
     wrapper, _, submit, _ = runtime
     if path == "stream":
         submit(2)
@@ -131,10 +148,11 @@ def test_pending_submission_cannot_be_overwritten(runtime, path):
         assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1).shape[0] == 2
     else:
         submitted, hidden = _use_synchronous_fallback(wrapper, "xpu" if path == "xpu-fallback" else "cpu")
+        stream = _current_xpu_stream(monkeypatch) if path == "xpu-fallback" else 1
 
         def submit_fallback(batch):
             BaseSFTMoEWrapper.submit_forward_inference(
-                wrapper, batch, torch.zeros(batch.shape[0], 2, dtype=torch.int64), torch.ones(batch.shape[0], 2), 1
+                wrapper, batch, torch.zeros(batch.shape[0], 2, dtype=torch.int64), torch.ones(batch.shape[0], 2), stream
             )
 
         first = hidden(2)
@@ -142,7 +160,7 @@ def test_pending_submission_cannot_be_overwritten(runtime, path):
         with pytest.raises(RuntimeError, match="already pending"):
             submit_fallback(hidden(3))
         assert submitted == [("forward", 2)]  # the rejected batch never reached the CPU
-        assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1) is first
+        assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, stream) is first
     with pytest.raises(RuntimeError, match="No pending inference"):
         BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1)
 
@@ -190,9 +208,10 @@ def test_xpu_inference_takes_the_synchronous_fallback(runtime, monkeypatch):
 
     wrapper.sync_forward = sync_forward
     hidden = _xpu_hidden_states(2, 4)
+    stream = _current_xpu_stream(monkeypatch)
 
     BaseSFTMoEWrapper.submit_forward_inference(
-        wrapper, hidden, torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2), 1
+        wrapper, hidden, torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2), stream
     )
     assert len(submitted) == 1
     assert submitted[0][0][0] is hidden
@@ -200,7 +219,85 @@ def test_xpu_inference_takes_the_synchronous_fallback(runtime, monkeypatch):
     assert wrapper._pending_inference_fallback is True
     assert not hasattr(wrapper, "_pending_inference_buffer")
 
-    assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 1) is expected
+    assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, stream) is expected
     assert synced == [hidden.device] and synced[0].type == "xpu"
     assert wrapper._pending_inference_fallback is False
     assert wrapper._inference_inflight == [] and recorded == []
+
+
+def test_xpu_built_extension_keeps_cuda_inputs_off_the_stream_path(runtime, monkeypatch):
+    """An XPU build's stream methods take a sycl::queue*; a cudaStream_t must never reach them."""
+    wrapper, _, _, _ = runtime
+    monkeypatch.setattr(sft_base, "_xpu_native_bridge_available", lambda: True)
+
+    def forbidden(*args):
+        pytest.fail("an XPU-built extension must not be handed a CUDA stream")
+
+    wrapper.cpu_infer.submit_with_cuda_stream = forbidden
+    wrapper.cpu_infer.sync_with_cuda_stream = forbidden
+    submitted, synced = [], []
+    expected = torch.full((2, 4), 5.0, dtype=torch.bfloat16)
+    wrapper.submit_forward = lambda hidden, *args, **kwargs: submitted.append(hidden.shape[0])
+
+    def sync_forward(output_device=None):
+        synced.append(output_device)
+        return expected
+
+    wrapper.sync_forward = sync_forward
+    cuda_input = SimpleNamespace(device=torch.device("cuda"), shape=(2, 4))
+
+    BaseSFTMoEWrapper.submit_forward_inference(
+        wrapper, cuda_input, torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2), 0x1234
+    )
+    assert submitted == [2] and wrapper._pending_inference_fallback is True
+    assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 0x1234) is expected
+    assert synced == [torch.device("cuda")]
+
+
+def test_xpu_fallback_rejects_a_stream_that_is_not_current(runtime, monkeypatch):
+    """The fallback copies on the current stream, so another caller stream would race those copies."""
+    wrapper, _, _, _ = runtime
+    current = _current_xpu_stream(monkeypatch)
+    other = current + 0x40
+    submitted, hidden = _use_synchronous_fallback(wrapper, "xpu")
+    ids, weights = torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2)
+    batch = hidden(2)
+
+    with pytest.raises(ValueError, match="current stream"):
+        BaseSFTMoEWrapper.submit_forward_inference(wrapper, batch, ids, weights, other)
+    assert submitted == [] and not getattr(wrapper, "_pending_inference_fallback", False)
+
+    BaseSFTMoEWrapper.submit_forward_inference(wrapper, batch, ids, weights, current)
+    with pytest.raises(ValueError, match="current stream"):
+        BaseSFTMoEWrapper.sync_forward_inference(wrapper, other)
+    # The rejected sync left the forward pending, so the right stream can still collect it.
+    assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, current) is batch
+
+
+@pytest.mark.xpu
+@pytest.mark.skipif(not _has_xpu(), reason="needs an Intel XPU")
+def test_xpu_fallback_runs_its_copies_on_the_given_stream(runtime):
+    """A torch.xpu.Stream is entered for the fallback's copies at both ends, then left again."""
+    wrapper, _, _, _ = runtime
+    submitted, hidden = _use_synchronous_fallback(wrapper, "xpu")
+    side = torch.xpu.Stream()
+    seen = []
+
+    def on_current_stream(fn):
+        def wrapped(*args, **kwargs):
+            seen.append(torch.xpu.current_stream().sycl_queue)
+            return fn(*args, **kwargs)
+
+        return wrapped
+
+    wrapper.submit_forward = on_current_stream(wrapper.submit_forward)
+    wrapper.sync_forward = on_current_stream(wrapper.sync_forward)
+    batch = hidden(2)
+
+    BaseSFTMoEWrapper.submit_forward_inference(
+        wrapper, batch, torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2), side
+    )
+    assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, side) is batch
+    assert submitted == [("forward", 2)]
+    assert seen == [side.sycl_queue, side.sycl_queue]
+    assert torch.xpu.current_stream().sycl_queue != side.sycl_queue
