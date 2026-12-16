@@ -11,7 +11,6 @@ Provides:
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from dataclasses import dataclass
 from enum import Enum
 import math
@@ -19,8 +18,7 @@ import torch
 from typing import Optional, Tuple
 from abc import ABC, abstractmethod
 
-from ..accel import current_stream_handle
-from ..experts_base import KExpertsCPUBuffer, _MoEBase, _xpu_native_bridge_available
+from ..experts_base import KExpertsCPUBuffer, _MoEBase, _fallback_stream_scope, _xpu_native_bridge_available
 from .expert_runtime import synchronize_device
 from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
@@ -214,30 +212,6 @@ class _SFTForwardBufferView:
         self.weights_cpu = weights_cpu
         self.input_cpu = input_cpu
         self.output_cpu = output_cpu
-
-
-def _xpu_fallback_stream_scope(device: torch.device, stream, caller: str):
-    """Stream scope for the synchronous inference fallback's copies of an ``xpu`` input.
-
-    The fallback stages its copies on the current stream (``submit_forward()`` and
-    ``sync_forward()``), but the caller names the stream its producer and consumer run on. If the
-    two differ, those copies race the caller's work. torch.xpu has no ``ExternalStream``, so a raw
-    ``sycl_queue`` handle cannot be made current: a ``torch.xpu.Stream`` is entered, a handle must
-    already be the current stream's, and any other handle is rejected rather than raced.
-    """
-    if device.type != "xpu" or stream is None:
-        return nullcontext()
-    stream_cls = getattr(getattr(torch, "xpu", None), "Stream", None)
-    if stream_cls is not None and isinstance(stream, stream_cls):
-        return torch.xpu.stream(stream)
-    current = current_stream_handle(device)
-    if int(stream) == current:
-        return nullcontext()
-    raise ValueError(
-        f"kt_kernel: {caller}() was given xpu stream handle {int(stream):#x}, but the current stream of "
-        f"{device} is {current:#x}. The synchronous xpu path stages its copies on the current stream; "
-        "pass the torch.xpu.Stream itself, or call it inside torch.xpu.stream(...)."
-    )
 
 
 class BaseSFTMoEWrapper(_MoEBase, ABC):
@@ -945,7 +919,8 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             or hidden_states.device.type == "xpu"
             or _xpu_native_bridge_available()
         ):
-            with _xpu_fallback_stream_scope(hidden_states.device, cuda_stream, "submit_forward_inference"):
+            # The copies run on the caller's stream (see experts_base._fallback_stream_scope).
+            with _fallback_stream_scope(hidden_states.device, cuda_stream, "submit_forward_inference"):
                 self.submit_forward(hidden_states, expert_ids, weights, save_for_backward=False)
             self._pending_inference_fallback = True
             self._pending_inference_fallback_device = hidden_states.device
@@ -1013,7 +988,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         if getattr(self, "_pending_inference_fallback", False):
             output_device = getattr(self, "_pending_inference_fallback_device", None)
             # Validated before the pending state is consumed, so a rejected stream can be retried.
-            scope = _xpu_fallback_stream_scope(
+            scope = _fallback_stream_scope(
                 output_device if output_device is not None else torch.device("cpu"),
                 cuda_stream,
                 "sync_forward_inference",

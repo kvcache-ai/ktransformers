@@ -10,6 +10,7 @@ import weakref
 import pytest
 import torch
 
+from kt_kernel import experts_base
 from kt_kernel.sft import base as sft_base
 from kt_kernel.sft.base import BaseSFTMoEWrapper, KExpertsCPUBuffer
 
@@ -24,7 +25,7 @@ def _current_xpu_stream(monkeypatch):
     """A handle the xpu fallback accepts: the current stream's, real or (without an XPU) faked."""
     if _has_xpu():
         return int(torch.xpu.current_stream().sycl_queue)
-    monkeypatch.setattr(sft_base, "current_stream_handle", lambda device: FAKE_XPU_QUEUE)
+    monkeypatch.setattr(experts_base, "current_stream_handle", lambda device: FAKE_XPU_QUEUE)
     return FAKE_XPU_QUEUE
 
 
@@ -252,6 +253,48 @@ def test_xpu_built_extension_keeps_cuda_inputs_off_the_stream_path(runtime, monk
     assert submitted == [2] and wrapper._pending_inference_fallback is True
     assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 0x1234) is expected
     assert synced == [torch.device("cuda")]
+
+
+def test_cuda_fallback_runs_its_copies_on_the_given_stream(runtime, monkeypatch):
+    """CUDA inputs on an XPU-built extension take the fallback; its copies run on the caller's CUDA stream
+    (entered through torch.cuda.ExternalStream), at both ends, so they cannot race its producer or consumer."""
+    wrapper, _, _, _ = runtime
+    monkeypatch.setattr(sft_base, "_xpu_native_bridge_available", lambda: True)
+    entered = []
+
+    class ExternalStream(torch.cuda.Stream):
+        def __init__(self, handle, device=None):
+            self.handle = handle
+
+    class Scope:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            entered.append(self.stream.handle)
+
+        def __exit__(self, *exc):
+            entered.append(None)
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", ExternalStream)
+    monkeypatch.setattr(torch.cuda, "stream", Scope)
+    seen = []
+    expected = torch.full((2, 4), 7.0, dtype=torch.bfloat16)
+    wrapper.submit_forward = lambda hidden, *args, **kwargs: seen.append(("submit", list(entered)))
+
+    def sync_forward(output_device=None):
+        seen.append(("sync", list(entered)))
+        return expected
+
+    wrapper.sync_forward = sync_forward
+    cuda_input = SimpleNamespace(device=torch.device("cuda"), shape=(2, 4))
+
+    BaseSFTMoEWrapper.submit_forward_inference(
+        wrapper, cuda_input, torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2), 0x1234
+    )
+    assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 0x1234) is expected
+    assert seen == [("submit", [0x1234]), ("sync", [0x1234, None, 0x1234])]
+    assert entered == [0x1234, None, 0x1234, None], "each copy must run inside the stream, and leave it after"
 
 
 def test_xpu_fallback_rejects_a_stream_that_is_not_current(runtime, monkeypatch):

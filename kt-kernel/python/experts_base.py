@@ -10,6 +10,7 @@ This module contains base classes and utilities shared across all backend implem
 from __future__ import annotations
 
 import torch
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Tuple
 from abc import ABC, abstractmethod
 import ctypes
@@ -17,7 +18,7 @@ import logging
 import os
 
 from kt_kernel import kt_kernel_ext
-from kt_kernel.accel import _is_capturing_on
+from kt_kernel.accel import _is_capturing_on, current_stream_handle
 
 logger = logging.getLogger(__name__)
 
@@ -259,21 +260,80 @@ def _xpu_is_capturing(device: torch.device) -> bool:
     return _sglang_is_capture_mode()
 
 
-def _reject_sync_path_under_xpu_capture(device: torch.device) -> None:
-    """Raise if the synchronous submit/sync path is about to be recorded into an XPU graph.
+def _device_is_capturing(device: torch.device) -> bool:
+    """True while ``device``'s current stream (cuda, npu), or sglang's capture loop, records a graph."""
+    mod = getattr(torch, device.type, None)
+    try:
+        if mod is not None and _is_capturing_on(mod, device):
+            return True
+    except Exception:
+        pass
+    return _sglang_is_capture_mode()
+
+
+def _reject_sync_path_under_capture(device: torch.device) -> None:
+    """Raise if the synchronous submit/sync path is about to be recorded into a graph.
 
     That path submits the CPU task from this host thread once ``_wait_device`` has seen the input
     copies finish. During capture the copies are only recorded and ``_wait_device`` returns at once,
     so the task would read inputs that have not been copied yet, and graph replays would never
-    submit it again. CUDA and NPU are left as they are.
+    submit it again. Checked for xpu inputs, and for inputs on another accelerator given to an
+    XPU-built extension (which must take this path, see ``_should_bypass_stream_callback``). The
+    synchronous paths CUDA and NPU had before (``KT_FORCE_SYNC_SUBMIT=1``, a degraded Ascend
+    worker) are left as they are.
     """
-    if device.type != "xpu" or not _xpu_is_capturing(device):
+    if device.type == "xpu":
+        if not _xpu_is_capturing(device):
+            return
+        graph, reason = "an XPU graph", "the extension has no XPU stream bridge or KT_FORCE_SYNC_SUBMIT=1"
+    elif device.type != "cpu" and _xpu_native_bridge_available():
+        if not _device_is_capturing(device):
+            return
+        graph, reason = f"a {device.type} graph", f"an XPU-built extension is given {device.type} inputs"
+    else:
         return
     raise RuntimeError(
-        "kt-kernel: the synchronous CPU-MoE path cannot be recorded into an XPU graph. It submits "
+        f"kt-kernel: the synchronous CPU-MoE path cannot be recorded into {graph}. It submits "
         "the CPU task from the host at capture time, before the recorded input copies have run, "
         "and graph replays would not submit it again. Run this layer outside graph capture. This "
-        "path is taken when the extension has no XPU stream bridge or KT_FORCE_SYNC_SUBMIT=1."
+        f"path is taken when {reason}."
+    )
+
+
+def _fallback_stream_scope(device: torch.device, stream, caller: str):
+    """Stream scope for the copies of the synchronous submit/sync fallback.
+
+    The fallback stages its input copies and its output copy on the current stream, but the caller
+    names the stream its producer and consumer run on. If the two differ, those copies race the
+    caller's work, and the device synchronisation after the input copies cannot repair a copy that
+    ran before its producer. So the named stream is made current for them:
+
+    * ``cuda``: a ``torch.cuda.Stream`` is entered, a raw ``cudaStream_t`` through
+      ``torch.cuda.ExternalStream`` (a no-op when it already is the current stream).
+    * ``xpu``: torch.xpu has no ``ExternalStream``, so a raw ``sycl_queue`` handle cannot be made
+      current. A ``torch.xpu.Stream`` is entered, a handle must already be the current stream's,
+      and any other handle is rejected rather than raced.
+
+    Other devices, and ``stream=None``, keep the current stream. Raises before anything is staged.
+    """
+    if stream is None:
+        return nullcontext()
+    if device.type == "cuda":
+        if isinstance(stream, torch.cuda.Stream):
+            return torch.cuda.stream(stream)
+        return torch.cuda.stream(torch.cuda.ExternalStream(int(stream), device=device))
+    if device.type != "xpu":
+        return nullcontext()
+    stream_cls = getattr(getattr(torch, "xpu", None), "Stream", None)
+    if stream_cls is not None and isinstance(stream, stream_cls):
+        return torch.xpu.stream(stream)
+    current = current_stream_handle(device)
+    if int(stream) == current:
+        return nullcontext()
+    raise ValueError(
+        f"kt_kernel: {caller}() was given xpu stream handle {int(stream):#x}, but the current stream of "
+        f"{device} is {current:#x}. The synchronous xpu path stages its copies on the current stream; "
+        "pass the torch.xpu.Stream itself, or call it inside torch.xpu.stream(...)."
     )
 
 
@@ -749,7 +809,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
 
         bypass = _should_bypass_stream_callback(hidden_states.device)
         if bypass:
-            _reject_sync_path_under_xpu_capture(hidden_states.device)
+            _reject_sync_path_under_capture(hidden_states.device)
         incremental = BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
         immediate_task = self.moe.forward_task(
             bsz_slot_tensor.data_ptr(),
@@ -927,9 +987,22 @@ class BaseMoEWrapper(_MoEBase, ABC):
             cuda_stream: CUDA stream for synchronization
         """
         bypass = _should_bypass_stream_callback(hidden_states.device)
-        if bypass:
-            # Before any copy is staged, so a rejected call leaves the buffers untouched.
-            _reject_sync_path_under_xpu_capture(hidden_states.device)
+        if not bypass:
+            self._submit_forward(hidden_states, topk_ids, topk_weights, cuda_stream, bypass)
+            return
+        # Both before any copy is staged, so a rejected call leaves the buffers untouched.
+        _reject_sync_path_under_capture(hidden_states.device)
+        with _fallback_stream_scope(hidden_states.device, cuda_stream, "submit_forward"):
+            self._submit_forward(hidden_states, topk_ids, topk_weights, cuda_stream, bypass)
+
+    def _submit_forward(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        cuda_stream,
+        bypass: bool,
+    ):
         _immediate_ids, deferred_ids, _buffers, current_slot, next_slot = self._prepare_forward_cpu_buffers(
             hidden_states, topk_ids, topk_weights
         )
@@ -1044,7 +1117,10 @@ class BaseMoEWrapper(_MoEBase, ABC):
         allow_pending = 1 if BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx, False) else 0
         bypass = _should_bypass_stream_callback(hidden_states.device)
         if bypass:
-            self.cpu_infer.sync(allow_pending)
+            # Validated before the CPU work is collected, so a rejected stream can be retried.
+            with _fallback_stream_scope(hidden_states.device, cuda_stream, "sync_forward"):
+                self.cpu_infer.sync(allow_pending)
+                return self.copy_forward_output_to_device(hidden_states)
         else:
             if (
                 hidden_states.device.type == "npu"
