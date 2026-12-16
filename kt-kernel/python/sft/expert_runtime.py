@@ -16,9 +16,17 @@ def synchronize_stream(device: torch.device) -> None:
 
 
 def synchronize_device(device: torch.device) -> None:
-    """Wait for device work before CPU workers access the host buffers."""
+    """Wait for device work before CPU workers access the host buffers.
+
+    On xpu it then raises the error of a CPU task that failed on the stream bridge, which the
+    synchronisation cannot report (see ``kt_kernel.check_stream_bridge``).
+    """
     if device.type != "cpu":
         torch.get_device_module(device).synchronize(device)
+    if device.type == "xpu":
+        from ..accel import check_stream_bridge
+
+        check_stream_bridge()
 
 
 def register_host_memory(tensor: torch.Tensor, path: Path) -> Callable[[], None] | None:

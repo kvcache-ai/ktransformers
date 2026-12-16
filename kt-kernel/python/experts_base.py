@@ -18,7 +18,7 @@ import logging
 import os
 
 from kt_kernel import kt_kernel_ext
-from kt_kernel.accel import _is_capturing_on, current_stream_handle
+from kt_kernel.accel import _is_capturing_on, check_stream_bridge, current_stream_handle
 
 logger = logging.getLogger(__name__)
 
@@ -213,11 +213,12 @@ def _wait_device(device: torch.device) -> None:
     NOTE on graph capture: torch.{cuda,npu}.synchronize() raises during cuda /
     NPU graph capture (NPU returns ERR 107027 "stream is captured"); xpu is
     treated the same way. Skip sync while capturing; graph MoE uses
-    ``_launch_host_func`` + pinned buffers (see ``kt_ep_wrapper``).
+    ``_launch_host_func`` + pinned buffers (see ``kt_ep_wrapper``). The capture
+    query is asked of ``device``, not of the selected device (``_is_capturing_on``).
     """
     if device.type == "npu":
         try:
-            if torch.npu.is_current_stream_capturing():
+            if _is_capturing_on(torch.npu, device):
                 return
         except Exception:
             pass
@@ -233,7 +234,7 @@ def _wait_device(device: torch.device) -> None:
         torch.npu.synchronize(device)
     elif device.type == "cuda":
         try:
-            if torch.cuda.is_current_stream_capturing():
+            if _is_capturing_on(torch.cuda, device):
                 return
         except Exception:
             pass
@@ -244,6 +245,9 @@ def _wait_device(device: torch.device) -> None:
         if _xpu_is_capturing(device):
             return
         torch.xpu.synchronize(device)
+        # A CPU task that failed on the stream bridge cannot fail the stream, so the synchronisation
+        # returns normally; its error comes out here, before the CPU reads what the stream produced.
+        check_stream_bridge()
 
 
 def _xpu_is_capturing(device: torch.device) -> bool:

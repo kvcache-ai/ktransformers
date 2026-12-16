@@ -650,6 +650,98 @@ def test_sync_path_capture_check_asks_about_the_given_xpu_stream(monkeypatch, re
 
 
 @pytest.mark.cpu
+def test_wait_device_reports_a_failed_bridge_task_after_synchronizing(monkeypatch):
+    """The synchronisation cannot fail for a CPU task that failed on the bridge, so the check must follow it,
+    on every xpu synchronisation kt-kernel makes before the CPU reads what the stream produced."""
+    _require_deps()
+    from kt_kernel.sft import expert_runtime
+
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = []
+    fake = _install_fake_xpu(monkeypatch, capturing=False)
+    fake.synchronize = lambda device=None: events.append("synchronize")
+    monkeypatch.setattr(experts_base, "check_stream_bridge", lambda: events.append("check"))
+    monkeypatch.setattr(accel, "check_stream_bridge", lambda: events.append("check"))
+
+    experts_base._wait_device(torch.device("xpu"))
+    assert events == ["synchronize", "check"]
+    events.clear()
+    expert_runtime.synchronize_device(torch.device("xpu"))
+    assert events == ["synchronize", "check"]
+
+    # Capturing: neither (nothing has run yet, and the synchronize would raise).
+    events.clear()
+    _install_fake_xpu(monkeypatch, capturing=True).synchronize = lambda device=None: events.append("synchronize")
+    experts_base._wait_device(torch.device("xpu"))
+    assert events == []
+
+
+def _install_fake_accelerator(monkeypatch, name, capturing=(), handle_attr="npu_stream", current_handle=0x3000):
+    """Replace ``torch.<name>`` with a stand-in: streams that can be made current, a capture query that, like
+    torch's, answers for the selected device only, and a ``synchronize`` that records the current stream."""
+    fake = types.SimpleNamespace(current=0, current_handle=current_handle, events=[])
+
+    class Stream:
+        def __init__(self, handle):
+            setattr(self, handle_attr, handle)
+            self.handle = handle
+
+    fake.Stream = Stream
+    fake.current_device = lambda: fake.current
+    fake.current_stream = lambda *args, **kwargs: Stream(fake.current_handle)
+
+    @contextlib.contextmanager
+    def device(index):
+        previous, fake.current = fake.current, index
+        try:
+            yield
+        finally:
+            fake.current = previous
+
+    @contextlib.contextmanager
+    def stream(s):
+        fake.events.append(("enter_stream", s.handle))
+        previous, fake.current_handle = fake.current_handle, s.handle
+        try:
+            yield
+        finally:
+            fake.current_handle = previous
+            fake.events.append(("leave_stream",))
+
+    fake.device = device
+    fake.stream = stream
+    fake.is_current_stream_capturing = lambda: fake.current in capturing
+    fake.synchronize = lambda device=None: fake.events.append(("synchronize", fake.current_handle))
+    monkeypatch.setattr(torch, name, fake, raising=False)
+    # accel.current_stream_handle() parses the device with torch.device(), which knows "npu" only with torch_npu.
+    monkeypatch.setattr(experts_base, "current_stream_handle", lambda device: fake.current_handle)
+    return fake
+
+
+def _fake_device(device_type, index=None):
+    """A ``torch.device`` for cuda, a stand-in for npu: without torch_npu, ``torch.device("npu")`` does not parse
+    (and renaming torch's PrivateUse1 backend to make it parse would leak into every later test)."""
+    if device_type == "npu":
+        return types.SimpleNamespace(type="npu", index=index)
+    return torch.device(device_type, index) if index is not None else torch.device(device_type)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("device_type", ["cuda", "npu"])
+def test_wait_device_asks_whether_the_given_device_is_capturing(monkeypatch, device_type):
+    """torch's capture query answers for the selected device. Device 1 records while 0 is selected: a
+    synchronize there would fail the capture, so it must be skipped, and the selected device restored."""
+    _require_deps()
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    fake = _install_fake_accelerator(monkeypatch, device_type, capturing={1})
+
+    experts_base._wait_device(_fake_device(device_type, 1))
+    assert fake.events == [] and fake.current == 0
+    experts_base._wait_device(_fake_device(device_type, 0))
+    assert fake.events == [("synchronize", 0x3000)]
+
+
+@pytest.mark.cpu
 def test_wait_device_cpu_is_noop(monkeypatch):
     _require_deps()
     fake = _install_fake_xpu(monkeypatch)
