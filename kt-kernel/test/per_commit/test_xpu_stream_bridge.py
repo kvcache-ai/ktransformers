@@ -840,6 +840,10 @@ def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
         assert _bridge_mode() == "l0"
         assert _settled_bridge_thread_count(0) == 0
 
+    # Capture and replay outside inference mode. torch creates its generator's graph state at the first
+    # capture in the process; created under inference mode, it makes every later capture outside it
+    # fail ("Inplace update to inference tensor outside InferenceMode").
+    with torch.no_grad():
         graph = torch.xpu.XPUGraph()
         try:
             with torch.xpu.graph(graph, stream=stream):
