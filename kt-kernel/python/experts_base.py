@@ -935,7 +935,12 @@ class BaseMoEWrapper(_MoEBase, ABC):
                 and hasattr(kt_kernel_ext, "subscribe_ascend_stream")
             ):
                 kt_kernel_ext.subscribe_ascend_stream(int(cuda_stream))
-            self.cpu_infer.submit(immediate_task)
+            if hidden_states.device.type == "xpu":
+                # On the queue, like the deferred task: behind the caller's input copies, and recorded with them
+                # into a graph, which a host-side submit would be neither.
+                self.cpu_infer.submit_with_cuda_stream(cuda_stream, immediate_task)
+            else:
+                self.cpu_infer.submit(immediate_task)
 
         BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = False
         has_deferred = (

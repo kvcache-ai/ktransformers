@@ -812,11 +812,13 @@ def test_bridge_path_runs_on_the_given_xpu_stream(monkeypatch):
             ("copy_output", q),
         ]
 
-    # Pinned buffers are already filled, so a deferred task only needs the handle of the Stream it is given.
+    # Pinned buffers are already filled, so both tasks only need the handle of the Stream they are given. The
+    # immediate one goes through the queue too: a host-side submit could run before the caller's input copies
+    # finish, and under capture it would run once, at capture, and never on replay.
     events.clear()
     wrapper.max_deferred_experts_per_token = 1
     wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), fake.Stream(caller))
-    assert events == [("submit", "cpu-moe-task"), ("submit_with_cuda_stream", caller, FAKE_SYCL_QUEUE)]
+    assert events == [("submit_with_cuda_stream", caller, FAKE_SYCL_QUEUE)] * 2
 
 
 @pytest.mark.cpu
@@ -850,7 +852,7 @@ def test_deferred_forward_on_the_bridge_takes_any_queue_handle(monkeypatch):
     other = FAKE_SYCL_QUEUE + 0x40
 
     wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), other)
-    assert events == [("submit", "cpu-moe-task"), ("submit_with_cuda_stream", other, FAKE_SYCL_QUEUE)]
+    assert events == [("submit_with_cuda_stream", other, FAKE_SYCL_QUEUE)] * 2
     assert experts_base.BaseMoEWrapper._layer_has_pending_deferred[0] is True
 
 
