@@ -104,14 +104,22 @@ class CPUInfer {
     task_queue_->enqueue([=]() { std::invoke(f, *obj, args...); });
   }
 #if defined(KTRANSFORMERS_USE_XPU)
-  // enqueue(), holding owner (of *obj) until the task has run. Released right after it: the task queue keeps a
-  // finished task until the next one runs.
+  // enqueue(), holding owner (of *obj) until the task has run. Released as the task returns or throws: the task
+  // queue keeps a finished task until the next one runs.
   template <typename Func, typename Obj, typename... Args>
   void enqueue_owned(std::shared_ptr<void> owner, Func f, Obj* obj, Args... args) {
     task_queue_->enqueue([=, owner = std::move(owner)]() mutable {
+      const std::shared_ptr<void> held = std::move(owner);
       std::invoke(f, *obj, args...);
-      owner.reset();
     });
+  }
+
+  // The instance a task was submitted to. Bridged, the launch's own (submit_with_cuda_stream passes it as
+  // keep_alive): every submit of a task, to any instance, and a graph's replays of it share its arguments.
+  // Otherwise the instance submit() has just written into them.
+  static CPUInfer* submitted_to(void (*fn)(void*), void* args) {
+    if (void* self = kt::xpu::running_keep_alive(fn)) return static_cast<CPUInfer*>(self);
+    return *static_cast<CPUInfer**>(args);
   }
 #endif
 
@@ -134,8 +142,8 @@ class CPUInfer {
     // user_cuda_stream is a sycl::queue* (torch.xpu.Stream.sycl_queue); see cpu_backend/xpu_stream_bridge.cpp.
     void (*func)(void*) = (void (*)(void*))params.first;
     void* args = (void*)params.second;
-    *((CPUInfer**)args) = this;
-    // The host function dereferences this; hold it until then.
+    *((CPUInfer**)args) = this;  // for a task that does not ask submitted_to()
+    // The host function dereferences this; hold it until then. It is also how the task finds this instance.
     kt::xpu::launch_host_func(reinterpret_cast<void*>(user_cuda_stream), func, args, weak_from_this().lock());
 #endif
   }

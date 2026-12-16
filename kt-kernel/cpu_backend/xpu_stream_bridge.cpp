@@ -225,19 +225,22 @@ std::shared_ptr<void> task_owner_of(HostFn fn, void* arg) {
   return nullptr;
 }
 
-// The task owner held for the host function running on this thread, for take_task_owner(). movable: the bridge
-// drops it as soon as fn returns (an l0 item), so fn can take it over; a host task keeps it for replays.
+// The launch of the host function running on this thread, for take_task_owner() and running_keep_alive().
+// movable: the bridge drops the owner as soon as fn returns (an l0 item), so fn can take it over; a host task
+// keeps it for replays.
 struct RunningTaskOwner {
   HostFn fn = nullptr;
   std::shared_ptr<void>* owner = nullptr;
   bool movable = false;
+  void* keep_alive = nullptr;
 };
 thread_local RunningTaskOwner t_running_task_owner;
 
 class TaskOwnerScope {
  public:
-  TaskOwnerScope(HostFn fn, std::shared_ptr<void>* owner, bool movable) : outer_(t_running_task_owner) {
-    t_running_task_owner = {fn, owner, movable};
+  TaskOwnerScope(HostFn fn, std::shared_ptr<void>* owner, bool movable, void* keep_alive)
+      : outer_(t_running_task_owner) {
+    t_running_task_owner = {fn, owner, movable, keep_alive};
   }
   ~TaskOwnerScope() { t_running_task_owner = outer_; }
   TaskOwnerScope(const TaskOwnerScope&) = delete;
@@ -450,7 +453,7 @@ void Worker::run() {
       // Like cudaLaunchHostFunc, the host function is not called when the preceding work failed.
       if (ready) {
         try {
-          TaskOwnerScope owner_scope(item.fn, &item.task_owner, /*movable=*/true);
+          TaskOwnerScope owner_scope(item.fn, &item.task_owner, /*movable=*/true, item.keep_alive.get());
           item.fn(item.arg);
         } catch (...) {
           record_error("host function threw: " + describe(std::current_exception()));
@@ -794,7 +797,7 @@ void launch_host_func(void* queue, void (*fn)(void*), void* arg, std::shared_ptr
     submit_host_task(
         r,
         [fn, arg, keep_alive = std::move(keep_alive), owner = std::move(owner)]() mutable {
-          TaskOwnerScope owner_scope(fn, &owner, /*movable=*/false);
+          TaskOwnerScope owner_scope(fn, &owner, /*movable=*/false, keep_alive.get());
           fn(arg);
         },
         "host function");
@@ -805,6 +808,11 @@ std::shared_ptr<void> take_task_owner(void (*fn)(void*)) {
   RunningTaskOwner& running = t_running_task_owner;
   if (running.fn != fn || running.fn == nullptr || running.owner == nullptr) return nullptr;
   return running.movable ? std::move(*running.owner) : *running.owner;
+}
+
+void* running_keep_alive(void (*fn)(void*)) {
+  const RunningTaskOwner& running = t_running_task_owner;
+  return running.fn != nullptr && running.fn == fn ? running.keep_alive : nullptr;
 }
 
 void register_task_owner(void (*fn)(void*), TaskOwnerFn owner) {

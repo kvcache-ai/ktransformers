@@ -43,6 +43,10 @@ void register_task_owner(void (*fn)(void*), TaskOwnerFn owner);
 // copy for a host task, which a graph may replay. Empty for any other caller, and on a second call (l0 mode).
 std::shared_ptr<void> take_task_owner(void (*fn)(void*));
 
+// Called by fn while launch_host_func() runs it: keep_alive.get() for this launch (for a recorded host task: the
+// recording's), or null. Unlike fn's argument, which every launch of it shares, it belongs to this launch.
+void* running_keep_alive(void (*fn)(void*));
+
 // Blocks the queue until drain() returns. drain runs after all previously enqueued work on the queue and after
 // every earlier launch_host_func on the same queue. keep_alive is held like launch_host_func's, until drain has run.
 // (Passing it here rather than capturing it in drain keeps a small drain inside std::function: no heap allocation.)

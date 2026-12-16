@@ -1035,6 +1035,151 @@ def test_cpuinfer_runs_its_queued_tasks_before_it_is_destroyed(bridge_env, mode)
     assert result["outputs_match"] == [True, True], f"[{mode}] a submitted forward never ran: {result}"
 
 
+_TASK_ROUTING_CHILD = """
+import ctypes, gc, json, os, sys, time
+import torch
+
+sys.path[:0] = json.loads(os.environ["KT_TEST_CHILD_PATH"])
+if os.environ["KT_TEST_CHILD_BARE_EXT"] == "1":
+    import kt_kernel_ext as ext
+else:
+    import kt_kernel
+
+    ext = kt_kernel.kt_kernel_ext
+
+experts, hidden, inter = 2, 256, 256
+cpu_infer = ext.CPUInfer(4)
+weights = [torch.randn(shape, dtype=torch.bfloat16) / 10 for shape in
+           ((experts, inter, hidden), (experts, inter, hidden), (experts, hidden, inter))]
+config = ext.moe.MOEConfig(experts, 1, hidden, inter, 0)
+config.max_len = 32
+config.gate_proj, config.up_proj, config.down_proj = (w.data_ptr() for w in weights)
+config.gate_scale = 0
+config.pool = cpu_infer.backend_
+moe = ext.moe.AMXInt8_MOE(config)
+case = os.environ["KT_TEST_ROUTING_CASE"]
+if case != "failed_forward":  # an MoE whose weights were never loaded fails its forward ("Not Loaded")
+    expert_map = torch.arange(experts, dtype=torch.int64)
+    cpu_infer.submit(moe.load_weights_task(expert_map.data_ptr()))
+    cpu_infer.sync()
+qlen = config.max_len
+bsz = torch.tensor([qlen])
+ids = torch.zeros((qlen, 1), dtype=torch.int64)
+gate = torch.ones((qlen, 1), dtype=torch.float32)
+x = torch.randn((qlen, hidden), dtype=torch.bfloat16) / 10
+out = torch.full((qlen, hidden), float("nan"), dtype=torch.bfloat16)
+task = moe.forward_task(bsz.data_ptr(), 1, ids.data_ptr(), gate.data_ptr(), x.data_ptr(), out.data_ptr(), False)
+
+
+def strong_count():
+    # XPU builds' forward Args: the CPUInfer*, then a std::weak_ptr to the MoE (pointer, control block). The Args
+    # are never freed, so the control block outlives the MoE; libstdc++ keeps the use count after its vtable.
+    control = ctypes.c_uint64.from_address(task[1] + 16).value
+    return ctypes.c_int32.from_address(control + 8).value
+
+
+stream = torch.xpu.Stream()
+queue = int(stream.sycl_queue)
+result = {"mode": ext.xpu_stream_bridge_mode()}
+if case == "failed_forward":
+    result["count_before"] = strong_count()
+    with torch.xpu.stream(stream):
+        cpu_infer.submit_with_cuda_stream(queue, task)
+        cpu_infer.sync_with_cuda_stream(queue, 0)
+    torch.xpu.synchronize()
+    try:
+        ext.check_xpu_stream_bridge()
+        result["error"] = None
+    except RuntimeError as e:
+        result["error"] = str(e)
+    del moe
+    gc.collect()
+    result["count_after"] = strong_count()
+else:  # two_instances
+    reference = torch.full_like(out, float("nan"))
+    cpu_infer.submit(moe.forward_task(bsz.data_ptr(), 1, ids.data_ptr(), gate.data_ptr(), x.data_ptr(),
+                                      reference.data_ptr(), False))
+    cpu_infer.sync()
+    other = ext.CPUInfer(4)
+    busy = torch.randn((8192, 8192), dtype=torch.bfloat16, device="xpu")
+
+    def busy_seconds(n):
+        torch.xpu.synchronize()
+        start = time.perf_counter()
+        for _ in range(n):
+            torch.matmul(busy, busy)
+        torch.xpu.synchronize()
+        return time.perf_counter() - start
+
+    busy_seconds(2)
+    matmuls = max(20, round(1.0 / (busy_seconds(4) / 4)))  # ~1 s of GPU work ahead of the first submit's callback
+    with torch.xpu.stream(stream):
+        for _ in range(matmuls):
+            torch.matmul(busy, busy)
+        cpu_infer.submit_with_cuda_stream(queue, task)
+    # The same task submitted to another instance on the host: no GPU work, and no host task on the bridge (another
+    # queue's host tasks would wait for these matmuls, which share the GPU's compute engine).
+    other.submit(task)
+    other.sync()
+    result["other_ran"] = bool(torch.equal(out, reference))
+    result["first_still_pending"] = not stream.query()
+    out.fill_(float("nan"))  # the first submit's forward has to write it again
+    del other  # nothing else holds it now
+    gc.collect()
+    junk = [torch.full((n,), float("nan"), dtype=torch.float32) for n in (1 << 6, 1 << 8, 1 << 10) * 256]
+    with torch.xpu.stream(stream):
+        cpu_infer.sync_with_cuda_stream(queue, 0)
+    torch.xpu.synchronize()
+    ext.check_xpu_stream_bridge()
+    result["output_matches"] = bool(torch.equal(out, reference))
+ext.shutdown_xpu_stream_bridge()
+print(json.dumps(result), flush=True)
+os._exit(0)
+"""
+
+
+def _run_task_routing_child(mode, case):
+    if not hasattr(kt_kernel_ext.moe, "AMXInt8_MOE"):
+        pytest.skip("kt_kernel_ext.moe.AMXInt8_MOE is not available in this build")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KT_XPU_BRIDGE")}
+    env.update(KT_XPU_BRIDGE=mode, KT_TEST_ROUTING_CASE=case)
+    env.update(_child_import_env())
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c", _TASK_ROUTING_CHILD], env=env, capture_output=True, text=True, timeout=90
+        )
+    except subprocess.TimeoutExpired as e:
+        pytest.fail(f"[{mode}, {case}] the child hung: {e.stdout!r}")
+    assert child.returncode == 0, child.stdout + child.stderr
+    result = json.loads(child.stdout.strip().splitlines()[-1])
+    assert result["mode"] == mode
+    return result
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_a_failed_forward_releases_its_moe(bridge_env, mode):
+    """The CPU task holds the MoE until its forward has run, and must let go of it when the forward throws too:
+    the task queue keeps a finished task until the next one runs, which after a failed last forward could be
+    never. The forward of an MoE whose weights were never loaded fails; once Python drops the MoE, nothing may
+    hold it."""
+    result = _run_task_routing_child(mode, "failed_forward")
+    assert result["error"] is not None and "Not Loaded" in result["error"], result
+    assert result["count_before"] == 1, result
+    assert result["count_after"] == 0, f"[{mode}] the failed forward kept its MoE alive: {result}"
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_a_task_submitted_to_two_instances_runs_on_each(bridge_env, mode):
+    """A task's arguments are shared by every submit of it. Submitted to one CPUInfer behind GPU work and then to
+    another on the host, the first callback must still run on the instance it was submitted to, even after the
+    second instance is gone, and its drain must wait for that forward."""
+    result = _run_task_routing_child(mode, "two_instances")
+    assert result["other_ran"] and result["first_still_pending"], f"[{mode}] the setup did not hold: {result}"
+    assert result["output_matches"], f"[{mode}] the first submit's forward did not run on its instance: {result}"
+
+
 @pytest.mark.xpu
 @pytest.mark.parametrize("mode", ["l0", "host_task"])
 def test_host_function_cannot_reenter_the_bridge(mode):

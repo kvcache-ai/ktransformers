@@ -280,9 +280,10 @@ class MOEBindings {
       if (!owner) owner = args_->moe.lock();
       if (!owner) throw std::runtime_error("kt-kernel: the MoE was destroyed before its submitted forward task ran");
       auto* moe = static_cast<TP_MOE<T>*>(owner.get());
-      args_->cpuinfer->enqueue_owned(std::move(owner), &TP_MOE<T>::forward_binding, moe, args_->qlen, args_->k,
-                                     args_->expert_ids, args_->weights, args_->input, args_->output,
-                                     args_->incremental);
+      // Not args_->cpuinfer: a later submit of the same task, to another instance, overwrites that.
+      CPUInfer* cpuinfer = CPUInfer::submitted_to(&inner, args);
+      cpuinfer->enqueue_owned(std::move(owner), &TP_MOE<T>::forward_binding, moe, args_->qlen, args_->k,
+                              args_->expert_ids, args_->weights, args_->input, args_->output, args_->incremental);
 #else
       args_->cpuinfer->enqueue(&TP_MOE<T>::forward_binding, args_->moe, args_->qlen, args_->k, args_->expert_ids,
                                args_->weights, args_->input, args_->output, args_->incremental);
