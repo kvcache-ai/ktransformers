@@ -1216,6 +1216,42 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
     EXPERTS_PATH_TPL = "{base}.ffn.experts"
     PROJ_NAMES = ("w1", "w3", "w2")  # (gate, up, down)
 
+    # The AMX/AVX-512 FP4 kernel takes weight bytes and bf16 scales as two separate
+    # buffers. The Arm ``LLAMA_MOE`` kernel only has the ggml ``block_mxfp4``
+    # (``{uint8 e; uint8 qs[16];}``) layout, so the scale has to be interleaved into
+    # each 32-element block. ``pack_block=True`` selects that form; x86 keeps the
+    # split form and is unaffected.
+    def __init__(self, file_path: str, pack_block: bool = False):
+        super().__init__(file_path)
+        self.pack_block = pack_block
+
+    @staticmethod
+    def _bf16_to_ue8m0(scale_bf16: torch.Tensor) -> torch.Tensor:
+        """Invert ``_ue8m0_to_bf16``: recover the raw exponent byte from bf16 bits.
+
+        ``_ue8m0_to_bf16`` shifts the code left by 7, mapping code 0 to the bf16
+        subnormal ``0x0040``. Shifting right by 7 recovers every code exactly,
+        including 0, so packing does not need to re-read the scales from disk.
+        """
+        return (scale_bf16.view(torch.int16).to(torch.int32) >> 7).to(torch.uint8)
+
+    @staticmethod
+    def _pack_block_mxfp4(w_u8, s_u8, rows: int, cols: int):
+        """Interleave ``[rows, cols/2]`` nibbles with ``[rows, cols/32]`` ue8m0 scales
+        into ggml ``block_mxfp4`` blocks of 17 bytes.
+
+        Block layout matches ``ggml-common.h``: one exponent byte followed by 16
+        nibble bytes, low nibble for element ``j`` and high nibble for ``j + 16``
+        inside the same 32-element group.
+        """
+        if cols % 32 != 0:
+            raise ValueError(f"MXFP4 row width {cols} must be a multiple of 32")
+        n_blocks = cols // 32
+        out = np.empty((rows, n_blocks, 17), dtype=np.uint8)
+        out[:, :, 0:1] = s_u8.reshape(rows, n_blocks, 1)
+        out[:, :, 1:17] = w_u8.reshape(rows, n_blocks, 16)
+        return out.reshape(-1)
+
     def _experts_prefix_candidates(self, base_key: str) -> list[str]:
         candidates = [self.EXPERTS_PATH_TPL.format(base=base_key)]
         if base_key.startswith("model."):
@@ -1291,7 +1327,15 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
                 s = self.load_tensor(f"{prefix}.{exp_id}.{proj}.scale", device)
                 dst[exp_id] = self._ue8m0_to_bf16(s, reject_non_finite=reject_non_finite_scales)
 
-        print(f"[MXFP4SafeTensorLoader] Loaded {expert_count} experts from {prefix}")
+        if self.pack_block:
+            gate_weights = self._pack_experts(gate_weights, gate_scales, "gate")
+            up_weights = self._pack_experts(up_weights, up_scales, "up")
+            down_weights = self._pack_experts(down_weights, down_scales, "down")
+            gate_scales = up_scales = down_scales = None
+        print(
+            f"[MXFP4SafeTensorLoader] Loaded {expert_count} experts from {prefix}"
+            f"{' (packed block_mxfp4)' if self.pack_block else ''}"
+        )
         return {
             "gate": gate_weights,
             "up": up_weights,
@@ -1300,6 +1344,47 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
             "up_scale": up_scales,
             "down_scale": down_scales,
         }
+
+    def _pack_experts(self, weights, scales, proj: str):
+        """Interleave one projection's per-expert weight/scale lists in place."""
+        if scales is None:
+            raise ValueError(
+                f"pack_block requires raw ue8m0 scales for {proj}; "
+                "load_experts already converted them"
+            )
+        rows, packed_cols = weights[0].shape
+        cols = packed_cols * 2
+        n_blocks = cols // 32
+
+        # Stack once and interleave in a single numpy pass; a per-expert python
+        # loop costs minutes on a 384-expert layer because each iteration pays
+        # for a numpy round trip on a small array.
+        w_all = np.stack([w.numpy() if hasattr(w, "numpy") else np.asarray(w) for w in weights])
+        s_all = np.stack(
+            [
+                (s.numpy() if hasattr(s, "numpy") else np.asarray(s))
+                if s.dtype != torch.bfloat16
+                else self._bf16_to_ue8m0(s).numpy()
+                for s in scales
+            ]
+        )
+        if s_all.dtype != np.uint8:
+            s_all = s_all.view(np.uint8) if s_all.dtype.itemsize == 1 else s_all.astype(np.uint8)
+        if s_all.shape != (len(weights), rows, n_blocks):
+            raise ValueError(
+                f"scale shape {s_all.shape} does not match weights "
+                f"{(len(weights), rows, packed_cols)} for {proj}"
+            )
+        n_experts = len(weights)
+        out = np.empty((n_experts, rows, n_blocks, 17), dtype=np.uint8)
+        out[:, :, :, 0:1] = s_all.reshape(n_experts, rows, n_blocks, 1)
+        out[:, :, :, 1:17] = w_all.reshape(n_experts, rows, n_blocks, 16)
+        # One contiguous allocation: LLAMA_MOE walks experts by
+        # ``base + expert_id * stride`` off a single pointer, so per-expert views
+        # into separate buffers would fault.
+        blob = torch.from_numpy(out.reshape(-1))
+        stride = rows * n_blocks * 17
+        return [blob[i * stride : (i + 1) * stride] for i in range(n_experts)]
 
 
 class NVFP4SafeTensorLoader(SafeTensorLoader):
