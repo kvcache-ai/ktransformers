@@ -25,9 +25,14 @@ def buffers(monkeypatch):
     module = importlib.util.module_from_spec(spec)
     # The buffer owner is pure Python; do not require a built native extension.
     fake_package = ModuleType("kt_kernel")
+    # experts_base imports kt_kernel.accel, which is pure Python: let the stub load it from the source tree.
+    fake_package.__path__ = [str(path.parent)]
     fake_package.kt_kernel_ext = SimpleNamespace()
     with monkeypatch.context() as imports:
         imports.setitem(sys.modules, "kt_kernel", fake_package)
+        # Load kt_kernel.accel against the stub, and afterwards put back what was there before (or nothing).
+        imports.setitem(sys.modules, "kt_kernel.accel", None)
+        del sys.modules["kt_kernel.accel"]
         spec.loader.exec_module(module)
     cls = module.KExpertsCPUBuffer
     # Test object ownership without requiring a CUDA pinned allocator/device.

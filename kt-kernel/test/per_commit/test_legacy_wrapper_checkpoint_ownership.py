@@ -88,7 +88,7 @@ class _OwnershipChecks:
         kvcache = ModuleType("kt_kernel_ext.kvcache")
         kvcache.ggml_type = SimpleNamespace()
         extension.kvcache = kvcache
-        native_package = ModuleType("kt_kernel")
+        native_package = _package("kt_kernel", PYTHON_ROOT)  # experts_base imports kt_kernel.accel (pure Python)
         native_package.kt_kernel_ext = extension
         # Keep imports private and restore sys.modules, including any modules
         # imported here, so this test does not replace a real installed backend.
