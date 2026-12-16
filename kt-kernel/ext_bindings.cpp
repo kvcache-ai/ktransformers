@@ -791,17 +791,14 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("submit", &CPUInfer::submit)
       .def("sync", &CPUInfer::sync, py::arg("allow_n_pending") = 0, py::call_guard<py::gil_scoped_release>())
       .def_readwrite("backend_", &CPUInfer::backend_)
-#if defined(KTRANSFORMERS_USE_XPU) && !defined(KTRANSFORMERS_CPU_ONLY)
-      // Without the GIL, like sync(): the XPU bridge can block here (a wrapped event ring waits for the GPU,
-      // a queue switching to host tasks drains its l0 FIFO, a concurrent shutdown() holds the registry), and
-      // the GPU work it waits for may need another Python thread to run. Nothing in them touches Python.
+#ifndef KTRANSFORMERS_CPU_ONLY
+      // Without the GIL, like sync(). Both can block: the XPU bridge waits for the GPU when its event ring
+      // wraps, drains its l0 FIFO when a queue switches to host tasks and waits behind a concurrent
+      // shutdown(); cudaLaunchHostFunc and its aliases can block while the stream's launch queue is full.
+      // The GPU work being waited for may need another Python thread to run. Neither touches Python objects.
       .def("sync_with_cuda_stream", &CPUInfer::sync_with_cuda_stream, py::arg("user_cuda_stream"),
            py::arg("allow_n_pending") = 0, py::call_guard<py::gil_scoped_release>())
       .def("submit_with_cuda_stream", &CPUInfer::submit_with_cuda_stream, py::call_guard<py::gil_scoped_release>())
-#elif !defined(KTRANSFORMERS_CPU_ONLY)
-      .def("sync_with_cuda_stream", &CPUInfer::sync_with_cuda_stream, py::arg("user_cuda_stream"),
-           py::arg("allow_n_pending") = 0)
-      .def("submit_with_cuda_stream", &CPUInfer::submit_with_cuda_stream)
 #endif
       ;
 
