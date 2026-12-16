@@ -235,11 +235,15 @@ def test_level_zero_under_python_prefix_and_oneapi_lib_is_accepted(build_env, en
         assert env_out["CPUINFER_USE_XPU"] == "1", output
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__]))
-
-
 ASCEND_ON = "-DKTRANSFORMERS_USE_ASCEND_NPU=ON"
+
+
+def _fake_arm_host_with_cann(tmp_path):
+    """Env for an aarch64 host with a CANN toolkit, which setup.py and install.sh take as an Ascend host."""
+    cann = tmp_path / "cann"
+    (cann / "include/acl").mkdir(parents=True)
+    (cann / "include/acl/acl_rt.h").write_text("")
+    return {"XPU_TEST_ARCH": "aarch64", "ASCEND_TOOLKIT_HOME": str(cann)}
 
 
 @needs_no_cuda
@@ -247,10 +251,7 @@ ASCEND_ON = "-DKTRANSFORMERS_USE_ASCEND_NPU=ON"
 def test_xpu_request_keeps_ascend_auto_detection_off_on_arm(build_env, entry, tmp_path):
     # An ARM host with CANN installed auto-enables Ascend. An explicit CPUINFER_USE_XPU=1 has to turn that off,
     # as it turns off CUDA auto-detection, or setup.py aborts with "mutually exclusive".
-    cann = tmp_path / "cann"
-    (cann / "include/acl").mkdir(parents=True)
-    (cann / "include/acl/acl_rt.h").write_text("")
-    arm = {"XPU_TEST_ARCH": "aarch64", "ASCEND_TOOLKIT_HOME": str(cann)}
+    arm = _fake_arm_host_with_cann(tmp_path)
 
     _, configures, output = run_entry(build_env, entry, arm)  # control: the fake ARM host really selects Ascend
     assert len(configures) == 1 and ASCEND_ON in configures[0], output
@@ -260,3 +261,26 @@ def test_xpu_request_keeps_ascend_auto_detection_off_on_arm(build_env, entry, tm
     assert "mutually exclusive" not in output, output
     assert len(configures) == 1, output
     assert XPU_ON in configures[0] and ASCEND_ON not in configures[0], output
+
+
+@needs_no_cuda
+@pytest.mark.parametrize("entry", ["install.sh", "pip"])
+@pytest.mark.parametrize("ascend", ["1", "0"])
+def test_explicit_ascend_choice_is_kept_next_to_xpu_on_arm(build_env, entry, ascend, tmp_path):
+    # Only an unset CPUINFER_USE_ASCEND_NPU defaults to off next to CPUINFER_USE_XPU=1. An explicit 1 is kept
+    # and reported as conflicting, never silently replaced by XPU; an explicit 0 builds XPU alone.
+    arm = _fake_arm_host_with_cann(tmp_path)
+    _, configures, output = run_entry(
+        build_env, entry, arm | {"CPUINFER_USE_XPU": "1", "CPUINFER_USE_ASCEND_NPU": ascend}
+    )
+    if ascend == "1":
+        assert "mutually exclusive" in output and "ASCEND" in output and "XPU" in output, output
+        assert configures == [], output
+    else:
+        assert "mutually exclusive" not in output, output
+        assert len(configures) == 1, output
+        assert XPU_ON in configures[0] and ASCEND_ON not in configures[0], output
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__]))

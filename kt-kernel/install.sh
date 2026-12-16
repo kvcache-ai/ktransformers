@@ -379,9 +379,14 @@ build_step() {
     CANN_ROOT="$(detect_cann_root)"
     if [ "$(env_bool CPUINFER_USE_XPU)" = 1 ]; then
       # GPU backends are mutually exclusive: enabling Ascend next to an explicit XPU request would make
-      # setup.py abort. (XPU auto-detection itself only runs on x86.)
-      echo "ℹ CPUINFER_USE_XPU=$CPUINFER_USE_XPU requested; skipping Ascend NPU auto-detection"
-      export CPUINFER_USE_ASCEND_NPU=0
+      # setup.py abort. (XPU auto-detection itself only runs on x86.) Only an unset Ascend switch defaults
+      # to off, as in setup.py; an explicit one is kept, so asking for both is reported, not overridden.
+      if [ -z "$(env_bool CPUINFER_USE_ASCEND_NPU)" ]; then
+        echo "ℹ CPUINFER_USE_XPU=$CPUINFER_USE_XPU requested; skipping Ascend NPU auto-detection"
+        export CPUINFER_USE_ASCEND_NPU=0
+      else
+        echo "ℹ CPUINFER_USE_XPU=$CPUINFER_USE_XPU requested; keeping CPUINFER_USE_ASCEND_NPU=$CPUINFER_USE_ASCEND_NPU"
+      fi
     elif [ -n "$CANN_ROOT" ]; then
       echo "✓ CANN detected at: $CANN_ROOT"
       export ASCEND_TOOLKIT_HOME="$CANN_ROOT"
