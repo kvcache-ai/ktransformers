@@ -856,11 +856,18 @@ elseif(KTRANSFORMERS_USE_XPU)
         if(_kt_xpu_py_prefix)
             list(APPEND _kt_xpu_py_libdirs "${_kt_xpu_py_prefix}/lib")
         endif()
-        set(_kt_xpu_py_exprs "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
+        # Iterate over names, not over the Python programs: a program's ';' would split it into two
+        # list elements (and two failing commands) in foreach(IN LISTS).
+        set(_kt_xpu_py_queries libdir)
         if(_kt_xpu_torch_found)
-            list(APPEND _kt_xpu_py_exprs "import torch, os; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+            list(APPEND _kt_xpu_py_queries torch_lib)
         endif()
-        foreach(_kt_xpu_py_expr IN LISTS _kt_xpu_py_exprs)
+        foreach(_kt_xpu_py_query IN LISTS _kt_xpu_py_queries)
+            if(_kt_xpu_py_query STREQUAL "libdir")
+                set(_kt_xpu_py_expr "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
+            else()
+                set(_kt_xpu_py_expr "import torch, os; print(os.path.join(os.path.dirname(torch.__file__), 'lib'))")
+            endif()
             execute_process(
                 COMMAND "${_kt_xpu_python}" ${_kt_xpu_torch_flags} -c "${_kt_xpu_py_expr}"
                 RESULT_VARIABLE _kt_xpu_rv
@@ -905,12 +912,18 @@ elseif(KTRANSFORMERS_USE_XPU)
             message(STATUS "Intel XPU: linking the libsycl PyTorch already loads: ${KT_SYCL_LIBRARY}")
         endif()
         set(KT_SYCL_LIBRARY_AUTO "${_kt_xpu_torch_libsycl}" CACHE INTERNAL
-            "KT_SYCL_LIBRARY value chosen automatically from the libsycl PyTorch loads")
+            "KT_SYCL_LIBRARY value chosen automatically (from the libsycl PyTorch loads, or by the search)")
     endif()
     # Without that answer, search the Python env before the oneAPI roots, and within each group
     # accept a soname-only file (libsycl.so.9 with no dev symlink, the usual wheel layout, which
     # find_library cannot see): the env's runtime is the one torch is most likely to load, and an
     # unversioned libsycl.so from oneAPI must not win over it just because find_library sees it.
+    # A pick made here is automatic too: a later configure that can ask torch must replace it.
+    if(NOT KT_SYCL_LIBRARY)
+        set(_kt_xpu_sycl_searched TRUE)
+    else()
+        set(_kt_xpu_sycl_searched FALSE)
+    endif()
     foreach(_kt_xpu_sycl_group IN ITEMS py root)
         if(KT_SYCL_LIBRARY)
             break()
@@ -939,6 +952,10 @@ elseif(KTRANSFORMERS_USE_XPU)
         endif()
     endforeach()
     find_library(KT_SYCL_LIBRARY NAMES sycl)
+    if(_kt_xpu_sycl_searched AND KT_SYCL_LIBRARY)
+        set(KT_SYCL_LIBRARY_AUTO "${KT_SYCL_LIBRARY}" CACHE INTERNAL
+            "KT_SYCL_LIBRARY value chosen automatically (from the libsycl PyTorch loads, or by the search)")
+    endif()
 
     set(_kt_xpu_ze_lib_hints "")
     if(DEFINED ENV{CONDA_PREFIX})
