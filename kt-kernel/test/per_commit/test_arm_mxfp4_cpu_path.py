@@ -14,8 +14,16 @@ They fail on the pre-fix tree because none of ``_IS_ARM``, ``pack_block`` or the
 from __future__ import annotations
 
 import ast
+import os
+import sys
 import unittest
 from pathlib import Path
+
+# Register this test for CPU CI, matching the other per_commit suites.
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
 
 KT_KERNEL_ROOT = Path(__file__).resolve().parents[2]
 AMX_PATH = KT_KERNEL_ROOT / "python/utils/amx.py"
