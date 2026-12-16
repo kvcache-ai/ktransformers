@@ -2,11 +2,11 @@
 
 [中文](README_ZH.md) · [arXiv:2612.13730](https://arxiv.org/abs/2612.13730) · [arXiv PDF](https://arxiv.org/pdf/2612.13730) · [Fine-tuning cookbook](https://github.com/kvcache-ai/ktransformers/blob/main/doc/en/SFT/KTransformers-Fine-Tuning_Cookbook.md) · [Citation](#citation)
 
-Peilin Li, Xingxing Hao, Hongtao Chen, Weiyu Xie, Yaowei Zheng, Bowen Wu, Yujie Yang, Huanming Shen, Qingliang Ou, Boxin Zhang, Jingqi Tang, Ziwei Yuan, Dongdong Kuang, Zhangchi Feng, Jiaheng Dai, Qianrui Yang, Jianwei Dong, Shaoyuan Chen, Jiahao Wang, Yaochen Han, Yuening Zhu, Jiaqi Liao, Xianglin Chen, Zhiyuan Ai, Yongwei Wu, and Mingxing Zhang.
+Peilin Li, Xingxing Hao, Hongbo Kang, Hongtao Chen, Weiyu Xie, Yujie Yang, Bowen Wu, Yaowei Zheng, Huanming Shen, Qingliang Ou, Boxin Zhang, Jingqi Tang, Ziwei Yuan, Jianwei Dong, Jiaheng Dai, Dongdong Kuang, Zhangchi Feng, Qianrui Yang, Shaoyuan Chen, Jiahao Wang, Yaochen Han, Yuening Zhu, Jiaqi Liao, Xianglin Chen, Zhiyuan Ai, Yongwei Wu, and Mingxing Zhang.
 
 Corresponding author: Mingxing Zhang.
 
-The summary and figures below accompany the [GitHub preprint](ktransformers-finetune.pdf), first released on October 8, 2026 and revised on October 10. [Download paper-ktft-v1.1](https://raw.githubusercontent.com/kvcache-ai/ktransformers/paper-ktft-v1.1/papers/kt-ft/ktransformers-finetune.pdf)
+The [PDF in this repository](ktransformers-finetune.pdf) and citation match arXiv v2 (December 12, 2026). The summary and figures below refer to the October 10 [GitHub preprint, paper-ktft-v1.1](https://raw.githubusercontent.com/kvcache-ai/ktransformers/paper-ktft-v1.1/papers/kt-ft/ktransformers-finetune.pdf).
 
 KTransformers-FineTune (KT-FT) lowers GPU memory requirements and improves training efficiency for local fine-tuning of large MoE models. Sparse expert activation reduces computation, but offloading still transfers large expert weights over PCIe. KT-FT brings computation to the data: the CPU executes routed experts while the GPU executes attention. A conventional PyTorch+OneDNN implementation of this co-computation paradigm has insufficient CPU efficiency at longer contexts. KT-FT addresses this bottleneck through layouts optimized across devices and execution stages, together with dynamic scheduling that handles uneven expert workloads.
 
@@ -31,12 +31,12 @@ LoRA Experts use residual GPU memory for a shared adaptation path, accelerating 
 ```bibtex
 @misc{li2026ktft,
       title={KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning},
-      author={Peilin Li and Xingxing Hao and Hongtao Chen and Weiyu Xie and Yaowei Zheng and Bowen Wu and Yujie Yang and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Dongdong Kuang and Zhangchi Feng and Jiaheng Dai and Qianrui Yang and Jianwei Dong and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
+      author={Peilin Li and Xingxing Hao and Hongbo Kang and Hongtao Chen and Weiyu Xie and Yujie Yang and Bowen Wu and Yaowei Zheng and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Jianwei Dong and Jiaheng Dai and Dongdong Kuang and Zhangchi Feng and Qianrui Yang and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
       year={2026},
-      eprint={2612.13730},
+      eprint={2612.13730v2},
       archivePrefix={arXiv},
       primaryClass={cs.DC},
-      url={https://arxiv.org/abs/2612.13730},
+      url={https://arxiv.org/abs/2612.13730v2},
 }
 ```
 
