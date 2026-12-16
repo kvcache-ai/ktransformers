@@ -796,7 +796,7 @@ python -c "import kt_kernel; print(kt_kernel.kt_kernel_ext.gpu_backend)"   # pri
 
 | Variable | Values | Description |
 |----------|--------|-------------|
-| `KT_XPU_BRIDGE` | `l0` (default), `host_task` | Stream bridge mode: `l0` orders CPU work with Level Zero events (~12 µs per edge); `host_task` uses SYCL host tasks (slower; also selected automatically while an XPU graph is being recorded) |
+| `KT_XPU_BRIDGE` | `l0` (default), `host_task` | Stream bridge mode: `l0` orders CPU work with Level Zero events (~5 µs per submit, ~12 µs per sync on an Arc Pro B60); `host_task` uses SYCL host tasks (~14 µs per edge; also selected automatically while an XPU graph is being recorded) |
 | `KT_XPU_BRIDGE_EVENTS` | integer >= 2 (default `1024`) | Level Zero event ring size per queue (`l0` mode) |
 
 If the extension was built without `CPUINFER_USE_XPU=1`, `kt_kernel` still works with `xpu` tensors but falls back to

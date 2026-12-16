@@ -21,11 +21,12 @@
 //                 same barrier (so drain() is ordered after preceding GPU work)
 //                 plus a second barrier on a host-visible Level Zero event that
 //                 the worker signals (zeEventHostSignal) once drain() and every
-//                 earlier item have run. About 12 us per edge on Arc Pro B60.
+//                 earlier item have run. On an Arc Pro B60 with torch 2.14 a
+//                 submit costs about 5 us of host time and a sync about 12 us.
 //                 The events come from a per-queue ring (KT_XPU_BRIDGE_EVENTS).
 //   host_task     q.submit(h.host_task(...)) for both edges: exactly
-//                 cudaLaunchHostFunc's semantics and works under XPUGraph
-//                 capture, but costs 60-77 us per edge.
+//                 cudaLaunchHostFunc's semantics, and what a recording queue
+//                 uses. About 14 us of host time per edge on the same setup.
 //
 // Semantic differences from CUDA:
 //   * In l0 mode the stream is NOT held while fn runs: work enqueued after
