@@ -945,6 +945,10 @@ class CMakeBuild(build_ext):
             cmake_args.append("-DKTRANSFORMERS_USE_XPU=ON")
             print("-- Enabling Intel XPU backend (-DKTRANSFORMERS_USE_XPU=ON)")
             _forward_str_env(cmake_args, "CPUINFER_SYCL_ROOT", "KT_SYCL_ROOT")
+        else:
+            # Always set (the auto-detection above resolved it): with CPUINFER_FORCE_REBUILD=0 the CMake cache of
+            # an earlier XPU build would otherwise keep KTRANSFORMERS_USE_XPU=ON. CMAKE_ARGS below still wins.
+            cmake_args.append("-DKTRANSFORMERS_USE_XPU=OFF")
 
         if platform.machine().lower() in ("aarch64", "arm64"):
             _forward_bool_env(cmake_args, "CPUINFER_ARM_SFT", "KTRANSFORMERS_CPU_ARM_SFT")

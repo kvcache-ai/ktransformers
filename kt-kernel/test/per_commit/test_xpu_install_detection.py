@@ -23,6 +23,7 @@ register_cpu_ci(est_time=20, suite="default")
 
 KT_KERNEL = Path(__file__).resolve().parents[2]
 XPU_ON = "-DKTRANSFORMERS_USE_XPU=ON"
+XPU_OFF = "-DKTRANSFORMERS_USE_XPU=OFF"
 MULTI_VARIANT_COUNT = 6
 TIMEOUT_S = 100
 
@@ -233,6 +234,18 @@ def test_level_zero_under_python_prefix_and_oneapi_lib_is_accepted(build_env, en
     assert XPU_ON in configures[0], output
     if entry == "install.sh":
         assert env_out["CPUINFER_USE_XPU"] == "1", output
+
+
+@needs_no_cuda
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("opt_out", ["0", "OFF"])
+def test_xpu_opt_out_is_passed_to_cmake(build_env, entry, opt_out):
+    # CPUINFER_FORCE_REBUILD=0 reuses the CMake cache, where an earlier XPU build left KTRANSFORMERS_USE_XPU=ON;
+    # only an explicit OFF on the command line replaces it. This fake host would auto-enable XPU otherwise.
+    extra = {"CPUINFER_USE_XPU": opt_out, "CPUINFER_FORCE_REBUILD": "0"}
+    _, configures, output = run_entry(build_env, entry, extra)
+    assert len(configures) == 1, output
+    assert XPU_OFF in configures[0] and XPU_ON not in configures[0], output
 
 
 ASCEND_ON = "-DKTRANSFORMERS_USE_ASCEND_NPU=ON"
