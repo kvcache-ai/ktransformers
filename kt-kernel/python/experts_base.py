@@ -471,7 +471,10 @@ class KExpertsCPUBuffer:
     temp_bs: int = 0
     temp_device: Optional[torch.device] = None
     temp_buffer: tuple = tuple()
-    _temp_buffers: Dict = dict()  # temp_bs's sets by (batch size, device), sharing temp_buffer's CPU tensors
+    # Each device's latest new set, as (batch size, set), as temp_buffer was for all of them. Per device, so that a
+    # forward on another device, of any size, never frees a set whose own forward is still in flight. temp_* only
+    # remember the last hit.
+    _temp_buffers: Dict = dict()
     buffer_depth: int = 2
     # Native tasks/captured host callbacks store raw pointers to these CPU-only
     # scalars. Unlike DMA buffers, they are not covered by the pinned allocator's
@@ -492,32 +495,26 @@ class KExpertsCPUBuffer:
         cached = cls.capture_buffers.get((batch_size, device))
         if cached is not None:
             return cached
-        if batch_size == cls.temp_bs:
-            if device == cls.temp_device:
-                return cls.temp_buffer
-            cached = cls._temp_buffers.get((batch_size, device))
-            if cached is not None:
-                cls.temp_device, cls.temp_buffer = device, cached
-                return cached
-
-        cpu_tensors = None
-        if batch_size == cls.temp_bs and cls.temp_buffer:
-            cpu_tensors = cls.temp_buffer[:-1]
+        if batch_size == cls.temp_bs and device == cls.temp_device:
+            return cls.temp_buffer
+        latest = cls._temp_buffers.get(device)
+        if latest is not None and latest[0] == batch_size:
+            cur_buffer = latest[1]
         else:
-            cpu_tensors = next((buf[:-1] for (bs, _), buf in cls.capture_buffers.items() if bs == batch_size), None)
-        if cpu_tensors is None:
-            cpu_tensors = cls._alloc_cpu_tensors(batch_size, hidden_size, num_experts_per_tok)
-        output_gpu = [
-            torch.zeros((batch_size, hidden_size), device=hidden_states.device, dtype=hidden_states.dtype)
-            for _ in range(cls.buffer_depth)
-        ]
-
-        cur_buffer = (*cpu_tensors, output_gpu)
-        if batch_size in cls.capture_bs:
-            cls.capture_buffers[(batch_size, device)] = cur_buffer
-        if batch_size != cls.temp_bs:
-            cls._temp_buffers = {}
-        cls._temp_buffers[(batch_size, device)] = cur_buffer
+            same_size = [buf for bs, buf in cls._temp_buffers.values() if bs == batch_size]
+            same_size += [buf for (bs, _), buf in cls.capture_buffers.items() if bs == batch_size]
+            if same_size:
+                cpu_tensors = same_size[0][:-1]
+            else:
+                cpu_tensors = cls._alloc_cpu_tensors(batch_size, hidden_size, num_experts_per_tok)
+            output_gpu = [
+                torch.zeros((batch_size, hidden_size), device=hidden_states.device, dtype=hidden_states.dtype)
+                for _ in range(cls.buffer_depth)
+            ]
+            cur_buffer = (*cpu_tensors, output_gpu)
+            if batch_size in cls.capture_bs:
+                cls.capture_buffers[(batch_size, device)] = cur_buffer
+            cls._temp_buffers[device] = (batch_size, cur_buffer)
         cls.temp_bs = batch_size
         cls.temp_device = device
         cls.temp_buffer = cur_buffer

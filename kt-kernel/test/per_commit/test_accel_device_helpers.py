@@ -912,7 +912,9 @@ def test_each_device_gets_its_own_output_buffers(monkeypatch):
     """KExpertsCPUBuffer caches per batch size, but output_gpu lives on one device. A same-sized forward on another
     device ("meta" stands in for a second GPU) must get an output_gpu of its own, for a captured batch size too,
     and keep hitting it: a captured graph points into it. The CPU tensors stay shared: a layer's deferred experts
-    write output_cpu[next_slot], and the next layer adds to it, whichever device it runs on."""
+    write output_cpu[next_slot], and the next layer adds to it, whichever device it runs on. A forward of another
+    size on one device must not replace the set of a forward still in flight on another: its sync would copy a
+    new, zero output_gpu, and its CPU task would write into freed tensors."""
     _require_deps()
     for name in ("zeros", "full"):  # pinning needs an accelerator; these buffers only have to exist
         real = getattr(torch, name)
@@ -945,10 +947,20 @@ def test_each_device_gets_its_own_output_buffers(monkeypatch):
         for _ in range(2):
             assert get("cpu", batch_size) is first and get("meta", batch_size) is other
 
-    # A new temporary size replaces the temporary sets; the captured ones of both devices stay.
+    # A new temporary size on one device replaces only that device's temporary set; the captured sets stay.
     captured, captured_other = get("cpu", 4), get("meta", 4)
-    get("cpu", 5)
+    temp_other = get("meta", 3)
+    first = get("cpu", 5)
+    assert get("meta", 3) is temp_other
     assert get("meta", 4) is captured_other and get("cpu", 4) is captured
+
+    # Forwards of different temporary sizes interleaved across the devices each keep their own set.
+    other = get("meta", 7)
+    for _ in range(2):
+        assert get("cpu", 5) is first and get("meta", 7) is other
+    # A device moving to a size another device already has shares that device's CPU tensors.
+    other = get("meta", 5)
+    assert other[-1] is not first[-1] and shares_cpu_tensors(first, other)
 
 
 @pytest.mark.cpu
