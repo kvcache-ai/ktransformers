@@ -983,10 +983,12 @@ class CMakeBuild(build_ext):
             cmake_args.append("-DKTRANSFORMERS_USE_XPU=ON")
             print("-- Enabling Intel XPU backend (-DKTRANSFORMERS_USE_XPU=ON)")
             _forward_str_env(cmake_args, "CPUINFER_SYCL_ROOT", "KT_SYCL_ROOT")
-        else:
-            # Always set (the auto-detection above resolved it): with CPUINFER_FORCE_REBUILD=0 the CMake cache of
-            # an earlier XPU build would otherwise keep KTRANSFORMERS_USE_XPU=ON. CMAKE_ARGS below still wins.
-            cmake_args.append("-DKTRANSFORMERS_USE_XPU=OFF")
+        # Every backend switch is resolved by now, so pass the ones that are off as OFF: with
+        # CPUINFER_FORCE_REBUILD=0 the CMake cache of an earlier build would otherwise keep its backend ON next to
+        # the one selected now, and CMake would reject the pair. CMAKE_ARGS below still win.
+        for cmake_option, env_name in _GPU_BACKEND_SWITCHES:
+            if not _env_get_bool(env_name, False):
+                cmake_args.append(f"-D{cmake_option}=OFF")
 
         if platform.machine().lower() in ("aarch64", "arm64"):
             _forward_bool_env(cmake_args, "CPUINFER_ARM_SFT", "KTRANSFORMERS_CPU_ARM_SFT")

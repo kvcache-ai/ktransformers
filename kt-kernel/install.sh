@@ -209,7 +209,8 @@ env_bool() {
 cmake_args_bool() {
   local option="$1" value="" prev="" token name raw
   local -a tokens=()
-  read -r -a tokens <<< "${CMAKE_ARGS:-}" || true
+  # -d '': the whole value, newlines included (they separate arguments, as in setup.py's split()).
+  read -r -d '' -a tokens <<< "${CMAKE_ARGS:-}" || true
   for token in ${tokens[@]+"${tokens[@]}"}; do
     if [ "$prev" = "-D" ]; then token="-D$token"; fi
     prev="$token"

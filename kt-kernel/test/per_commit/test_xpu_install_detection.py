@@ -248,10 +248,31 @@ def test_xpu_opt_out_is_passed_to_cmake(build_env, entry, opt_out):
     assert XPU_OFF in configures[0] and XPU_ON not in configures[0], output
 
 
+OTHER_BACKENDS_OFF = [
+    f"-DKTRANSFORMERS_USE_{name}=OFF" for name in ("CUDA", "SYCL", "ROCM", "MUSA", "MACA", "ASCEND_NPU")
+]
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_a_reused_cache_cannot_keep_another_backend_on(build_env, entry):
+    # CPUINFER_FORCE_REBUILD=0 reuses the CMake cache, where an earlier CUDA build left KTRANSFORMERS_USE_CUDA=ON.
+    # An XPU build has to pass every other backend as OFF, or CMake gets two backends and rejects them.
+    extra = {"CPUINFER_USE_XPU": "1", "CPUINFER_USE_CUDA": "0", "CPUINFER_FORCE_REBUILD": "0"}
+    _, configures, output = run_entry(build_env, entry, extra)
+    assert len(configures) == 1, output
+    assert XPU_ON in configures[0], output
+    assert all(flag in configures[0] for flag in OTHER_BACKENDS_OFF), output
+
+
 @pytest.mark.parametrize("entry", ENTRIES)
 @pytest.mark.parametrize(
     "cmake_args",
-    ["-DKTRANSFORMERS_USE_ROCM=ON", "-DKTRANSFORMERS_USE_ROCM:BOOL=1", "-D KTRANSFORMERS_USE_ROCM=true"],
+    [
+        "-DKTRANSFORMERS_USE_ROCM=ON",
+        "-DKTRANSFORMERS_USE_ROCM:BOOL=1",
+        "-D KTRANSFORMERS_USE_ROCM=true",
+        "-DKT_TEST_UNUSED=1\n-DKTRANSFORMERS_USE_ROCM=ON",  # on a later line
+    ],
 )
 def test_backend_chosen_in_cmake_args_keeps_xpu_off(build_env, entry, cmake_args):
     # This fake host would auto-enable XPU. A backend chosen in CMAKE_ARGS is as explicit as CPUINFER_USE_ROCM
