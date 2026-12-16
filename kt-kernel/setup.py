@@ -708,6 +708,7 @@ class CMakeBuild(build_ext):
         # Normalize CPUINFER_USE_CUDA: if unset, auto-detect; otherwise respect truthy/falsey values
         cuda_env = _env_get_bool("CPUINFER_USE_CUDA", None)
         if cuda_env is None:
+            # An explicit CPUINFER_USE_XPU turns off Ascend auto-detection as well (below).
             requested_non_cuda_gpu = any(
                 _env_get_bool(name, False)
                 for name in (
@@ -752,6 +753,7 @@ class CMakeBuild(build_ext):
         # short of that stays CPU-only rather than failing a build that used to work.
         xpu_env = _env_get_bool("CPUINFER_USE_XPU", None)
         if xpu_env is None:
+            # Explicit selections count here, CMAKE_ARGS switches included (adopted into the environment above).
             other_gpu_active = any(
                 _env_get_bool(name, False)
                 for name in (

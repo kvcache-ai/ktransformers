@@ -505,6 +505,8 @@ void Worker::launch_sync(std::function<void()> drain, std::shared_ptr<void> keep
     // afterwards nothing references the event and it can be reset. The wrapper
     // is dropped and recreated rather than reused: the runtime may cache the
     // completion of an event it has already seen complete.
+    // This wait can last until the GPU catches up, as can drain_fifo(): the Python bindings of the stream calls
+    // (submit/sync_with_cuda_stream in ext_bindings.cpp) release the GIL before they get here.
     try {
       slot.barrier->wait();
     } catch (const sycl::exception& e) {
