@@ -467,8 +467,9 @@ class KExpertsCPUBuffer:
     """
 
     capture_bs: List = list()
-    capture_buffers: Dict = dict()
+    capture_buffers: Dict = dict()  # keyed by (batch size, device)
     temp_bs: int = 0
+    temp_device: Optional[torch.device] = None
     temp_buffer: tuple = tuple()
     buffer_depth: int = 2
     # Native tasks/captured host callbacks store raw pointers to these CPU-only
@@ -481,12 +482,17 @@ class KExpertsCPUBuffer:
     def get_buffer(cls, hidden_states: torch.Tensor, num_experts_per_tok):
         hidden_size = hidden_states.shape[-1]
         batch_size = hidden_states.shape[0]
+        device = hidden_states.device
 
         pin_memory = True
 
-        if batch_size in cls.capture_buffers:
-            return cls.capture_buffers[batch_size]
-        if batch_size == cls.temp_bs:
+        # Cached per batch size and device: output_gpu belongs to one device. A forward of the same size on another
+        # device (several GPUs in one process) gets buffers of its own; its output would otherwise land on the
+        # wrong device, copied on a queue its drain does not order.
+        cached = cls.capture_buffers.get((batch_size, device))
+        if cached is not None:
+            return cached
+        if batch_size == cls.temp_bs and device == cls.temp_device:
             return cls.temp_buffer
 
         input_tensor_cpu = [
@@ -532,8 +538,9 @@ class KExpertsCPUBuffer:
             output_gpu,
         )
         if batch_size in cls.capture_bs:
-            cls.capture_buffers[batch_size] = cur_buffer
+            cls.capture_buffers[(batch_size, device)] = cur_buffer
         cls.temp_bs = batch_size
+        cls.temp_device = device
         cls.temp_buffer = cur_buffer
         return cur_buffer
 
@@ -1287,4 +1294,5 @@ class BaseMoEWrapper(_MoEBase, ABC):
         """
         KExpertsCPUBuffer.capture_buffers.clear()
         KExpertsCPUBuffer.temp_bs = 0
+        KExpertsCPUBuffer.temp_device = None
         KExpertsCPUBuffer.temp_buffer = tuple()

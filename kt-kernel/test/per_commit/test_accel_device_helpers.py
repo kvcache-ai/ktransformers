@@ -908,6 +908,44 @@ def test_a_stream_of_another_device_is_rejected(monkeypatch, path):
 
 
 @pytest.mark.cpu
+def test_cpu_buffers_are_not_shared_across_devices(monkeypatch):
+    """KExpertsCPUBuffer caches per batch size, but output_gpu lives on one device. A same-sized forward on another
+    device ("meta" stands in for a second GPU) must get buffers of its own, for a captured batch size too, and
+    each device keeps hitting its cached buffers: a captured graph points into them."""
+    _require_deps()
+    for name in ("zeros", "full"):  # pinning needs an accelerator; these buffers only have to exist
+        real = getattr(torch, name)
+        monkeypatch.setattr(torch, name, lambda *a, _real=real, pin_memory=False, **k: _real(*a, **k))
+    cache = experts_base.KExpertsCPUBuffer
+    for attr, value in (
+        ("capture_bs", [4]),
+        ("capture_buffers", {}),
+        ("temp_bs", 0),
+        ("temp_device", None),
+        ("temp_buffer", ()),
+    ):
+        monkeypatch.setattr(cache, attr, value)
+    monkeypatch.setattr(cache, "_qlen_cache", {})
+
+    def get(device, batch_size):
+        return cache.get_buffer(torch.zeros(batch_size, 8, device=device), 2)
+
+    captured = get("cpu", 4)  # a capture batch size
+    captured_other = get("meta", 4)
+    assert captured_other is not captured and all(t.device.type == "meta" for t in captured_other[-1])
+    assert get("cpu", 4) is captured and get("meta", 4) is captured_other
+
+    temp = get("cpu", 3)  # a temporary one
+    assert get("cpu", 3) is temp
+    other = get("meta", 3)
+    assert other is not temp and other[-1][0].device.type == "meta"
+    assert get("meta", 3) is other
+
+    # Temporary sets come and go; the captured ones of both devices stay.
+    assert get("meta", 4) is captured_other and get("cpu", 4) is captured
+
+
+@pytest.mark.cpu
 def test_npu_inputs_on_an_xpu_build_run_their_copies_on_the_given_npu_stream(monkeypatch):
     """An XPU-built extension sends NPU inputs down the synchronous path, whose copies must run on the
     caller's NPU stream: a Stream is entered, the current stream's handle used as it is, and another handle
