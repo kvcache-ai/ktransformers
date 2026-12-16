@@ -177,6 +177,45 @@ def test_capture_does_not_query_captured_events(runtime, monkeypatch):
     assert len(wrapper._inference_inflight) == 1
 
 
+class _DroppableWrapper(BaseSFTMoEWrapper):
+    """A real wrapper instance, so that dropping it runs the class's own finaliser; no native state."""
+
+
+_DroppableWrapper.__abstractmethods__ = frozenset()
+
+
+@pytest.mark.parametrize("device_type", ["xpu", "cpu"])
+def test_dropping_the_wrapper_waits_for_its_pending_fallback_forward(runtime, monkeypatch, device_type):
+    """The synchronous fallback returns with its CPU forward still running on tensors the wrapper keeps alive:
+    the pending buffer, and the LoRA and base weights the native config points to. Dropping the wrapper before
+    sync_forward_inference() has to wait for that forward while those tensors still exist."""
+    namespace, _, _, _ = runtime
+    # Not under test, and the first sglang import in a process can keep the frames below it alive, this wrapper's
+    # caller among them (seen with an editable sglang install).
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    wrapper = object.__new__(_DroppableWrapper)
+    wrapper.__dict__.update(vars(namespace))
+    _, hidden = _use_synchronous_fallback(wrapper, device_type)
+    # The class's own methods instead of the helper's partials, which would hold the wrapper in a reference cycle:
+    # the cycle collector clears weak references before it runs finalisers.
+    del wrapper.submit_forward, wrapper.sync_forward
+    lora = torch.ones(3)
+    wrapper.gate_lora_a = lora
+    lora_alive = weakref.ref(lora)
+    del lora
+    syncs = []
+    wrapper.cpu_infer.sync = lambda: syncs.append(lora_alive() is not None)
+    stream = _current_xpu_stream(monkeypatch) if device_type == "xpu" else 1
+    BaseSFTMoEWrapper.submit_forward_inference(
+        wrapper, hidden(2), torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2), stream
+    )
+    assert syncs == []
+    del wrapper
+    gc.collect()
+    assert syncs == [True], "the wrapper was freed while its fallback forward was still running"
+    assert lora_alive() is None
+
+
 def _xpu_hidden_states(rows, width):
     """An ``xpu`` input for ``submit_forward_inference``'s device-type branch.
 

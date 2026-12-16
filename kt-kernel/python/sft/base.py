@@ -893,6 +893,15 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
 
         return self._return_output(buffer, qlen, output_device)
 
+    def __del__(self):
+        # A forward submitted and not synced yet, such as the inference fallback's
+        # (submit_forward_inference() on xpu), is still running on tensors this wrapper
+        # keeps alive: the pending buffer, which a larger batch may have replaced as the
+        # shared one, and the LoRA and base weights its config points to. Wait for it
+        # before they are freed. The native task holds only the MoE itself.
+        if getattr(self, "_pending_buffer", None) is not None:
+            self.cpu_infer.sync()
+
     # ========== Inference-only async forward ==========
 
     def submit_forward_inference(
