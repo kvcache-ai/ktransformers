@@ -752,6 +752,14 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   m.def("shutdown_xpu_stream_bridge", &kt::xpu::shutdown, py::call_guard<py::gil_scoped_release>(),
         "Stop the XPU stream bridge workers and release their Level Zero events; idempotent, the bridge restarts "
         "lazily on the next use.");
+  m.def(
+      "_xpu_stream_bridge_reentry_probe",
+      [](intptr_t queue, unsigned int timeout_ms) {
+        return kt::xpu::reentry_probe(reinterpret_cast<void*>(queue), timeout_ms);
+      },
+      py::arg("queue"), py::arg("timeout_ms") = 10000, py::call_guard<py::gil_scoped_release>(),
+      "Test hook: a bridged host function calls back into the bridge while shutdown() joins its thread; returns "
+      "the two error messages, or ['timeout', 'timeout'] on a deadlock.");
 #endif
   py::class_<WorkerPool>(m, "WorkerPool").def(py::init<int>());
   py::class_<WorkerPoolConfig>(m, "WorkerPoolConfig")

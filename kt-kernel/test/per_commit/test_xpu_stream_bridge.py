@@ -19,7 +19,9 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
 Requires an XPU build of the extension (``CPUINFER_USE_XPU=1``) and an Intel GPU; skipped otherwise.
 """
 
+import json
 import os
+import subprocess
 import sys
 import time
 
@@ -698,6 +700,49 @@ def test_current_stream_handle_matches_torch(bridge_env, moe_under_test):
             _check_output(staging.out_dev, moe_under_test.reference(*inputs), "[handle] other stream")
 
     assert kt_kernel.current_stream_handle("xpu") == torch.xpu.current_stream().sycl_queue
+
+
+_REENTRY_CHILD = """
+import json, os, sys
+import torch
+import kt_kernel
+
+ext = kt_kernel.kt_kernel_ext
+stream = torch.xpu.Stream()
+launch_error, shutdown_error = ext._xpu_stream_bridge_reentry_probe(int(stream.sycl_queue), 10000)
+# Both of these take the registry lock, so they only return if nothing is left holding it.
+mode = ext.xpu_stream_bridge_mode()
+ext.shutdown_xpu_stream_bridge()
+print(json.dumps({"launch": launch_error, "shutdown": shutdown_error, "mode": mode}))
+sys.stdout.flush()
+os._exit(0)
+"""
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_host_function_cannot_reenter_the_bridge(mode):
+    """A host function that calls back into the bridge gets an error, not a deadlock.
+
+    The probe runs a host function that calls launch_sync() and then shutdown() while another
+    thread is inside shutdown(). In l0 mode that thread holds the registry lock and is joining the
+    worker the host function runs on, so a launch that waited for the lock would never return. It
+    runs in a child process, so that a deadlock fails this test instead of hanging the session.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KT_XPU_BRIDGE")}
+    env["KT_XPU_BRIDGE"] = mode
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c", _REENTRY_CHILD], env=env, capture_output=True, text=True, timeout=90
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"[{mode}] a host function calling back into the bridge deadlocked against shutdown()")
+    assert child.returncode == 0, child.stdout + child.stderr
+    result = json.loads(child.stdout.strip().splitlines()[-1])
+    assert result["mode"] == mode
+    assert result["launch"] != "timeout", "shutdown() deadlocked against a host function that called launch_sync()"
+    assert "launch_sync() called from inside a bridged host function" in result["launch"], result
+    assert "shutdown() called from inside a bridged host function" in result["shutdown"], result
 
 
 @pytest.mark.xpu

@@ -44,7 +44,12 @@ except Exception as e:
 KNOWN_BACKENDS = frozenset({"sycl", "cuda", "rocm", "musa", "maca", "ascend", "xpu", "cpu"})
 
 # Entry points bound only under ``#if defined(KTRANSFORMERS_USE_XPU)``.
-XPU_BRIDGE_BINDINGS = ("xpu_stream_bridge_mode", "xpu_stream_bridge_events", "shutdown_xpu_stream_bridge")
+XPU_BRIDGE_BINDINGS = (
+    "xpu_stream_bridge_mode",
+    "xpu_stream_bridge_events",
+    "shutdown_xpu_stream_bridge",
+    "_xpu_stream_bridge_reentry_probe",
+)
 
 # CPUInfer methods bound only under ``#ifndef KTRANSFORMERS_CPU_ONLY``.
 STREAM_CALLBACK_METHODS = ("submit_with_cuda_stream", "sync_with_cuda_stream")

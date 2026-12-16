@@ -17,6 +17,8 @@
 // ============================================================================
 
 #include <functional>
+#include <string>
+#include <vector>
 
 namespace kt::xpu {
 
@@ -32,5 +34,11 @@ void launch_sync(void* queue, std::function<void()> drain);
 const char* bridge_mode();     // configured default: "l0" or "host_task" (recording queues always use host_task)
 unsigned int bridge_events();  // configured Level Zero event ring size per queue (l0 mode)
 void shutdown();               // stop workers, release Level Zero objects, forget cached config and errors; idempotent
+
+// None of the functions above may be called from inside fn / drain (they throw std::runtime_error).
+
+// Test hook: a host function on `queue` calls launch_sync() and shutdown() while another thread is inside shutdown().
+// Returns their error messages ("" = no error), or {"timeout", "timeout"} if that shutdown() deadlocked.
+std::vector<std::string> reentry_probe(void* queue, unsigned int timeout_ms);
 
 }  // namespace kt::xpu

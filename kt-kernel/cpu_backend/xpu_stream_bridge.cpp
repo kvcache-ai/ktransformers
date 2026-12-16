@@ -43,6 +43,10 @@
 //     backend is not Level Zero always use host_task, whatever KT_XPU_BRIDGE
 //     says: host tasks are recorded and replayed by the graph, whereas the Level
 //     Zero event path is unverified under graph recording.
+//   * As with CUDA host functions, fn / drain must not call back into the bridge: launch_*,
+//     shutdown() and the config getters throw std::runtime_error when called from a thread
+//     that is running one. A launch_* would otherwise wait on the registry lock that a
+//     concurrent shutdown() holds while it joins that same thread.
 //   * Exceptions thrown by fn / drain (e.g. TaskQueue::sync rethrowing a failed
 //     CPU task) cannot propagate through the stream. They are printed to stderr,
 //     the GPU-side event is still signalled (otherwise the queue would wait
@@ -71,6 +75,7 @@
 #include <pthread.h>
 
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -143,6 +148,32 @@ void ze_check(ze_result_t result, const char* what) {
   throw std::runtime_error(std::string(kErrPrefix) + what + ": " + e.what());
 }
 
+// True on a thread that is running a bridged host function: every l0 worker thread, and a SYCL host
+// task while it runs one. Like a CUDA host function, such a function must not call back into the
+// bridge. A launch_* would wait for reg.mu, which a concurrent shutdown() holds while it joins this
+// very thread, and shutdown() would join the thread it runs on. Both are rejected up front, before
+// any lock is taken.
+thread_local bool t_in_host_function = false;
+
+void reject_reentry(const char* what) {
+  if (t_in_host_function) {
+    throw std::runtime_error(std::string(kErrPrefix) + what + " called from inside a bridged host function");
+  }
+}
+
+// Marks the current thread for the lifetime of the guard (host_task bodies run on SYCL runtime
+// threads that are shared with other work, so the previous value is restored).
+class HostFunctionScope {
+ public:
+  HostFunctionScope() : outer_(t_in_host_function) { t_in_host_function = true; }
+  ~HostFunctionScope() { t_in_host_function = outer_; }
+  HostFunctionScope(const HostFunctionScope&) = delete;
+  HostFunctionScope& operator=(const HostFunctionScope&) = delete;
+
+ private:
+  const bool outer_;
+};
+
 // ---- global state ----------------------------------------------------------
 
 class Worker;
@@ -211,7 +242,7 @@ class Worker {
   // recorded drain could overtake an l0 item still waiting on the GPU.
   void drain_fifo();
   const sycl::context& context() const { return ctx_; }
-  sycl::device device() const { return q_->get_device(); }
+  const sycl::device& device() const { return dev_; }
 
   // Stop accepting items, let the thread finish what is queued (pending sync
   // events get signalled) and join it.
@@ -243,7 +274,11 @@ class Worker {
   void run();
 
   sycl::queue* const q_;
+  // Context and device are captured by value when the worker is created. q_ is the caller's pointer
+  // and may dangle (or be reused by a new queue) once its owner frees it; worker_locked() compares
+  // these against the queue it is handed now, so they must not be re-read through q_.
   const sycl::context ctx_;
+  const sycl::device dev_;
 
   // Serialises "enqueue on q_, then push" so that the FIFO order equals the
   // queue order. Without it a sync barrier could precede, on the queue, a
@@ -264,7 +299,7 @@ class Worker {
   std::thread thread_;
 };
 
-Worker::Worker(sycl::queue* q, uint32_t num_events) : q_(q), ctx_(q->get_context()) {
+Worker::Worker(sycl::queue* q, uint32_t num_events) : q_(q), ctx_(q->get_context()), dev_(q->get_device()) {
   create_events(num_events);
   thread_ = std::thread([this] { run(); });
 }
@@ -274,7 +309,7 @@ void Worker::create_events(uint32_t num_events) {
   ze_device_handle_t ze_dev = nullptr;
   try {
     ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(ctx_);
-    ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q_->get_device());
+    ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dev_);
   } catch (const sycl::exception& e) {
     rethrow_sycl("get_native(Level Zero context / device)", e);
   }
@@ -296,6 +331,7 @@ void Worker::create_events(uint32_t num_events) {
 
 void Worker::run() {
   (void)pthread_setname_np(pthread_self(), "kt-xpu-bridge");
+  t_in_host_function = true;  // this thread only ever runs host functions; see reject_reentry()
   for (;;) {
     Item item;
     {
@@ -580,6 +616,7 @@ void submit_host_task(sycl::queue* q, Body body, const char* what) {
   try {
     q->submit([&](sycl::handler& h) {
       h.host_task([body = std::move(body), what]() mutable {
+        HostFunctionScope scope;
         try {
           body();
         } catch (...) {
@@ -613,6 +650,7 @@ ExitGuard g_exit_guard;
 }  // namespace
 
 void launch_host_func(void* queue, void (*fn)(void*), void* arg) {
+  reject_reentry("launch_host_func()");
   if (fn == nullptr) throw std::invalid_argument(std::string(kErrPrefix) + "fn must not be null");
   Route r = route(queue);
   if (r.worker) {
@@ -624,6 +662,7 @@ void launch_host_func(void* queue, void (*fn)(void*), void* arg) {
 }
 
 void launch_sync(void* queue, std::function<void()> drain) {
+  reject_reentry("launch_sync()");
   if (!drain) throw std::invalid_argument(std::string(kErrPrefix) + "drain must not be empty");
   Route r = route(queue);
   if (r.worker) {
@@ -635,18 +674,22 @@ void launch_sync(void* queue, std::function<void()> drain) {
 }
 
 const char* bridge_mode() {
+  reject_reentry("bridge_mode()");
   Registry& reg = registry();
   std::lock_guard<std::mutex> lock(reg.mu);
   return config_locked(reg).mode == Mode::kHostTask ? "host_task" : "l0";
 }
 
 unsigned int bridge_events() {
+  reject_reentry("bridge_events()");
   Registry& reg = registry();
   std::lock_guard<std::mutex> lock(reg.mu);
   return config_locked(reg).num_events;
 }
 
 void shutdown() {
+  // Before reg.mu: from a host function this would wait for the lock, or join its own thread.
+  reject_reentry("shutdown()");
   Registry& reg = registry();
   std::lock_guard<std::mutex> lock(reg.mu);
   for (auto& entry : reg.workers) entry.second->stop_and_join();
@@ -660,6 +703,70 @@ void shutdown() {
     reg.error.set = false;
     reg.error.message.clear();
   }
+}
+
+namespace {
+
+struct ReentryProbe {
+  void* queue = nullptr;
+  std::promise<void> started;
+  std::promise<void> go;
+  std::shared_future<void> go_seen;
+  std::promise<void> finished;
+  std::string launch_error = "did not run";
+  std::string shutdown_error = "did not run";
+};
+
+std::string error_of(const std::function<void()>& call) {
+  try {
+    call();
+  } catch (...) {
+    return describe(std::current_exception());
+  }
+  return "";
+}
+
+void reentry_probe_fn(void* arg) {
+  std::unique_ptr<std::shared_ptr<ReentryProbe>> holder(static_cast<std::shared_ptr<ReentryProbe>*>(arg));
+  ReentryProbe& p = **holder;
+  p.started.set_value();
+  p.go_seen.wait();
+  // By now the other thread holds reg.mu and is joining this thread.
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  p.launch_error = error_of([&p] { launch_sync(p.queue, [] {}); });
+  p.shutdown_error = error_of([] { shutdown(); });
+  p.finished.set_value();
+}
+
+}  // namespace
+
+std::vector<std::string> reentry_probe(void* queue, unsigned int timeout_ms) {
+  const auto timeout = std::chrono::milliseconds(timeout_ms);
+  auto probe = std::make_shared<ReentryProbe>();
+  probe->queue = queue;
+  probe->go_seen = probe->go.get_future().share();
+  std::future<void> started = probe->started.get_future();
+  std::future<void> host_fn_done = probe->finished.get_future();
+  launch_host_func(queue, &reentry_probe_fn, new std::shared_ptr<ReentryProbe>(probe));
+  if (started.wait_for(timeout) != std::future_status::ready) {
+    probe->go.set_value();
+    return {"host function did not run", ""};
+  }
+  auto finished = std::make_shared<std::promise<void>>();
+  std::future<void> shutdown_done = finished->get_future();
+  std::thread([finished] {
+    try {
+      shutdown();
+    } catch (...) {
+    }
+    finished->set_value();
+  }).detach();
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // let that thread take reg.mu first
+  probe->go.set_value();
+  if (shutdown_done.wait_for(timeout) != std::future_status::ready) return {"timeout", "timeout"};
+  // host_task mode: shutdown() has no worker to join, so it does not wait for the host function.
+  if (host_fn_done.wait_for(timeout) != std::future_status::ready) return {"host function did not finish", ""};
+  return {probe->launch_error, probe->shutdown_error};
 }
 
 }  // namespace kt::xpu
