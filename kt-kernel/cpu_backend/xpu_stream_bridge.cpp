@@ -39,7 +39,12 @@
 //     worker (no cross-queue deadlock). Host tasks bypass that FIFO, so when a
 //     queue switches to the host_task path (it started recording) its worker's
 //     FIFO is drained first -- otherwise a recorded drain could overtake an l0
-//     item still waiting on the GPU. That happens once per capture.
+//     item still waiting on the GPU. Once a host task has been recorded, every
+//     queue of that device (and context) stays on the host_task path, since a
+//     graph can be replayed on any of them (torch records on a side stream): a
+//     replayed drain could otherwise overtake an l0 item submitted between
+//     capture and replay. The device's workers are closed and drained once then.
+//     A runtime that refuses recorded host tasks never gets there.
 //   * Queues that are recording (torch.xpu.XPUGraph capture) and queues whose
 //     backend is not Level Zero always use host_task, whatever KT_XPU_BRIDGE
 //     says: host tasks are recorded and replayed by the graph, whereas the Level
@@ -266,6 +271,10 @@ struct Registry {
   uint64_t generation = 0;  // bumped by shutdown(); a host-task launch routed before it is refused
   ErrorSlot error;
   HostTasks host_tasks;
+  // l0 mode: the devices (with their context) a host task was recorded on; their queues stay on the host_task path
+  // (see the file comment and pin_device_locked()). Kept across shutdown(): a graph recorded before it can still be
+  // replayed.
+  std::vector<std::pair<sycl::context, sycl::device>> recorded_devices;
 };
 
 // Never deleted: Level Zero / SYCL objects must not be released during static
@@ -309,12 +318,18 @@ class Worker {
   // leaked on purpose instead (see ExitGuard).
   ~Worker() = default;
 
-  void launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive, std::shared_ptr<void> task_owner);
-  void launch_sync(std::function<void()> drain, std::shared_ptr<void> keep_alive);
+  // Both return false, having done nothing and moved nothing, once close() has run: the caller routes the launch
+  // again, and it takes the host_task path.
+  bool launch_host_func(HostFn fn, void* arg, std::shared_ptr<void>& keep_alive, std::shared_ptr<void>& task_owner);
+  bool launch_sync(std::function<void()>& drain, std::shared_ptr<void>& keep_alive);
   // Block until the worker has run everything queued so far. Used when a queue switches to the
   // host_task path (graph recording): host tasks bypass this FIFO, so without draining it first a
   // recorded drain could overtake an l0 item still waiting on the GPU.
   void drain_fifo();
+  // Closes the l0 path for good: a host task was recorded on this worker's device (pin_device_locked()). Later
+  // launches return false, so a drain_fifo() after this covers every item the worker will ever run.
+  void close() { closed_.store(true, std::memory_order_release); }
+  bool fenced() const { return fenced_.load(std::memory_order_acquire); }  // drained since close()
   const sycl::context& context() const { return ctx_; }
   const sycl::device& device() const { return dev_; }
 
@@ -364,6 +379,9 @@ class Worker {
   // a concurrent shutdown() cannot free the slots a launch is working on.
   std::mutex submit_mu_;
   bool dead_ = false;  // guarded by submit_mu_: set by stop_and_join(), rejects later launches
+  // Read under submit_mu_: a launch either pushes before a later drain_fifo()'s fence, or sees it set.
+  std::atomic<bool> closed_{false};
+  std::atomic<bool> fenced_{false};
   ze_event_pool_handle_t pool_ = nullptr;
   std::vector<Slot> slots_;
   uint32_t next_slot_ = 0;
@@ -480,10 +498,11 @@ void Worker::push(Item item) {
   cv_.notify_one();
 }
 
-void Worker::launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive,
-                              std::shared_ptr<void> task_owner) {
+bool Worker::launch_host_func(HostFn fn, void* arg, std::shared_ptr<void>& keep_alive,
+                              std::shared_ptr<void>& task_owner) {
   std::lock_guard<std::mutex> lock(submit_mu_);
   throw_if_dead();
+  if (closed_.load(std::memory_order_acquire)) return false;
   Item item;
   try {
     item.gpu_ready = q_->ext_oneapi_submit_barrier();
@@ -495,11 +514,13 @@ void Worker::launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_a
   item.keep_alive = std::move(keep_alive);
   item.task_owner = std::move(task_owner);
   push(std::move(item));
+  return true;
 }
 
-void Worker::launch_sync(std::function<void()> drain, std::shared_ptr<void> keep_alive) {
+bool Worker::launch_sync(std::function<void()>& drain, std::shared_ptr<void>& keep_alive) {
   std::lock_guard<std::mutex> lock(submit_mu_);
   throw_if_dead();
+  if (closed_.load(std::memory_order_acquire)) return false;
   Slot& slot = slots_[next_slot_];
   next_slot_ = (next_slot_ + 1) % static_cast<uint32_t>(slots_.size());
   if (slot.barrier) {
@@ -540,11 +561,13 @@ void Worker::launch_sync(std::function<void()> drain, std::shared_ptr<void> keep
     (void)zeEventHostSignal(slot.ze_event);
     throw;
   }
+  return true;
 }
 
 void Worker::drain_fifo() {
   std::lock_guard<std::mutex> lock(submit_mu_);
   if (dead_) return;  // nothing left to drain: shutdown() already joined the worker
+  const bool closed = closed_.load(std::memory_order_acquire);
   auto reached = std::make_shared<std::promise<void>>();
   std::future<void> done = reached->get_future();
   Item item;
@@ -553,6 +576,7 @@ void Worker::drain_fifo() {
   // The items ahead of the fence only wait on GPU work and on CPU tasks, never on this thread, so
   // this cannot deadlock. shutdown() blocks on submit_mu_ meanwhile, but the worker keeps running.
   done.wait();
+  if (closed) fenced_.store(true, std::memory_order_release);
 }
 
 void Worker::stop_and_join() {
@@ -667,11 +691,39 @@ std::shared_ptr<Worker> worker_locked(Registry& reg, sycl::queue* q, const Confi
 struct Route {
   sycl::queue* q = nullptr;
   std::shared_ptr<Worker> worker;  // non-null => l0 path
-  // host_task path, but this queue still has a live l0 worker whose FIFO must be drained first.
-  std::shared_ptr<Worker> fence_worker;
+  // host_task path, but these live l0 workers must be drained first: the queue's own while it records, and once a
+  // host task was recorded on the device, each of the device's workers not drained since it was closed.
+  std::vector<std::shared_ptr<Worker>> fence_workers;
   uint64_t generation = 0;  // registry generation the route was taken in
   bool track = false;       // host_task path outside graph recording: shutdown() waits for the task
+  bool pin = false;         // l0 mode, recording: a host task submitted now pins the device (pin_device_locked())
 };
+
+bool device_recorded_locked(const Registry& reg, const sycl::context& ctx, const sycl::device& dev) {
+  for (const auto& recorded : reg.recorded_devices) {
+    if (recorded.first == ctx && recorded.second == dev) return true;
+  }
+  return false;
+}
+
+// A host task was just recorded on q in l0 mode. A graph can be replayed on any queue of q's device, after l0 items
+// submitted between capture and replay, and a replayed drain would not wait for the worker to run them. So the
+// device's queues take the host_task path from now on, in order with the replays. Returns the device's workers,
+// closed, for the caller to drain outside reg.mu: before its launch returns, so before the capture can end.
+std::vector<std::shared_ptr<Worker>> pin_device_locked(Registry& reg, sycl::queue* q) {
+  std::vector<std::shared_ptr<Worker>> closed;
+  const sycl::context ctx = q->get_context();
+  const sycl::device dev = q->get_device();
+  if (device_recorded_locked(reg, ctx, dev)) return closed;  // pinned by another launch meanwhile
+  reg.recorded_devices.emplace_back(ctx, dev);
+  for (auto& entry : reg.workers) {
+    if (entry.second->context() == ctx && entry.second->device() == dev) {
+      entry.second->close();
+      closed.push_back(entry.second);
+    }
+  }
+  return closed;
+}
 
 // True unless the queue is known not to be recording. A recorded host task runs on graph replay,
 // maybe never, so shutdown() must not wait for it.
@@ -693,14 +745,26 @@ Route route(void* queue) {
   std::lock_guard<std::mutex> lock(reg.mu);
   r.generation = reg.generation;
   const Config& cfg = config_locked(reg);
-  if (!use_host_task(cfg, r.q)) {
+  // Empty unless this runtime has recorded a host task, so the l0 path pays nothing for the check.
+  const bool pinned = cfg.mode == Mode::kL0 && !reg.recorded_devices.empty() &&
+                      device_recorded_locked(reg, r.q->get_context(), r.q->get_device());
+  if (!pinned && !use_host_task(cfg, r.q)) {
     r.worker = worker_locked(reg, r.q, cfg);
+  } else if (pinned) {
+    for (auto& entry : reg.workers) {
+      const std::shared_ptr<Worker>& w = entry.second;
+      if (!w->fenced() && w->context() == r.q->get_context() && w->device() == r.q->get_device()) {
+        r.fence_workers.push_back(w);
+      }
+    }
+    r.track = !may_be_recording(r.q);
   } else {
     // Do not create one here; only adopt a worker this queue already has, so its queued items keep
     // their order relative to the host task we are about to submit.
     auto it = reg.workers.find(r.q);
-    if (it != reg.workers.end()) r.fence_worker = it->second;
+    if (it != reg.workers.end()) r.fence_workers.push_back(it->second);
     r.track = !may_be_recording(r.q);
+    r.pin = cfg.mode == Mode::kL0 && !r.track;
   }
   return r;
 }
@@ -713,9 +777,9 @@ void host_task_finished() {
 
 // host_task mode: cudaLaunchHostFunc semantics straight from the SYCL runtime.
 // Errors are parked like in l0 mode; the SYCL runtime would otherwise swallow
-// them (torch's queues have no async handler).
+// them (torch's queues have no async handler). Returns the workers a pin closed (see Route::pin), to be drained.
 template <typename Body>
-void submit_host_task(const Route& r, Body body, const char* what) {
+std::vector<std::shared_ptr<Worker>> submit_host_task(const Route& r, Body body, const char* what) {
   Registry& reg = registry();
   // Under reg.mu, so that a concurrent shutdown() either waits for this host task or ran entirely
   // before it; in that case the launch fails, as an l0 launch that raced shutdown() does. Host task
@@ -747,6 +811,13 @@ void submit_host_task(const Route& r, Body body, const char* what) {
     if (track) host_task_finished();
     rethrow_sycl("submitting a host_task", e);
   }
+  // Only once the host task was recorded: a runtime that refuses it leaves the device on the l0 path.
+  if (r.pin) return pin_device_locked(reg, r.q);
+  return {};
+}
+
+void drain_all(const std::vector<std::shared_ptr<Worker>>& workers) {
+  for (const auto& w : workers) w->drain_fifo();
 }
 
 // shutdown(), holding reg.mu: wait for the tracked host tasks, saying so if that takes a while (they
@@ -788,19 +859,22 @@ void launch_host_func(void* queue, void (*fn)(void*), void* arg, std::shared_ptr
   reject_reentry("launch_host_func()");
   if (fn == nullptr) throw std::invalid_argument(std::string(kErrPrefix) + "fn must not be null");
   std::shared_ptr<void> owner = task_owner_of(fn, arg);
-  Route r = route(queue);
-  if (r.worker) {
-    r.worker->launch_host_func(fn, arg, std::move(keep_alive), std::move(owner));
-  } else {
-    if (r.fence_worker) r.fence_worker->drain_fifo();
+  for (;;) {
+    Route r = route(queue);
+    if (r.worker) {
+      if (r.worker->launch_host_func(fn, arg, keep_alive, owner)) return;
+      continue;  // closed after this route was taken: the device was just pinned
+    }
+    drain_all(r.fence_workers);
     // keep_alive and owner live as long as the host task, which for a recorded one is as long as the graph.
-    submit_host_task(
+    drain_all(submit_host_task(
         r,
         [fn, arg, keep_alive = std::move(keep_alive), owner = std::move(owner)]() mutable {
           TaskOwnerScope owner_scope(fn, &owner, /*movable=*/false, keep_alive.get());
           fn(arg);
         },
-        "host function");
+        "host function"));
+    return;
   }
 }
 
@@ -833,12 +907,16 @@ void register_task_owner(void (*fn)(void*), TaskOwnerFn owner) {
 void launch_sync(void* queue, std::function<void()> drain, std::shared_ptr<void> keep_alive) {
   reject_reentry("launch_sync()");
   if (!drain) throw std::invalid_argument(std::string(kErrPrefix) + "drain must not be empty");
-  Route r = route(queue);
-  if (r.worker) {
-    r.worker->launch_sync(std::move(drain), std::move(keep_alive));
-  } else {
-    if (r.fence_worker) r.fence_worker->drain_fifo();
-    submit_host_task(r, [drain = std::move(drain), keep_alive = std::move(keep_alive)] { drain(); }, "drain()");
+  for (;;) {
+    Route r = route(queue);
+    if (r.worker) {
+      if (r.worker->launch_sync(drain, keep_alive)) return;
+      continue;  // closed after this route was taken: the device was just pinned
+    }
+    drain_all(r.fence_workers);
+    drain_all(
+        submit_host_task(r, [drain = std::move(drain), keep_alive = std::move(keep_alive)] { drain(); }, "drain()"));
+    return;
   }
 }
 

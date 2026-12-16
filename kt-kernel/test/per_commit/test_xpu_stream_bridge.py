@@ -13,7 +13,7 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
 * asynchrony -- a bridge that ran the CPU task inline would satisfy every correctness check here;
 * exactly one worker thread per ``sycl::queue`` in ``l0`` mode, none in ``host_task`` mode and none
   under XPUGraph capture, and none left behind by ``shutdown_xpu_stream_bridge()``;
-* XPU graph capture / replay;
+* XPU graph capture / replay, eager rounds between replays, and the l0 path kept after a refused capture;
 * ``kt_kernel.current_stream_handle("xpu")`` against real ``torch.xpu`` streams;
 * a failed CPU task raised by ``kt_kernel.synchronize_device("xpu")``, and ``shutdown()`` waiting for the
   host functions already submitted, in both modes;
@@ -1475,6 +1475,18 @@ def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
             # Anything else, including the bridge's own errors (also RuntimeError), is a failure.
             if "not supported in native recording" not in str(e):
                 raise
+            # Nothing was recorded, so the device must still take the l0 path: an eager round on another of its
+            # queues starts a worker thread. (After a recorded host task it would not, see below.)
+            staging.poison()
+            with torch.xpu.stream(torch.xpu.Stream()):
+                moe.stage_and_run(staging, input_dev, expert_ids_dev, weights_dev)
+            torch.xpu.synchronize()
+            _check_output(
+                staging.out_dev,
+                moe.reference(input_dev, expert_ids_dev, weights_dev),
+                "[graph] eager after the refused capture",
+            )
+            assert _settled_bridge_thread_count(1) == 1, "a refused capture took the device off the l0 path"
             pytest.skip(f"torch.xpu.graph could not capture the stream-bridge sequence: {e!r}")
         assert _bridge_thread_count() == 0, "a recording queue must use host_task, not an l0 worker thread"
 
@@ -1487,14 +1499,17 @@ def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
             # the poisoned input, and one that skips the host callbacks copies NaNs back instead.
             staging.poison()
             torch.xpu.synchronize()
+            # An eager round on the replay's queue right before it. A host task has been recorded, so the device's
+            # queues take the host_task path: the replay's drain cannot overtake the eager round's callback.
+            eager = _Staging()
+            eager.poison()
+            moe.stage_and_run(eager, input_dev, expert_ids_dev, weights_dev)
             graph.replay()
             torch.xpu.synchronize()
-            _check_output(
-                staging.out_dev,
-                moe.reference(new_input, new_expert_ids, new_weights),
-                f"[graph] replay {replay}",
-            )
-        assert _bridge_thread_count() == 0, "graph replay must not start an l0 worker thread"
+            expected = moe.reference(new_input, new_expert_ids, new_weights)
+            _check_output(eager.out_dev, expected, f"[graph] eager round before replay {replay}")
+            _check_output(staging.out_dev, expected, f"[graph] replay {replay}")
+        assert _bridge_thread_count() == 0, "neither the replays nor eager rounds may start an l0 worker thread"
 
 
 if __name__ == "__main__":
