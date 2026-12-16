@@ -173,26 +173,6 @@ def _warn_xpu_sync_fallback_once() -> None:
     )
 
 
-def _ensure_xpu_stream_bridge_shutdown_hook() -> None:
-    """Register ``shutdown_xpu_stream_bridge`` with atexit (idempotent).
-
-    The bridge owns worker threads and Level Zero events. Destroying those from a
-    C++ static destructor would race the SYCL runtime's own teardown, so the
-    extension only joins threads there and relies on this hook for the orderly
-    shutdown while the runtime is still alive. Cheap no-op if the bridge was
-    never used.
-    """
-    shutdown = getattr(kt_kernel_ext, "shutdown_xpu_stream_bridge", None)
-    if shutdown is None:
-        return
-    if getattr(_ensure_xpu_stream_bridge_shutdown_hook, "_done", False):
-        return
-    import atexit
-
-    atexit.register(shutdown)
-    _ensure_xpu_stream_bridge_shutdown_hook._done = True  # type: ignore[attr-defined]
-
-
 def _sglang_is_capture_mode() -> bool:
     """True when sglang is inside ``model_capture_mode()`` (graph capture).
 
@@ -595,7 +575,7 @@ class _MoEBase:
                     _ensure_ascend_callback_worker()
             except Exception:
                 pass
-            _ensure_xpu_stream_bridge_shutdown_hook()
+            # The XPU stream bridge's atexit shutdown is registered by kt_kernel/__init__.py on import.
             worker_config = kt_kernel_ext.WorkerPoolConfig()
 
             if numa_nodes is not None:
