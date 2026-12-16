@@ -249,6 +249,19 @@ def _get_sglang_kt_kernel_cache_path() -> Path:
     return cache_dir / "sglang_kt_kernel_supported"
 
 
+def _get_sglang_package_versions() -> dict:
+    """Return the installed SGLang distribution versions."""
+    from importlib import metadata as importlib_metadata
+
+    versions = {}
+    for dist_name in ("sglang-kt", "sglang"):
+        try:
+            versions[dist_name] = importlib_metadata.version(dist_name)
+        except importlib_metadata.PackageNotFoundError:
+            continue
+    return versions
+
+
 def _get_sglang_cache_identity() -> Optional[dict]:
     """Describe the interpreter and SGLang installation a verdict belongs to.
 
@@ -258,25 +271,20 @@ def _get_sglang_cache_identity() -> Optional[dict]:
 
     Returns:
         A dict with ``interpreter``, ``package``, ``version`` and ``module``
-        keys, or None when SGLang cannot be imported.
+        keys, or None when SGLang cannot be imported or both the ``sglang-kt``
+        and ``sglang`` distributions are installed, since the imported module
+        cannot be attributed to a single package then.
     """
     try:
         import sglang
     except Exception:
         return None
 
-    from importlib import metadata as importlib_metadata
+    versions = _get_sglang_package_versions()
+    if len(versions) != 1:
+        return None
 
-    package = None
-    version = None
-    for dist_name in ("sglang-kt", "sglang"):
-        try:
-            version = importlib_metadata.version(dist_name)
-            package = dist_name
-            break
-        except importlib_metadata.PackageNotFoundError:
-            continue
-
+    package, version = next(iter(versions.items()))
     module_file = getattr(sglang, "__file__", None)
     return {
         "interpreter": sys.executable,
@@ -363,6 +371,9 @@ def check_sglang_kt_kernel_support(use_cache: bool = True, silent: bool = False)
 
     A successful result is cached for the current interpreter and SGLang
     package (see ``_get_sglang_cache_identity``) to avoid repeated checks.
+    When both the ``sglang-kt`` and ``sglang`` distributions are installed the
+    cached verdict is discarded and bypassed, since either distribution can
+    shadow the other's module files without changing package metadata.
 
     Args:
         use_cache: If True, use cached result if available. Default is True.
@@ -376,6 +387,9 @@ def check_sglang_kt_kernel_support(use_cache: bool = True, silent: bool = False)
         - from_cache: bool - True if result was from cache
     """
     from kt_kernel.cli.utils.console import print_step
+
+    if len(_get_sglang_package_versions()) > 1:
+        clear_sglang_kt_kernel_cache()
 
     # Check cache first
     if use_cache and _is_sglang_kt_kernel_cache_valid():

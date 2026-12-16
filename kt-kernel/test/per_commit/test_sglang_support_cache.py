@@ -99,10 +99,12 @@ class TestSglangSupportCache(unittest.TestCase):
     def _cache_path(self):
         return self.home / ".ktransformers" / "cache" / "sglang_kt_kernel_supported"
 
-    def _call(self, probe, python_executable, package, version):
+    def _call(self, probe, python_executable, package, version=None):
+        packages = package if isinstance(package, dict) else {package: version}
+
         def fake_version(name):
-            if name == package:
-                return version
+            if name in packages:
+                return packages[name]
             raise importlib.metadata.PackageNotFoundError(name)
 
         with (
@@ -164,6 +166,25 @@ class TestSglangSupportCache(unittest.TestCase):
         result = self._call(probe, "/env-a/bin/python", "sglang-kt", "0.7.3")
         self.assertFalse(result["from_cache"])
         self.assertEqual(probe.calls, 1)
+
+    def test_cache_is_bypassed_when_both_sglang_distributions_are_installed(self):
+        self._call(_Probe(supported=True), "/env-a/bin/python", "sglang-kt", "0.7.3")
+        self.assertTrue(self._cache_path().exists())
+
+        both = {"sglang-kt": "0.7.3", "sglang": "0.5.0"}
+        probe = _Probe(supported=False)
+        result = self._call(probe, "/env-a/bin/python", both)
+        self.assertFalse(result["from_cache"])
+        self.assertFalse(result["supported"])
+        self.assertEqual(probe.calls, 1)
+        self.assertFalse(self._cache_path().exists())
+
+        probe = _Probe(supported=True)
+        result = self._call(probe, "/env-a/bin/python", both)
+        self.assertFalse(result["from_cache"])
+        self.assertTrue(result["supported"])
+        self.assertEqual(probe.calls, 1)
+        self.assertFalse(self._cache_path().exists())
 
 
 if __name__ == "__main__":
