@@ -336,6 +336,41 @@ def test_cuda_fallback_runs_its_copies_on_the_given_stream(runtime, monkeypatch)
     assert entered == [0x1234, None, 0x1234, None], "each copy must run inside the stream, and leave it after"
 
 
+def test_cuda_fallback_takes_handle_0_as_the_default_stream(runtime, monkeypatch):
+    """Handle 0 is the device's default stream; torch.cuda.ExternalStream(0) would be a pool stream instead."""
+    wrapper, _, _, _ = runtime
+    monkeypatch.setattr(sft_base, "_xpu_native_bridge_available", lambda: True)
+    entered = []
+
+    def external_stream(handle, device=None):
+        pytest.fail("torch.cuda.ExternalStream(0) is a pool stream, not the default stream")
+
+    class Scope:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            entered.append(self.stream)
+
+        def __exit__(self, *exc):
+            entered.append(None)
+
+    monkeypatch.setattr(torch.cuda, "ExternalStream", external_stream)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device=None: ("default", str(device)))
+    monkeypatch.setattr(torch.cuda, "stream", Scope)
+    expected = torch.full((2, 4), 7.0, dtype=torch.bfloat16)
+    wrapper.submit_forward = lambda hidden, *args, **kwargs: None
+    wrapper.sync_forward = lambda output_device=None: expected
+    cuda_input = SimpleNamespace(device=torch.device("cuda"), shape=(2, 4))
+
+    BaseSFTMoEWrapper.submit_forward_inference(
+        wrapper, cuda_input, torch.zeros(2, 2, dtype=torch.int64), torch.ones(2, 2), 0
+    )
+    assert BaseSFTMoEWrapper.sync_forward_inference(wrapper, 0) is expected
+    default = ("default", "cuda")
+    assert entered == [default, None, default, None], "both copies must run on the default stream"
+
+
 @pytest.mark.parametrize("capture_source", ["torch", "sglang"])
 @pytest.mark.parametrize("device_type", ["xpu", "cuda"])
 def test_fallback_is_rejected_under_capture(runtime, monkeypatch, device_type, capture_source):

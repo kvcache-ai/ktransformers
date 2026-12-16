@@ -367,11 +367,24 @@ def _xpu_queue_handle(device: torch.device, stream, caller: str) -> int:
     return int(stream)
 
 
+def _stream_for_handle(mod, device: torch.device, handle: int):
+    """The ``Stream`` of `mod` (``torch.cuda``, say) that a raw stream handle names.
+
+    Handle 0 is the device's default stream. It must not go through ``ExternalStream``: torch takes a null
+    pointer there as "no external stream" and hands out a stream from its pool instead, so the copies would
+    run on neither the caller's stream nor the default one.
+    """
+    if handle == 0 and getattr(mod, "default_stream", None) is not None:
+        return mod.default_stream(device)
+    return mod.ExternalStream(handle, device=device)
+
+
 def _foreign_stream_scope(device: torch.device, stream, caller: str):
     """Stream scope for another accelerator's stream given to an XPU-built extension (npu, say).
 
     Like cuda below: a ``Stream`` of the device's torch module is entered, a raw handle through its
-    ``ExternalStream`` where it has one; without that, a handle must be the current stream's.
+    ``ExternalStream`` where it has one (0 as its default stream); without that, a handle must be the
+    current stream's.
     """
     mod = getattr(torch, device.type, None)
     stream_cls = getattr(mod, "Stream", None)
@@ -380,7 +393,7 @@ def _foreign_stream_scope(device: torch.device, stream, caller: str):
         return mod.stream(stream)
     external = getattr(mod, "ExternalStream", None)
     if external is not None:
-        return mod.stream(external(int(stream), device=device))
+        return mod.stream(_stream_for_handle(mod, device, int(stream)))
     current = current_stream_handle(device)  # ValueError for a device type without a stream handle
     if int(stream) == current:
         return nullcontext()
@@ -400,7 +413,8 @@ def _fallback_stream_scope(device: torch.device, stream, caller: str):
     ran before its producer. So the named stream is made current for them:
 
     * ``cuda``: a ``torch.cuda.Stream`` of the tensors' device is entered, a raw ``cudaStream_t`` through
-      ``torch.cuda.ExternalStream`` (a no-op when it already is the current stream).
+      ``torch.cuda.ExternalStream`` (a no-op when it already is the current stream), and handle 0 as
+      ``torch.cuda.default_stream(device)``.
     * ``xpu``: see ``_xpu_stream_scope``; a handle that is not the current stream's is rejected.
     * another accelerator given to an XPU-built extension (``_foreign_stream_scope``): as for cuda,
       through that device's torch module.
@@ -414,7 +428,7 @@ def _fallback_stream_scope(device: torch.device, stream, caller: str):
         if isinstance(stream, torch.cuda.Stream):
             _reject_stream_of_another_device(device, stream, caller)
             return torch.cuda.stream(stream)
-        return torch.cuda.stream(torch.cuda.ExternalStream(int(stream), device=device))
+        return torch.cuda.stream(_stream_for_handle(torch.cuda, device, int(stream)))
     if device.type == "xpu":
         return _xpu_stream_scope(device, stream, caller)[0]
     if device.type != "cpu" and _xpu_native_bridge_available():

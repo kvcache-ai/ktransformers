@@ -494,6 +494,8 @@ def _install_fake_cuda(monkeypatch, events, capturing=False):
 
     class ExternalStream(Stream):
         def __init__(self, handle, device=None):
+            # torch takes a null pointer as "no external stream" and hands out a pool stream instead.
+            assert handle != 0, "torch.cuda.ExternalStream(0) is a pool stream, not the default stream"
             super().__init__(handle, device)
 
     current = {"handle": None}
@@ -516,6 +518,7 @@ def _install_fake_cuda(monkeypatch, events, capturing=False):
 
     monkeypatch.setattr(torch.cuda, "Stream", Stream)
     monkeypatch.setattr(torch.cuda, "ExternalStream", ExternalStream)
+    monkeypatch.setattr(torch.cuda, "default_stream", lambda device=None: Stream(("default", str(device)), device))
     monkeypatch.setattr(torch.cuda, "stream", stream)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", is_current_stream_capturing)
@@ -549,6 +552,28 @@ def test_reverse_backend_sync_path_runs_its_copies_on_the_given_cuda_stream(monk
     events.clear()
     assert wrapper.sync_forward(_FakeXpuTensor("cuda"), 0x1234) == "output"
     assert events == [("enter_stream", 0x1234), ("sync", 0), ("copy_output",), ("leave_stream",)]
+
+
+@pytest.mark.cpu
+def test_reverse_backend_sync_path_takes_handle_0_as_the_default_stream(monkeypatch):
+    """Handle 0 is the default stream (what current_stream_handle() gives outside any stream scope). Through
+    torch.cuda.ExternalStream it would be a pool stream, unordered with the caller's work."""
+    _require_deps()
+    _select_xpu_built_extension(monkeypatch)
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    events = []
+    _install_fake_cuda(monkeypatch, events)
+    wrapper = _make_recording_wrapper(monkeypatch, events)
+    default = ("default", "cuda")  # the tensors' device, as given
+
+    wrapper.submit_forward(_FakeXpuTensor("cuda"), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), 0)
+    assert events[0] == ("enter_stream", default) and events[-1] == ("leave_stream",), events
+    events.clear()
+    assert wrapper.sync_forward(_FakeXpuTensor("cuda"), 0) == "output"
+    assert events == [("enter_stream", default), ("sync", 0), ("copy_output",), ("leave_stream",)]
+    events.clear()
+    wrapper.forward_on_pinned_buffers(_FakeXpuTensor("cuda"), 0)
+    assert events[0] == ("enter_stream", default), events
 
 
 @pytest.mark.cpu
