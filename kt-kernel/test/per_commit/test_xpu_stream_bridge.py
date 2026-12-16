@@ -18,7 +18,8 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
 * a failed CPU task raised by ``kt_kernel.synchronize_device("xpu")``, and ``shutdown()`` waiting for the
   host functions already submitted, in both modes;
 * host functions that call back into the bridge, in a child process;
-* a CPUInfer that Python drops while its callbacks are still queued, in a child process;
+* a CPUInfer that Python drops while its callbacks are still queued, and the tasks they submit, in a
+  child process;
 * the GIL released while a stream call or a bridge getter blocks.
 
 Requires an XPU build of the extension (``CPUINFER_USE_XPU=1``) and an Intel GPU; skipped otherwise.
@@ -921,11 +922,18 @@ moe = ext.moe.AMXInt8_MOE(config)
 expert_map = torch.arange(experts, dtype=torch.int64)
 cpu_infer.submit(moe.load_weights_task(expert_map.data_ptr()))
 cpu_infer.sync()
-bsz = torch.tensor([1])
-ids = torch.zeros((1, 1), dtype=torch.int64)
-gate = torch.ones((1, 1), dtype=torch.float32)
-x = torch.randn((1, hidden), dtype=torch.bfloat16) / 10
-out = torch.full((1, hidden), float("nan"), dtype=torch.bfloat16)
+qlen = config.max_len  # a full batch: the first forward has to still be running when the second is queued
+bsz = torch.tensor([qlen])
+ids = torch.zeros((qlen, 1), dtype=torch.int64)
+gate = torch.ones((qlen, 1), dtype=torch.float32)
+x = torch.randn((qlen, hidden), dtype=torch.bfloat16) / 10
+outs = [torch.full((qlen, hidden), float("nan"), dtype=torch.bfloat16) for _ in range(2)]
+case = os.environ["KT_TEST_LIFETIME_CASE"]
+
+
+def forward(out):
+    return moe.forward_task(bsz.data_ptr(), 1, ids.data_ptr(), gate.data_ptr(), x.data_ptr(), out.data_ptr(), False)
+
 
 busy = torch.randn((8192, 8192), dtype=torch.bfloat16, device="xpu")
 stream = torch.xpu.Stream()
@@ -934,11 +942,14 @@ with torch.xpu.stream(stream):
     for _ in range(20):  # ~0.2 s of GPU work ahead of both callbacks
         torch.matmul(busy, busy)
     queue = int(stream.sycl_queue)
-    cpu_infer.submit_with_cuda_stream(
-        queue, moe.forward_task(bsz.data_ptr(), 1, ids.data_ptr(), gate.data_ptr(), x.data_ptr(), out.data_ptr(), False)
-    )
-    cpu_infer.sync_with_cuda_stream(queue, 0)
-del cpu_infer  # the last Python reference; both callbacks are still queued
+    if case == "submit_and_sync":
+        cpu_infer.submit_with_cuda_stream(queue, forward(outs[0]))
+        cpu_infer.sync_with_cuda_stream(queue, 0)
+        outs = outs[:1]
+    else:  # two submits and no sync: the second callback releases the CPUInfer while the first task runs
+        cpu_infer.submit_with_cuda_stream(queue, forward(outs[0]))
+        cpu_infer.submit_with_cuda_stream(queue, forward(outs[1]))
+del cpu_infer  # the last Python reference; the callbacks are still queued
 gc.collect()
 mark("released")
 torch.xpu.synchronize()
@@ -946,28 +957,24 @@ ext.check_xpu_stream_bridge()
 mark("synchronized")
 ext.shutdown_xpu_stream_bridge()
 mark("shut down")
-mark(json.dumps({"mode": ext.xpu_stream_bridge_mode(), "output_finite": bool(torch.isfinite(out.float()).all())}))
+mark(json.dumps({"mode": ext.xpu_stream_bridge_mode(), "outputs_finite": [bool(torch.isfinite(o.float()).all()) for o in outs]}))
 os._exit(0)
 """
 
 
-@pytest.mark.xpu
-@pytest.mark.parametrize("mode", ["l0", "host_task"])
-def test_cpuinfer_outlives_its_queued_stream_callbacks(bridge_env, mode):
-    """Python may drop its CPUInfer while a submit and a sync on it still wait behind GPU work. Both callbacks
-    dereference it, so it must be destroyed only after they ran: "Goodbye" after "released", and the forward's
-    output written. Run in a child process: with a destroyed CPUInfer the callbacks use freed memory."""
+def _run_lifetime_child(mode, case):
+    """Run _LIFETIME_CHILD; returns its stdout lines and its result."""
     if not hasattr(kt_kernel_ext.moe, "AMXInt8_MOE"):
         pytest.skip("kt_kernel_ext.moe.AMXInt8_MOE is not available in this build")
     env = {k: v for k, v in os.environ.items() if not k.startswith("KT_XPU_BRIDGE")}
-    env["KT_XPU_BRIDGE"] = mode
+    env.update(KT_XPU_BRIDGE=mode, KT_TEST_LIFETIME_CASE=case)
     env.update(_child_import_env())
     try:
         child = subprocess.run(
             [sys.executable, "-c", _LIFETIME_CHILD], env=env, capture_output=True, text=True, timeout=90
         )
     except subprocess.TimeoutExpired as e:
-        pytest.fail(f"[{mode}] the child hung after dropping its CPUInfer: {e.stdout!r}")
+        pytest.fail(f"[{mode}, {case}] the child hung after dropping its CPUInfer: {e.stdout!r}")
     lines = child.stdout.splitlines()
     assert child.returncode == 0, child.stdout + child.stderr
     result = json.loads(lines[-1])
@@ -976,11 +983,31 @@ def test_cpuinfer_outlives_its_queued_stream_callbacks(bridge_env, mode):
     assert len(goodbye) == 1, child.stdout
     assert goodbye[0] > lines.index(
         "released"
-    ), f"[{mode}] CPUInfer was destroyed with callbacks queued:\n{child.stdout}"
-    assert result["output_finite"], f"[{mode}] the forward never wrote its output"
+    ), f"[{mode}, {case}] CPUInfer was destroyed with callbacks queued:\n{child.stdout}"
     if mode == "l0":
         # The worker drops its item, and the CPUInfer with it, before shutdown() can join it.
         assert goodbye[0] < lines.index("shut down"), child.stdout
+    return lines, result
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_cpuinfer_outlives_its_queued_stream_callbacks(bridge_env, mode):
+    """Python may drop its CPUInfer while a submit and a sync on it still wait behind GPU work. Both callbacks
+    dereference it, so it must be destroyed only after they ran: "Goodbye" after "released", and the forward's
+    output written. Run in a child process: with a destroyed CPUInfer the callbacks use freed memory."""
+    _, result = _run_lifetime_child(mode, "submit_and_sync")
+    assert result["outputs_finite"] == [True], f"[{mode}] the forward never wrote its output"
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_cpuinfer_runs_its_queued_tasks_before_it_is_destroyed(bridge_env, mode):
+    """The last owner of a CPUInfer can be a bridge callback, here the second of two submits that nothing
+    synchronises (a drain with allow_n_pending > 0 is another). The first task is still running then, and
+    the task queue's destructor would drop the second one. Every task already submitted has to run."""
+    _, result = _run_lifetime_child(mode, "two_submits")
+    assert result["outputs_finite"] == [True, True], f"[{mode}] a submitted forward never ran: {result}"
 
 
 @pytest.mark.xpu

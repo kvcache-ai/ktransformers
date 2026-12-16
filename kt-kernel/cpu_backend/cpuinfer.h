@@ -12,6 +12,8 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -75,6 +77,18 @@ class CPUInfer {
 
   ~CPUInfer() {
     printf("CPUInfer[0x%lx]: Goodbye\n", (intptr_t)this);
+#if defined(KTRANSFORMERS_USE_XPU)
+    // The last owner can be a bridge callback: a submit nothing has synchronised yet, or a drain with
+    // allow_n_pending > 0 that leaves the deferred task queued. The task queue's destructor would drop the tasks
+    // still queued, so run everything already submitted first. Nobody is left to report a task's error to.
+    try {
+      task_queue_->sync(0);
+    } catch (const std::exception& e) {
+      fprintf(stderr, "CPUInfer[0x%lx]: a task failed while it was being destroyed: %s\n", (intptr_t)this, e.what());
+    } catch (...) {
+      fprintf(stderr, "CPUInfer[0x%lx]: a task failed while it was being destroyed\n", (intptr_t)this);
+    }
+#endif
     // Task queue first: its destructor joins the worker after the task it is running, which may use backend_.
     delete task_queue_;
     delete backend_;
