@@ -554,7 +554,7 @@ def test_stream_bridge_worker_thread_lifecycle(bridge_env, moe_under_test):
     _select_bridge(bridge_env, "l0")
     assert _settled_bridge_thread_count(0) == 0
     _run_ordering_check(moe, iterations=2, label="threads: l0")
-    assert _bridge_thread_count() == 1, "l0 mode must run exactly one worker thread per sycl::queue"
+    assert _settled_bridge_thread_count(1) == 1, "l0 mode must run exactly one worker thread per sycl::queue"
     _shutdown_bridge()
     assert _settled_bridge_thread_count(0) == 0, "shutdown_xpu_stream_bridge() did not join the worker thread"
 
@@ -580,7 +580,8 @@ def test_stream_bridge_l0_two_streams(bridge_env, moe_under_test):
                 assert _current_handle() == int(stream.sycl_queue)
                 _busy_gpu()
                 moe.stage_and_run(staging, *inputs)
-        assert _bridge_thread_count() == 2, "each sycl::queue in use must get its own l0 worker thread"
+        # A worker names itself when its thread starts, which can trail the launch that created it.
+        assert _settled_bridge_thread_count(2) == 2, "each sycl::queue in use must get its own l0 worker thread"
 
         torch.xpu.synchronize()
         for i, (staging, inputs) in enumerate(rounds):
@@ -776,7 +777,11 @@ def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
             with torch.xpu.graph(graph, stream=stream):
                 assert torch.xpu.current_stream().sycl_queue == stream.sycl_queue
                 moe.stage_and_run(staging, input_dev, expert_ids_dev, weights_dev)
-        except (RuntimeError, NotImplementedError) as e:  # torch's XPU graph may reject an op
+        except (RuntimeError, NotImplementedError) as e:
+            # Native recording (torch 2.14) refuses SYCL host tasks; that is the one known limitation.
+            # Anything else, including the bridge's own errors (also RuntimeError), is a failure.
+            if "not supported in native recording" not in str(e):
+                raise
             pytest.skip(f"torch.xpu.graph could not capture the stream-bridge sequence: {e!r}")
         assert _bridge_thread_count() == 0, "a recording queue must use host_task, not an l0 worker thread"
 
