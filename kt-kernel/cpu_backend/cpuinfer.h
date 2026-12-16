@@ -13,6 +13,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -37,7 +38,10 @@
 #include "task_queue.h"
 #include "worker_pool.h"
 
-class CPUInfer {
+// Python owns a CPUInfer through a std::shared_ptr (see ext_bindings.cpp), so that the stream callbacks the XPU
+// bridge queues can hold it: a callback may run long after Python dropped the object. When nothing owns it through
+// a shared_ptr (a C++ caller's own instance), weak_from_this() is empty and that caller keeps it alive.
+class CPUInfer : public std::enable_shared_from_this<CPUInfer> {
  public:
   CPUInfer(int thread_num) {
     printf("CPUInfer[0x%lx]: Hello\n", (intptr_t)this);
@@ -67,8 +71,9 @@ class CPUInfer {
 
   ~CPUInfer() {
     printf("CPUInfer[0x%lx]: Goodbye\n", (intptr_t)this);
-    delete backend_;
+    // Task queue first: its destructor joins the worker after the task it is running, which may use backend_.
     delete task_queue_;
+    delete backend_;
   }
 
   CPUInfer(const CPUInfer&) = delete;
@@ -89,7 +94,7 @@ class CPUInfer {
   }
 #ifndef KTRANSFORMERS_CPU_ONLY
   void submit_with_cuda_stream(intptr_t user_cuda_stream, std::pair<intptr_t, intptr_t> params) {
-#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) || \
+#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) ||                     \
     defined(KTRANSFORMERS_USE_MUSA) || defined(KTRANSFORMERS_USE_ROCM) || defined(KTRANSFORMERS_USE_MACA) || \
     defined(KTRANSFORMERS_USE_ASCEND_NPU)
     void (*func)(void*) = (void (*)(void*))params.first;
@@ -101,7 +106,8 @@ class CPUInfer {
     void (*func)(void*) = (void (*)(void*))params.first;
     void* args = (void*)params.second;
     *((CPUInfer**)args) = this;
-    kt::xpu::launch_host_func(reinterpret_cast<void*>(user_cuda_stream), func, args);
+    // The host function dereferences this; hold it until then.
+    kt::xpu::launch_host_func(reinterpret_cast<void*>(user_cuda_stream), func, args, weak_from_this().lock());
 #endif
   }
 #endif
@@ -122,14 +128,16 @@ class CPUInfer {
   }
 #ifndef KTRANSFORMERS_CPU_ONLY
   void sync_with_cuda_stream(intptr_t user_cuda_stream, size_t allow_n_pending = 0) {
-#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) || \
+#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) ||                     \
     defined(KTRANSFORMERS_USE_MUSA) || defined(KTRANSFORMERS_USE_ROCM) || defined(KTRANSFORMERS_USE_MACA) || \
     defined(KTRANSFORMERS_USE_ASCEND_NPU)
     SyncArgs* args = new SyncArgs{this, allow_n_pending};
     cudaLaunchHostFunc((cudaStream_t)user_cuda_stream, (cudaHostFn_t)&sync_, (void*)args);
 #elif defined(KTRANSFORMERS_USE_XPU)
-    kt::xpu::launch_sync(reinterpret_cast<void*>(user_cuda_stream),
-                         [this, allow_n_pending] { task_queue_->sync(allow_n_pending); });
+    // The drain dereferences this; hold it until then (recorded: as long as the graph).
+    kt::xpu::launch_sync(
+        reinterpret_cast<void*>(user_cuda_stream), [this, allow_n_pending] { task_queue_->sync(allow_n_pending); },
+        weak_from_this().lock());
 #endif
   }
 #endif

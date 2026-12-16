@@ -18,6 +18,7 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
 * a failed CPU task raised by ``kt_kernel.synchronize_device("xpu")``, and ``shutdown()`` waiting for the
   host functions already submitted, in both modes;
 * host functions that call back into the bridge, in a child process;
+* a CPUInfer that Python drops while its callbacks are still queued, in a child process;
 * the GIL released while a stream call blocks.
 
 Requires an XPU build of the extension (``CPUINFER_USE_XPU=1``) and an Intel GPU; skipped otherwise.
@@ -840,6 +841,104 @@ def test_shutdown_waits_for_submitted_host_functions(bridge_env, mode):
     assert state == "finished", f"[{mode}] shutdown() returned while a submitted host function was still running"
     assert error_at_return == "", error_at_return
     assert error_later == "", f"[{mode}] an error from before shutdown() surfaced after it: {error_later}"
+
+
+_LIFETIME_CHILD = """
+import ctypes, gc, json, os, sys
+import torch
+
+# Unbuffered C stdio: the extension prints "CPUInfer[...]: Goodbye" from its destructor, and that line has to
+# reach the pipe in order with the markers written below.
+libc = ctypes.CDLL(None)
+libc.setvbuf(ctypes.c_void_p.in_dll(libc, "stdout"), None, 2, 0)  # _IONBF
+
+sys.path[:0] = json.loads(os.environ["KT_TEST_CHILD_PATH"])
+if os.environ["KT_TEST_CHILD_BARE_EXT"] == "1":
+    import kt_kernel_ext as ext
+else:
+    import kt_kernel
+
+    ext = kt_kernel.kt_kernel_ext
+
+
+def mark(text):
+    os.write(1, (text + "\\n").encode())
+
+
+# The smallest AMX MoE the kernels accept: its forward task's host function dereferences the CPUInfer.
+experts, hidden, inter = 2, 256, 256
+cpu_infer = ext.CPUInfer(4)
+weights = [torch.randn(shape, dtype=torch.bfloat16) / 10 for shape in
+           ((experts, inter, hidden), (experts, inter, hidden), (experts, hidden, inter))]
+config = ext.moe.MOEConfig(experts, 1, hidden, inter, 0)
+config.max_len = 32
+config.gate_proj, config.up_proj, config.down_proj = (w.data_ptr() for w in weights)
+config.gate_scale = 0
+config.pool = cpu_infer.backend_
+moe = ext.moe.AMXInt8_MOE(config)
+expert_map = torch.arange(experts, dtype=torch.int64)
+cpu_infer.submit(moe.load_weights_task(expert_map.data_ptr()))
+cpu_infer.sync()
+bsz = torch.tensor([1])
+ids = torch.zeros((1, 1), dtype=torch.int64)
+gate = torch.ones((1, 1), dtype=torch.float32)
+x = torch.randn((1, hidden), dtype=torch.bfloat16) / 10
+out = torch.full((1, hidden), float("nan"), dtype=torch.bfloat16)
+
+busy = torch.randn((8192, 8192), dtype=torch.bfloat16, device="xpu")
+stream = torch.xpu.Stream()
+torch.xpu.synchronize()
+with torch.xpu.stream(stream):
+    for _ in range(20):  # ~0.2 s of GPU work ahead of both callbacks
+        torch.matmul(busy, busy)
+    queue = int(stream.sycl_queue)
+    cpu_infer.submit_with_cuda_stream(
+        queue, moe.forward_task(bsz.data_ptr(), 1, ids.data_ptr(), gate.data_ptr(), x.data_ptr(), out.data_ptr(), False)
+    )
+    cpu_infer.sync_with_cuda_stream(queue, 0)
+del cpu_infer  # the last Python reference; both callbacks are still queued
+gc.collect()
+mark("released")
+torch.xpu.synchronize()
+ext.check_xpu_stream_bridge()
+mark("synchronized")
+ext.shutdown_xpu_stream_bridge()
+mark("shut down")
+mark(json.dumps({"mode": ext.xpu_stream_bridge_mode(), "output_finite": bool(torch.isfinite(out.float()).all())}))
+os._exit(0)
+"""
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_cpuinfer_outlives_its_queued_stream_callbacks(bridge_env, mode):
+    """Python may drop its CPUInfer while a submit and a sync on it still wait behind GPU work. Both callbacks
+    dereference it, so it must be destroyed only after they ran: "Goodbye" after "released", and the forward's
+    output written. Run in a child process: with a destroyed CPUInfer the callbacks use freed memory."""
+    if not hasattr(kt_kernel_ext.moe, "AMXInt8_MOE"):
+        pytest.skip("kt_kernel_ext.moe.AMXInt8_MOE is not available in this build")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("KT_XPU_BRIDGE")}
+    env["KT_XPU_BRIDGE"] = mode
+    env.update(_child_import_env())
+    try:
+        child = subprocess.run(
+            [sys.executable, "-c", _LIFETIME_CHILD], env=env, capture_output=True, text=True, timeout=90
+        )
+    except subprocess.TimeoutExpired as e:
+        pytest.fail(f"[{mode}] the child hung after dropping its CPUInfer: {e.stdout!r}")
+    lines = child.stdout.splitlines()
+    assert child.returncode == 0, child.stdout + child.stderr
+    result = json.loads(lines[-1])
+    assert result["mode"] == mode
+    goodbye = [i for i, line in enumerate(lines) if "Goodbye" in line]
+    assert len(goodbye) == 1, child.stdout
+    assert goodbye[0] > lines.index(
+        "released"
+    ), f"[{mode}] CPUInfer was destroyed with callbacks queued:\n{child.stdout}"
+    assert result["output_finite"], f"[{mode}] the forward never wrote its output"
+    if mode == "l0":
+        # The worker drops its item, and the CPUInfer with it, before shutdown() can join it.
+        assert goodbye[0] < lines.index("shut down"), child.stdout
 
 
 @pytest.mark.xpu

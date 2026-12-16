@@ -254,8 +254,8 @@ class Worker {
   // leaked on purpose instead (see ExitGuard).
   ~Worker() = default;
 
-  void launch_host_func(HostFn fn, void* arg);
-  void launch_sync(std::function<void()> drain);
+  void launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive);
+  void launch_sync(std::function<void()> drain, std::shared_ptr<void> keep_alive);
   // Block until the worker has run everything queued so far. Used when a queue switches to the
   // host_task path (graph recording): host tasks bypass this FIFO, so without draining it first a
   // recorded drain could overtake an l0 item still waiting on the GPU.
@@ -275,6 +275,7 @@ class Worker {
     std::optional<sycl::event> gpu_ready;  // complete once everything enqueued before this item is done
     HostFn fn = nullptr;
     void* arg = nullptr;
+    std::shared_ptr<void> keep_alive;    // owner of fn's / drain's state; dropped with the item, after it ran
     std::function<void()> drain;         // sync
     ze_event_handle_t signal = nullptr;  // sync: signalled after drain(); the queue waits on it
     // fence: carries no work, just reports that the worker has reached this point in the FIFO.
@@ -422,7 +423,7 @@ void Worker::push(Item item) {
   cv_.notify_one();
 }
 
-void Worker::launch_host_func(HostFn fn, void* arg) {
+void Worker::launch_host_func(HostFn fn, void* arg, std::shared_ptr<void> keep_alive) {
   std::lock_guard<std::mutex> lock(submit_mu_);
   throw_if_dead();
   Item item;
@@ -433,10 +434,11 @@ void Worker::launch_host_func(HostFn fn, void* arg) {
   }
   item.fn = fn;
   item.arg = arg;
+  item.keep_alive = std::move(keep_alive);
   push(std::move(item));
 }
 
-void Worker::launch_sync(std::function<void()> drain) {
+void Worker::launch_sync(std::function<void()> drain, std::shared_ptr<void> keep_alive) {
   std::lock_guard<std::mutex> lock(submit_mu_);
   throw_if_dead();
   Slot& slot = slots_[next_slot_];
@@ -468,6 +470,7 @@ void Worker::launch_sync(std::function<void()> drain) {
     rethrow_sycl("make_event / ext_oneapi_submit_barrier", e);
   }
   item.drain = std::move(drain);
+  item.keep_alive = std::move(keep_alive);
   item.signal = slot.ze_event;
   try {
     push(std::move(item));
@@ -720,27 +723,28 @@ ExitGuard g_exit_guard;
 
 }  // namespace
 
-void launch_host_func(void* queue, void (*fn)(void*), void* arg) {
+void launch_host_func(void* queue, void (*fn)(void*), void* arg, std::shared_ptr<void> keep_alive) {
   reject_reentry("launch_host_func()");
   if (fn == nullptr) throw std::invalid_argument(std::string(kErrPrefix) + "fn must not be null");
   Route r = route(queue);
   if (r.worker) {
-    r.worker->launch_host_func(fn, arg);
+    r.worker->launch_host_func(fn, arg, std::move(keep_alive));
   } else {
     if (r.fence_worker) r.fence_worker->drain_fifo();
-    submit_host_task(r, [fn, arg] { fn(arg); }, "host function");
+    // keep_alive lives as long as the host task, which for a recorded one is as long as the graph.
+    submit_host_task(r, [fn, arg, keep_alive = std::move(keep_alive)] { fn(arg); }, "host function");
   }
 }
 
-void launch_sync(void* queue, std::function<void()> drain) {
+void launch_sync(void* queue, std::function<void()> drain, std::shared_ptr<void> keep_alive) {
   reject_reentry("launch_sync()");
   if (!drain) throw std::invalid_argument(std::string(kErrPrefix) + "drain must not be empty");
   Route r = route(queue);
   if (r.worker) {
-    r.worker->launch_sync(std::move(drain));
+    r.worker->launch_sync(std::move(drain), std::move(keep_alive));
   } else {
     if (r.fence_worker) r.fence_worker->drain_fifo();
-    submit_host_task(r, std::move(drain), "drain()");
+    submit_host_task(r, [drain = std::move(drain), keep_alive = std::move(keep_alive)] { drain(); }, "drain()");
   }
 }
 

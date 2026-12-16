@@ -785,7 +785,8 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def_readwrite("subpool_numa_map", &WorkerPoolConfig::subpool_numa_map)
       .def_readwrite("subpool_thread_count", &WorkerPoolConfig::subpool_thread_count);
 
-  py::class_<CPUInfer>(m, "CPUInfer")
+  // shared_ptr holder: the XPU stream callbacks keep the instance alive (see cpuinfer.h).
+  py::class_<CPUInfer, std::shared_ptr<CPUInfer>>(m, "CPUInfer")
       .def(py::init<int>())
       .def(py::init<WorkerPoolConfig>())
       .def("submit", &CPUInfer::submit)

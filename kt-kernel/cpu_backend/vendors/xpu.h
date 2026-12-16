@@ -17,6 +17,7 @@
 // ============================================================================
 
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -24,12 +25,14 @@ namespace kt::xpu {
 
 // queue is a sycl::queue* (torch.xpu.Stream.sycl_queue). cudaLaunchHostFunc semantics: fn(arg) runs after all
 // work already enqueued on the queue; work enqueued afterwards does not wait for it (l0 mode) / waits for it
-// (host_task mode) — callers must not rely on either.
-void launch_host_func(void* queue, void (*fn)(void*), void* arg);
+// (host_task mode) — callers must not rely on either. keep_alive, if set, is released only once fn has run (for a
+// host task recorded into a graph: once the graph is destroyed): pass the owner of whatever fn(arg) uses.
+void launch_host_func(void* queue, void (*fn)(void*), void* arg, std::shared_ptr<void> keep_alive = nullptr);
 
 // Blocks the queue until drain() returns. drain runs after all previously enqueued work on the queue and after
-// every earlier launch_host_func on the same queue.
-void launch_sync(void* queue, std::function<void()> drain);
+// every earlier launch_host_func on the same queue. keep_alive is held like launch_host_func's, until drain has run.
+// (Passing it here rather than capturing it in drain keeps a small drain inside std::function: no heap allocation.)
+void launch_sync(void* queue, std::function<void()> drain, std::shared_ptr<void> keep_alive = nullptr);
 
 const char* bridge_mode();     // configured default: "l0" or "host_task" (recording queues always use host_task)
 unsigned int bridge_events();  // configured Level Zero event ring size per queue (l0 mode)
