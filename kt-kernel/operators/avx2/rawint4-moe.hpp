@@ -11,10 +11,6 @@
 #define CPUINFER_OPERATOR_AVX2_RAW_INT4_MOE_H
 
 #include <algorithm>
-#include <memory>
-#include <new>
-#include <type_traits>
-#include <vector>
 
 #include "avx2_bf16_gemm.hpp"
 #include "avx2_bf16_utils.hpp"
@@ -65,23 +61,35 @@ struct GemmKernelAVX2RawInt4 {
   static std::pair<int, int> split_range_n(int n, int ith, int nth) { return split_range(n, ith, nth); }
 
   struct BufferA {
-    ggml_bf16_t* data = nullptr;
+    float* data = nullptr;
     size_t max_m = 0;
     size_t k = 0;
 
     BufferA() = default;
-    BufferA(size_t m, size_t k_, int, void* ptr) : data((ggml_bf16_t*)ptr), max_m(m), k(k_) {}
+    BufferA(size_t m, size_t k_, int, void* ptr) : data((float*)ptr), max_m(m), k(k_) {}
 
-    static size_t required_size(size_t m, size_t k, int) { return m * k * sizeof(ggml_bf16_t); }
+    static size_t required_size(size_t m, size_t k, int) { return m * k * sizeof(float); }
 
-    void set_data(void* ptr) { data = (ggml_bf16_t*)ptr; }
+    void set_data(void* ptr) { data = (float*)ptr; }
 
     void from_mat(int m, const ggml_bf16_t* src, int ith, int nth) {
-      if (ith == 0 && nth == 1) {
-        std::memcpy(data, src, (size_t)m * k * sizeof(ggml_bf16_t));
-      } else {
-        auto [m_start, m_end] = split_range(m, ith, nth);
-        std::memcpy(data + m_start * k, src + m_start * k, (size_t)(m_end - m_start) * k * sizeof(ggml_bf16_t));
+      int m_start = 0;
+      int m_end = m;
+      if (!(ith == 0 && nth == 1)) {
+        auto [s, e] = split_range(m, ith, nth);
+        m_start = s;
+        m_end = e;
+      }
+      for (int mi = m_start; mi < m_end; mi++) {
+        const ggml_bf16_t* src_row = src + (size_t)mi * k;
+        float* dst_row = data + (size_t)mi * k;
+        size_t ki = 0;
+        for (; ki + 8 <= k; ki += 8) {
+          _mm256_storeu_ps(dst_row + ki, load_bf16_to_fp32(src_row + ki));
+        }
+        for (; ki < k; ki++) {
+          dst_row[ki] = GGML_BF16_TO_FP32(src_row[ki]);
+        }
       }
     }
   };
@@ -165,13 +173,10 @@ struct GemmKernelAVX2RawInt4 {
   };
 };
 
-static inline __m256 rawint4_load_a(const ggml_bf16_t* a) { return load_bf16_to_fp32(a); }
-static inline __m256 rawint4_load_a(const float* a) { return _mm256_loadu_ps(a); }
-
-template <int NR, bool Group32, typename A>
-static inline void rawint4_gemm_rows(const A* a, size_t a_stride, const uint8_t* b_row, const float* b_scales,
+template <int NR, bool Group32>
+static inline void rawint4_gemm_rows(const float* a, size_t a_stride, const uint8_t* b_row, const float* b_scales,
                                      int group_size, int group_count, float* c, int n) {
-  const A* a_rows[NR];
+  const float* a_rows[NR];
   __m256 total[NR];
   float scalar_tail[NR] = {};
   for (int r = 0; r < NR; r++) {
@@ -187,11 +192,11 @@ static inline void rawint4_gemm_rows(const A* a, size_t a_stride, const uint8_t*
       __m256 w0, w1, w2, w3;
       rawint4_decode_32(b_row + k_base / 2, w0, w1, w2, w3);
       for (int r = 0; r < NR; r++) {
-        const A* row = a_rows[r] + k_base;
-        const __m256 p0 = _mm256_mul_ps(rawint4_load_a(row), w0);
-        const __m256 p1 = _mm256_mul_ps(rawint4_load_a(row + 8), w1);
-        const __m256 p2 = _mm256_mul_ps(rawint4_load_a(row + 16), w2);
-        const __m256 p3 = _mm256_mul_ps(rawint4_load_a(row + 24), w3);
+        const float* row = a_rows[r] + k_base;
+        const __m256 p0 = _mm256_mul_ps(_mm256_loadu_ps(row), w0);
+        const __m256 p1 = _mm256_mul_ps(_mm256_loadu_ps(row + 8), w1);
+        const __m256 p2 = _mm256_mul_ps(_mm256_loadu_ps(row + 16), w2);
+        const __m256 p3 = _mm256_mul_ps(_mm256_loadu_ps(row + 24), w3);
         group_acc[r] = _mm256_add_ps(_mm256_add_ps(p0, p2), _mm256_add_ps(p1, p3));
       }
     } else {
@@ -201,11 +206,11 @@ static inline void rawint4_gemm_rows(const A* a, size_t a_stride, const uint8_t*
         __m256 w0, w1, w2, w3;
         rawint4_decode_32(b_row + (k_base + ki) / 2, w0, w1, w2, w3);
         for (int r = 0; r < NR; r++) {
-          const A* row = a_rows[r] + k_base + ki;
-          acc[r][0] = _mm256_fmadd_ps(rawint4_load_a(row), w0, acc[r][0]);
-          acc[r][1] = _mm256_fmadd_ps(rawint4_load_a(row + 8), w1, acc[r][1]);
-          acc[r][2] = _mm256_fmadd_ps(rawint4_load_a(row + 16), w2, acc[r][2]);
-          acc[r][3] = _mm256_fmadd_ps(rawint4_load_a(row + 24), w3, acc[r][3]);
+          const float* row = a_rows[r] + k_base + ki;
+          acc[r][0] = _mm256_fmadd_ps(_mm256_loadu_ps(row), w0, acc[r][0]);
+          acc[r][1] = _mm256_fmadd_ps(_mm256_loadu_ps(row + 8), w1, acc[r][1]);
+          acc[r][2] = _mm256_fmadd_ps(_mm256_loadu_ps(row + 16), w2, acc[r][2]);
+          acc[r][3] = _mm256_fmadd_ps(_mm256_loadu_ps(row + 24), w3, acc[r][3]);
         }
       }
       for (int r = 0; r < NR; r++) {
@@ -216,7 +221,7 @@ static inline void rawint4_gemm_rows(const A* a, size_t a_stride, const uint8_t*
         std::memcpy(&packed, b_row + (k_base + ki) / 2, sizeof(packed));
         const __m256 w = rawint4_dequant_8x4bit_unscaled(packed);
         for (int r = 0; r < NR; r++) {
-          group_acc[r] = _mm256_fmadd_ps(rawint4_load_a(a_rows[r] + k_base + ki), w, group_acc[r]);
+          group_acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(a_rows[r] + k_base + ki), w, group_acc[r]);
         }
       }
       for (; ki < group_size; ki++) {
@@ -224,13 +229,7 @@ static inline void rawint4_gemm_rows(const A* a, size_t a_stride, const uint8_t*
         const uint8_t packed = b_row[col / 2];
         const int nibble = (col & 1) ? (packed >> 4) : (packed & 0x0f);
         for (int r = 0; r < NR; r++) {
-          float value;
-          if constexpr (std::is_same_v<A, float>) {
-            value = a_rows[r][col];
-          } else {
-            value = GGML_BF16_TO_FP32(a_rows[r][col]);
-          }
-          scalar_tail[r] += value * (float)(nibble - 8) * b_scales[g];
+          scalar_tail[r] += a_rows[r][col] * (float)(nibble - 8) * b_scales[g];
         }
       }
     }
@@ -244,8 +243,8 @@ static inline void rawint4_gemm_rows(const A* a, size_t a_stride, const uint8_t*
   }
 }
 
-template <bool Group32, typename A>
-static inline void rawint4_gemm_columns(int m, int n, int k, const A* a, size_t a_stride,
+template <bool Group32>
+static inline void rawint4_gemm_columns(int m, int n, int k, const float* a, size_t a_stride,
                                         const GemmKernelAVX2RawInt4::BufferB& b, float* c, int n_start, int n_end) {
   const size_t row_bytes = (size_t)k / 2;
   for (int ni = n_start; ni < n_end; ni++) {
@@ -263,7 +262,7 @@ static inline void rawint4_gemm_columns(int m, int n, int k, const A* a, size_t 
                                     b.k_group_count, c + (size_t)mi * n + ni, n);
     }
     if (mi == m) continue;
-    const A* a_tail = a + (size_t)mi * a_stride;
+    const float* a_tail = a + (size_t)mi * a_stride;
     float* c_tail = c + (size_t)mi * n + ni;
     switch (m - mi) {
       case 3:
@@ -292,51 +291,10 @@ static inline void gemm_rawint4(int m, int n, int k, GemmKernelAVX2RawInt4::Buff
     return;
   }
 
-  const auto compute = [&](const auto* rows, size_t stride, int rows_count, float* out) {
-    if (b.k_group_size == 32) {
-      rawint4_gemm_columns<true>(rows_count, n, k, rows, stride, b, out, n_start, n_end);
-    } else {
-      rawint4_gemm_columns<false>(rows_count, n, k, rows, stride, b, out, n_start, n_end);
-    }
-  };
-
-  constexpr size_t max_scratch_elements = 4 << 20;
-  constexpr size_t max_cached_elements = (1 << 20) / sizeof(float);  // 1 MiB retained per worker.
-  const uint64_t elements = (uint64_t)m * k;
-  // Keep non-final batches aligned to 4 rows so the 4x1 register kernel stays hot.
-  const int rows_per_pack = elements <= max_cached_elements ? m : static_cast<int>(max_cached_elements / k / 4) * 4;
-  if (m <= 1 || elements > max_scratch_elements || rows_per_pack == 0) {
-    compute(a.data, a.k, m, c.data);
-    return;
-  }
-
-  const size_t packed_elements = (size_t)rows_per_pack * k;
-  static thread_local std::unique_ptr<float[]> cached;
-  static thread_local size_t cached_elements = 0;
-  if (cached_elements < packed_elements) {
-    std::unique_ptr<float[]> next(new (std::nothrow) float[packed_elements]);
-    if (!next) {
-      compute(a.data, a.k, m, c.data);
-      return;
-    }
-    cached = std::move(next);
-    cached_elements = packed_elements;
-  }
-
-  float* converted = cached.get();
-  for (int start = 0; start < m;) {
-    const int rows_count = std::min(rows_per_pack, m - start);
-    for (int mi = 0; mi < rows_count; mi++) {
-      const ggml_bf16_t* src = a.data + (size_t)(start + mi) * a.k;
-      float* dst = converted + (size_t)mi * k;
-      int ki = 0;
-      for (; ki + 8 <= k; ki += 8) {
-        _mm256_storeu_ps(dst + ki, load_bf16_to_fp32(src + ki));
-      }
-      for (; ki < k; ki++) dst[ki] = GGML_BF16_TO_FP32(src[ki]);
-    }
-    compute(converted, k, rows_count, c.data + (size_t)start * n);
-    start += rows_count;
+  if (b.k_group_size == 32) {
+    rawint4_gemm_columns<true>(m, n, k, a.data, a.k, b, c.data, n_start, n_end);
+  } else {
+    rawint4_gemm_columns<false>(m, n, k, a.data, a.k, b, c.data, n_start, n_end);
   }
 }
 
