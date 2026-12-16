@@ -39,11 +39,13 @@
 //     worker (no cross-queue deadlock). Host tasks bypass that FIFO, so when a
 //     queue switches to the host_task path (it started recording) its worker's
 //     FIFO is drained first -- otherwise a recorded drain could overtake an l0
-//     item still waiting on the GPU. Once a host task has been recorded, every
-//     queue of that device (and context) stays on the host_task path, since a
-//     graph can be replayed on any of them (torch records on a side stream): a
-//     replayed drain could otherwise overtake an l0 item submitted between
-//     capture and replay. The device's workers are closed and drained once then.
+//     item still waiting on the GPU. Once a host task has been recorded, in
+//     either mode, every queue of that device (and context) stays on the
+//     host_task path, since a graph can be replayed on any of them (torch
+//     records on a side stream): a replayed drain could otherwise overtake an l0
+//     item submitted between capture and replay. That holds across shutdown(),
+//     so a graph recorded in host_task mode still pins the device after a
+//     restart in l0 mode. The device's workers are closed and drained once then.
 //     A runtime that refuses recorded host tasks never gets there.
 //   * Queues that are recording (torch.xpu.XPUGraph capture) and queues whose
 //     backend is not Level Zero always use host_task, whatever KT_XPU_BRIDGE
@@ -271,9 +273,9 @@ struct Registry {
   uint64_t generation = 0;  // bumped by shutdown(); a host-task launch routed before it is refused
   ErrorSlot error;
   HostTasks host_tasks;
-  // l0 mode: the devices (with their context) a host task was recorded on; their queues stay on the host_task path
-  // (see the file comment and pin_device_locked()). Kept across shutdown(): a graph recorded before it can still be
-  // replayed.
+  // The devices (with their context) a host task was recorded on, in either mode; in l0 mode their queues stay on the
+  // host_task path (see the file comment and pin_device_locked()). Kept across shutdown(): a graph recorded before it
+  // can still be replayed, also after a restart in another mode.
   std::vector<std::pair<sycl::context, sycl::device>> recorded_devices;
 };
 
@@ -696,7 +698,7 @@ struct Route {
   std::vector<std::shared_ptr<Worker>> fence_workers;
   uint64_t generation = 0;  // registry generation the route was taken in
   bool track = false;       // host_task path outside graph recording: shutdown() waits for the task
-  bool pin = false;         // l0 mode, recording: a host task submitted now pins the device (pin_device_locked())
+  bool pin = false;         // recording: a host task submitted now pins the device (pin_device_locked())
 };
 
 bool device_recorded_locked(const Registry& reg, const sycl::context& ctx, const sycl::device& dev) {
@@ -706,8 +708,8 @@ bool device_recorded_locked(const Registry& reg, const sycl::context& ctx, const
   return false;
 }
 
-// A host task was just recorded on q in l0 mode. A graph can be replayed on any queue of q's device, after l0 items
-// submitted between capture and replay, and a replayed drain would not wait for the worker to run them. So the
+// A host task was just recorded on q, in either mode. A graph can be replayed on any queue of q's device, after l0
+// items submitted between capture and replay, and a replayed drain would not wait for the worker to run them. So the
 // device's queues take the host_task path from now on, in order with the replays. Returns the device's workers,
 // closed, for the caller to drain outside reg.mu: before its launch returns, so before the capture can end.
 std::vector<std::shared_ptr<Worker>> pin_device_locked(Registry& reg, sycl::queue* q) {
@@ -764,7 +766,9 @@ Route route(void* queue) {
     auto it = reg.workers.find(r.q);
     if (it != reg.workers.end()) r.fence_workers.push_back(it->second);
     r.track = !may_be_recording(r.q);
-    r.pin = cfg.mode == Mode::kL0 && !r.track;
+    // In either mode: shutdown() forgets the mode but not the graph, so a restart in l0 mode must still find the
+    // device pinned.
+    r.pin = !r.track;
   }
   return r;
 }

@@ -13,7 +13,8 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
 * asynchrony -- a bridge that ran the CPU task inline would satisfy every correctness check here;
 * exactly one worker thread per ``sycl::queue`` in ``l0`` mode, none in ``host_task`` mode and none
   under XPUGraph capture, and none left behind by ``shutdown_xpu_stream_bridge()``;
-* XPU graph capture / replay, eager rounds between replays, and the l0 path kept after a refused capture;
+* XPU graph capture / replay in either mode, then eager rounds between replays after a restart in l0 mode, and
+  the l0 path kept after a refused capture;
 * ``kt_kernel.current_stream_handle("xpu")`` against real ``torch.xpu`` streams;
 * a failed CPU task raised by ``kt_kernel.synchronize_device("xpu")``, and ``shutdown()`` waiting for the
   host functions already submitted, in both modes;
@@ -1436,9 +1437,12 @@ def test_host_function_cannot_reenter_the_bridge(mode):
 
 
 @pytest.mark.xpu
-def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
+@pytest.mark.parametrize("capture_mode", ["l0", "host_task"])
+def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test, capture_mode):
+    # l0: recording queues must switch to host_task on their own. host_task: the bridge is restarted in l0 mode after
+    # the capture, and a host task recorded before the restart must still keep the device off the l0 path.
     moe = moe_under_test
-    _select_bridge(bridge_env, "l0")  # recording queues must switch to host_task on their own
+    _select_bridge(bridge_env, "l0")
 
     input_dev, expert_ids_dev, weights_dev = _fresh_inputs()
     staging = _Staging()
@@ -1457,8 +1461,7 @@ def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
         # Drop the l0 worker the eager round created for this queue. Everything below must then run
         # without one: a recording queue uses host_task whatever KT_XPU_BRIDGE says, and a
         # misdetection would otherwise only show up as a hang.
-        _shutdown_bridge()
-        assert _bridge_mode() == "l0"
+        _select_bridge(bridge_env, capture_mode)
         assert _settled_bridge_thread_count(0) == 0
 
     # Capture and replay outside inference mode. torch creates its generator's graph state at the first
@@ -1475,6 +1478,7 @@ def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
             # Anything else, including the bridge's own errors (also RuntimeError), is a failure.
             if "not supported in native recording" not in str(e):
                 raise
+            _select_bridge(bridge_env, "l0")
             # Nothing was recorded, so the device must still take the l0 path: an eager round on another of its
             # queues starts a worker thread. (After a recorded host task it would not, see below.)
             staging.poison()
@@ -1489,6 +1493,8 @@ def test_stream_bridge_xpu_graph_replay(bridge_env, moe_under_test):
             assert _settled_bridge_thread_count(1) == 1, "a refused capture took the device off the l0 path"
             pytest.skip(f"torch.xpu.graph could not capture the stream-bridge sequence: {e!r}")
         assert _bridge_thread_count() == 0, "a recording queue must use host_task, not an l0 worker thread"
+        # Restart in l0 mode: shutdown() forgets the mode but not the recorded host task, so the device stays pinned.
+        _select_bridge(bridge_env, "l0")
 
         for replay in range(3):
             new_input, new_expert_ids, new_weights = _fresh_inputs()
