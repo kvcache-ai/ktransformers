@@ -51,8 +51,11 @@
 //     CPU task) cannot propagate through the stream. They are printed to stderr,
 //     the GPU-side event is still signalled (otherwise the queue would wait
 //     forever), and the first one is rethrown as std::runtime_error by the next
-//     launch_* call (on any queue). shutdown() drops it, so a restart does not
-//     fail with a stale message from before.
+//     launch_* call (on any queue) or by check_error(). A device synchronisation
+//     therefore returns normally after a failed CPU task: callers check_error()
+//     after it, before they use the output (kt_kernel.synchronize_device() does).
+//     shutdown() drops the error, so a restart does not fail with a stale message
+//     from before.
 //
 // Environment:
 //   KT_XPU_BRIDGE         l0 (default) | host_task. Anything else raises
@@ -63,7 +66,11 @@
 // modes in-process.
 //
 // Lifetime: shutdown() excludes in-flight launch_* calls on the queue it tears down (submit_mu_)
-// and makes later ones fail with "worker is shutting down" rather than touch freed events.
+// and makes later ones fail with "worker is shutting down" rather than touch freed events. In
+// host_task mode it waits for the host tasks already submitted outside graph recording, which may
+// still use the caller's state, before it drops the parked error; a launch that raced it fails the
+// same way. (Host tasks recorded into a graph run on replay: the graph's owner must have finished
+// replaying it.)
 // shutdown() (bound as kt_kernel_ext.shutdown_xpu_stream_bridge and
 // registered with atexit by the Python side) joins the workers and releases the
 // Level Zero objects. The static destructor only joins threads and leaks the
@@ -74,6 +81,7 @@
 #include <level_zero/ze_api.h>
 #include <pthread.h>
 
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
@@ -187,11 +195,22 @@ struct ErrorSlot {
   std::string message;
 };
 
+// host_task mode: host tasks submitted outside graph recording that have not finished yet.
+// shutdown() waits for them: they may still use the caller's state (fn's argument, the buffers a
+// drain reads) or park an error.
+struct HostTasks {
+  std::mutex mu;
+  std::condition_variable cv;
+  uint64_t in_flight = 0;
+};
+
 struct Registry {
-  std::mutex mu;  // guards config and workers; held for the whole of shutdown()
+  std::mutex mu;  // guards config, workers and generation; held for the whole of shutdown()
   std::optional<Config> config;
   std::unordered_map<sycl::queue*, std::shared_ptr<Worker>> workers;
+  uint64_t generation = 0;  // bumped by shutdown(); a host-task launch routed before it is refused
   ErrorSlot error;
+  HostTasks host_tasks;
 };
 
 // Never deleted: Level Zero / SYCL objects must not be released during static
@@ -586,7 +605,19 @@ struct Route {
   std::shared_ptr<Worker> worker;  // non-null => l0 path
   // host_task path, but this queue still has a live l0 worker whose FIFO must be drained first.
   std::shared_ptr<Worker> fence_worker;
+  uint64_t generation = 0;  // registry generation the route was taken in
+  bool track = false;       // host_task path outside graph recording: shutdown() waits for the task
 };
+
+// True unless the queue is known not to be recording. A recorded host task runs on graph replay,
+// maybe never, so shutdown() must not wait for it.
+bool may_be_recording(sycl::queue* q) {
+  try {
+    return q->ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording;
+  } catch (...) {
+    return true;
+  }
+}
 
 // Surfaces a pending error, resolves the configuration and decides the mode for this call.
 Route route(void* queue) {
@@ -596,6 +627,7 @@ Route route(void* queue) {
   r.q = static_cast<sycl::queue*>(queue);
   Registry& reg = registry();
   std::lock_guard<std::mutex> lock(reg.mu);
+  r.generation = reg.generation;
   const Config& cfg = config_locked(reg);
   if (!use_host_task(cfg, r.q)) {
     r.worker = worker_locked(reg, r.q, cfg);
@@ -604,28 +636,67 @@ Route route(void* queue) {
     // their order relative to the host task we are about to submit.
     auto it = reg.workers.find(r.q);
     if (it != reg.workers.end()) r.fence_worker = it->second;
+    r.track = !may_be_recording(r.q);
   }
   return r;
+}
+
+void host_task_finished() {
+  HostTasks& ht = registry().host_tasks;
+  std::lock_guard<std::mutex> lock(ht.mu);
+  if (--ht.in_flight == 0) ht.cv.notify_all();
 }
 
 // host_task mode: cudaLaunchHostFunc semantics straight from the SYCL runtime.
 // Errors are parked like in l0 mode; the SYCL runtime would otherwise swallow
 // them (torch's queues have no async handler).
 template <typename Body>
-void submit_host_task(sycl::queue* q, Body body, const char* what) {
+void submit_host_task(const Route& r, Body body, const char* what) {
+  Registry& reg = registry();
+  // Under reg.mu, so that a concurrent shutdown() either waits for this host task or ran entirely
+  // before it; in that case the launch fails, as an l0 launch that raced shutdown() does. Host task
+  // bodies never take reg.mu (see reject_reentry()), so shutdown() can wait for them holding it.
+  std::lock_guard<std::mutex> lock(reg.mu);
+  if (reg.generation != r.generation) {
+    throw std::runtime_error(std::string(kErrPrefix) + "bridge is shutting down (shutdown() raced with launch_*)");
+  }
+  const bool track = r.track;
+  if (track) {
+    std::lock_guard<std::mutex> ht_lock(reg.host_tasks.mu);
+    ++reg.host_tasks.in_flight;
+  }
   try {
-    q->submit([&](sycl::handler& h) {
-      h.host_task([body = std::move(body), what]() mutable {
-        HostFunctionScope scope;
-        try {
-          body();
-        } catch (...) {
-          record_error(std::string(what) + " threw: " + describe(std::current_exception()));
+    r.q->submit([&](sycl::handler& h) {
+      h.host_task([body = std::move(body), what, track]() mutable {
+        {
+          HostFunctionScope scope;
+          try {
+            body();
+          } catch (...) {
+            record_error(std::string(what) + " threw: " + describe(std::current_exception()));
+          }
         }
+        if (track) host_task_finished();
       });
     });
   } catch (const sycl::exception& e) {
+    if (track) host_task_finished();
     rethrow_sycl("submitting a host_task", e);
+  }
+}
+
+// shutdown(), holding reg.mu: wait for the tracked host tasks, saying so if that takes a while (they
+// run once the GPU work queued before them has finished).
+void wait_for_host_tasks(Registry& reg) {
+  std::unique_lock<std::mutex> lock(reg.host_tasks.mu);
+  bool told = false;
+  while (
+      !reg.host_tasks.cv.wait_for(lock, std::chrono::seconds(10), [&reg] { return reg.host_tasks.in_flight == 0; })) {
+    if (!told) {
+      log_error("shutdown() is waiting for " + std::to_string(reg.host_tasks.in_flight) +
+                " host task(s) still queued behind GPU work");
+      told = true;
+    }
   }
 }
 
@@ -657,7 +728,7 @@ void launch_host_func(void* queue, void (*fn)(void*), void* arg) {
     r.worker->launch_host_func(fn, arg);
   } else {
     if (r.fence_worker) r.fence_worker->drain_fifo();
-    submit_host_task(r.q, [fn, arg] { fn(arg); }, "host function");
+    submit_host_task(r, [fn, arg] { fn(arg); }, "host function");
   }
 }
 
@@ -669,7 +740,7 @@ void launch_sync(void* queue, std::function<void()> drain) {
     r.worker->launch_sync(std::move(drain));
   } else {
     if (r.fence_worker) r.fence_worker->drain_fifo();
-    submit_host_task(r.q, std::move(drain), "drain()");
+    submit_host_task(r, std::move(drain), "drain()");
   }
 }
 
@@ -687,14 +758,23 @@ unsigned int bridge_events() {
   return config_locked(reg).num_events;
 }
 
+void check_error() {
+  reject_reentry("check_error()");
+  rethrow_pending_error();
+}
+
 void shutdown() {
   // Before reg.mu: from a host function this would wait for the lock, or join its own thread.
   reject_reentry("shutdown()");
   Registry& reg = registry();
   std::lock_guard<std::mutex> lock(reg.mu);
+  ++reg.generation;  // host-task launches routed before this point now fail instead of submitting
   for (auto& entry : reg.workers) entry.second->stop_and_join();
   for (auto& entry : reg.workers) entry.second->release();
   reg.workers.clear();
+  // host_task mode: the tasks already submitted may still use the caller's state or park an error.
+  // After the workers, whose sync events the GPU work ahead of those tasks may be waiting on.
+  wait_for_host_tasks(reg);
   reg.config.reset();
   // Drop any parked error too. It was already reported on stderr, and carrying it across a
   // restart would make the next unrelated launch_* fail with a stale message.
@@ -764,9 +844,43 @@ std::vector<std::string> reentry_probe(void* queue, unsigned int timeout_ms) {
   std::this_thread::sleep_for(std::chrono::milliseconds(20));  // let that thread take reg.mu first
   probe->go.set_value();
   if (shutdown_done.wait_for(timeout) != std::future_status::ready) return {"timeout", "timeout"};
-  // host_task mode: shutdown() has no worker to join, so it does not wait for the host function.
+  // shutdown() has waited for the host function in both modes (joined the worker / waited for the host task).
   if (host_fn_done.wait_for(timeout) != std::future_status::ready) return {"host function did not finish", ""};
   return {probe->launch_error, probe->shutdown_error};
+}
+
+void fail_sync(void* queue, const std::string& message) {
+  launch_sync(queue, [message] { throw std::runtime_error(message); });
+}
+
+namespace {
+
+struct DrainProbe {
+  unsigned int sleep_ms = 0;
+  std::atomic<bool> finished{false};
+};
+
+void drain_probe_fn(void* arg) {
+  std::unique_ptr<std::shared_ptr<DrainProbe>> holder(static_cast<std::shared_ptr<DrainProbe>*>(arg));
+  DrainProbe& p = **holder;
+  std::this_thread::sleep_for(std::chrono::milliseconds(p.sleep_ms));
+  p.finished.store(true);
+  throw std::runtime_error("failure from before shutdown()");
+}
+
+}  // namespace
+
+std::vector<std::string> shutdown_drain_probe(void* queue, unsigned int sleep_ms) {
+  auto probe = std::make_shared<DrainProbe>();
+  probe->sleep_ms = sleep_ms;
+  launch_host_func(queue, &drain_probe_fn, new std::shared_ptr<DrainProbe>(probe));
+  shutdown();
+  const std::string state = probe->finished.load() ? "finished" : "still running";
+  const std::string error_at_return = error_of([] { check_error(); });
+  // Long enough for a host function shutdown() did not wait for to finish and park its error.
+  std::this_thread::sleep_for(std::chrono::milliseconds(2 * sleep_ms + 200));
+  const std::string error_later = error_of([] { check_error(); });
+  return {state, error_at_return, error_later};
 }
 
 }  // namespace kt::xpu

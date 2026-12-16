@@ -33,12 +33,23 @@ void launch_sync(void* queue, std::function<void()> drain);
 
 const char* bridge_mode();     // configured default: "l0" or "host_task" (recording queues always use host_task)
 unsigned int bridge_events();  // configured Level Zero event ring size per queue (l0 mode)
-void shutdown();               // stop workers, release Level Zero objects, forget cached config and errors; idempotent
+// Rethrows (std::runtime_error) the first error fn / drain raised since the last launch_* or check_error(), and
+// clears it. Such an error cannot fail the stream: the GPU is released anyway, so a device synchronisation returns
+// normally. Call this after it, before using the output.
+void check_error();
+// Stops workers (after the items they hold), waits for host tasks submitted outside graph recording, releases Level
+// Zero objects and forgets cached config and errors; idempotent.
+void shutdown();
 
 // None of the functions above may be called from inside fn / drain (they throw std::runtime_error).
 
 // Test hook: a host function on `queue` calls launch_sync() and shutdown() while another thread is inside shutdown().
 // Returns their error messages ("" = no error), or {"timeout", "timeout"} if that shutdown() deadlocked.
 std::vector<std::string> reentry_probe(void* queue, unsigned int timeout_ms);
+// Test hook: a sync edge on `queue` whose drain throws `message`, as TaskQueue::sync does for a failed CPU task.
+void fail_sync(void* queue, const std::string& message);
+// Test hook: launches a host function that sleeps sleep_ms, then throws, and calls shutdown() at once. Returns
+// {"finished" | "still running" (when shutdown() returned), check_error() then, check_error() 2 * sleep_ms later}.
+std::vector<std::string> shutdown_drain_probe(void* queue, unsigned int sleep_ms);
 
 }  // namespace kt::xpu

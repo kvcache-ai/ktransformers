@@ -49,7 +49,10 @@ XPU_BRIDGE_BINDINGS = (
     "xpu_stream_bridge_mode",
     "xpu_stream_bridge_events",
     "shutdown_xpu_stream_bridge",
+    "check_xpu_stream_bridge",
     "_xpu_stream_bridge_reentry_probe",
+    "_xpu_stream_bridge_fail_sync",
+    "_xpu_stream_bridge_shutdown_drain_probe",
 )
 
 # CPUInfer methods bound only under ``#ifndef KTRANSFORMERS_CPU_ONLY``.

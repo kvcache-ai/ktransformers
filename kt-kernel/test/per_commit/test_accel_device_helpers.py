@@ -153,8 +153,37 @@ def test_package_exports_device_helpers():
     _require_deps()
     assert kt_kernel.current_stream_handle is accel.current_stream_handle
     assert kt_kernel.synchronize_device is accel.synchronize
+    assert kt_kernel.check_stream_bridge is accel.check_stream_bridge
     assert "current_stream_handle" in kt_kernel.__all__
     assert "synchronize_device" in kt_kernel.__all__
+    assert "check_stream_bridge" in kt_kernel.__all__
+
+
+@pytest.mark.cpu
+def test_synchronize_raises_a_cpu_task_error_from_the_xpu_bridge(monkeypatch):
+    """A failed bridged CPU task still releases the GPU, so synchronize() itself returns; the check after it
+    must raise, once, and only for xpu."""
+    _require_deps()
+    fake = _install_fake_xpu(monkeypatch)
+    pending = ["the last CPU task failed"]
+
+    def check():
+        fake.calls.append(("check",))
+        if pending:
+            raise RuntimeError(pending.pop())
+
+    monkeypatch.setattr(kt_kernel, "kt_kernel_ext", types.SimpleNamespace(check_xpu_stream_bridge=check))
+    with pytest.raises(RuntimeError, match="the last CPU task failed"):
+        accel.synchronize("xpu")
+    assert [c[0] for c in fake.calls] == ["synchronize", "check"], "check after the synchronisation, not before"
+    accel.synchronize("xpu")
+    accel.synchronize("cpu")
+    assert [c[0] for c in fake.calls] == ["synchronize", "check", "synchronize", "check"]
+
+    # Builds without the bridge have no binding: nothing to check.
+    monkeypatch.setattr(kt_kernel, "kt_kernel_ext", types.SimpleNamespace())
+    accel.check_stream_bridge()
+    accel.synchronize("xpu")
 
 
 @pytest.mark.cpu

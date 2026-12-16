@@ -71,7 +71,11 @@ def current_stream_handle(device: DeviceLike) -> int:
 
 
 def synchronize(device: DeviceLike) -> None:
-    """``torch.<backend>.synchronize(device)``; a no-op for ``cpu``."""
+    """``torch.<backend>.synchronize(device)``; a no-op for ``cpu``.
+
+    For ``xpu`` it then raises the error of a CPU task that failed on the stream bridge
+    (``check_stream_bridge()``), which the synchronisation itself cannot report.
+    """
     device = _as_device(device)
     if device.type == "cpu":
         return
@@ -79,6 +83,26 @@ def synchronize(device: DeviceLike) -> None:
     if mod is None:
         raise ValueError(f"kt_kernel: cannot synchronize {str(device)!r}: no torch backend module")
     mod.synchronize(device)
+    if device.type == "xpu":
+        check_stream_bridge()
+
+
+def check_stream_bridge() -> None:
+    """Raise the error of a CPU task that failed on the Intel XPU stream bridge, and clear it.
+
+    A failed CPU task cannot fail the stream: the bridge still releases the GPU, so a device
+    synchronisation returns normally and the forward's output is wrong. The bridge keeps the first
+    such error and raises it from the next bridged submit or sync (on any stream), or from this
+    call. Call it after synchronising and before using the output of the last forward;
+    ``synchronize("xpu")`` does both. A no-op for builds without the bridge.
+    """
+    try:
+        from kt_kernel import kt_kernel_ext
+    except ImportError:
+        return
+    check = getattr(kt_kernel_ext, "check_xpu_stream_bridge", None)
+    if check is not None:
+        check()
 
 
 def _is_capturing_on(mod: ModuleType, device: torch.device) -> bool:
@@ -115,5 +139,6 @@ __all__ = [
     "device_module",
     "current_stream_handle",
     "synchronize",
+    "check_stream_bridge",
     "is_capturing",
 ]

@@ -14,7 +14,10 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
 * exactly one worker thread per ``sycl::queue`` in ``l0`` mode, none in ``host_task`` mode and none
   under XPUGraph capture, and none left behind by ``shutdown_xpu_stream_bridge()``;
 * XPU graph capture / replay;
-* ``kt_kernel.current_stream_handle("xpu")`` against real ``torch.xpu`` streams.
+* ``kt_kernel.current_stream_handle("xpu")`` against real ``torch.xpu`` streams;
+* a failed CPU task raised by ``kt_kernel.synchronize_device("xpu")``, and ``shutdown()`` waiting for the
+  host functions already submitted, in both modes;
+* host functions that call back into the bridge, in a child process.
 
 Requires an XPU build of the extension (``CPUINFER_USE_XPU=1``) and an Intel GPU; skipped otherwise.
 """
@@ -706,9 +709,15 @@ def test_current_stream_handle_matches_torch(bridge_env, moe_under_test):
 _REENTRY_CHILD = """
 import json, os, sys
 import torch
-import kt_kernel
 
-ext = kt_kernel.kt_kernel_ext
+# The parent's import, repeated: the package if it imported it, else the bare extension module.
+sys.path[:0] = json.loads(os.environ["KT_TEST_CHILD_PATH"])
+if os.environ["KT_TEST_CHILD_BARE_EXT"] == "1":
+    import kt_kernel_ext as ext
+else:
+    import kt_kernel
+
+    ext = kt_kernel.kt_kernel_ext
 stream = torch.xpu.Stream()
 launch_error, shutdown_error = ext._xpu_stream_bridge_reentry_probe(int(stream.sycl_queue), 10000)
 # Both of these take the registry lock, so they only return if nothing is left holding it.
@@ -718,6 +727,64 @@ print(json.dumps({"launch": launch_error, "shutdown": shutdown_error, "mode": mo
 sys.stdout.flush()
 os._exit(0)
 """
+
+
+def _child_import_env():
+    """Env for a child that imports the extension the way this module did (``sys.path`` edits included,
+    such as ``KT_KERNEL_EXT_DIR``, which a child would not inherit)."""
+    module_dir = os.path.dirname(os.path.abspath(kt_kernel_ext.__file__))
+    path = (
+        [module_dir] if kt_kernel is None else [os.path.dirname(os.path.dirname(os.path.abspath(kt_kernel.__file__)))]
+    )
+    return {
+        "KT_TEST_CHILD_PATH": json.dumps(path + [p for p in sys.path if p]),
+        "KT_TEST_CHILD_BARE_EXT": "1" if kt_kernel is None else "0",
+    }
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_failed_cpu_task_is_raised_after_synchronize(bridge_env, mode):
+    """A failed CPU task cannot fail the stream (the GPU is released anyway), so the device
+    synchronisation returns. The error must come out of the check that follows it, once."""
+    bridge_env.setenv("KT_XPU_BRIDGE", mode)
+    _shutdown_bridge()
+    stream = torch.xpu.Stream()
+    with torch.xpu.stream(stream):
+        kt_kernel_ext._xpu_stream_bridge_fail_sync(int(stream.sycl_queue), "the last CPU task failed")
+        torch.xpu.synchronize()
+        assert kt_kernel_ext.xpu_stream_bridge_mode() == mode
+        if kt_kernel is not None:
+            with pytest.raises(RuntimeError, match="the last CPU task failed"):
+                kt_kernel.synchronize_device("xpu")
+            kt_kernel.synchronize_device("xpu")  # reported once
+        else:
+            with pytest.raises(RuntimeError, match="the last CPU task failed"):
+                kt_kernel_ext.check_xpu_stream_bridge()
+        kt_kernel_ext.check_xpu_stream_bridge()
+
+        # The same error, if nobody checks, fails the next launch instead (on any stream).
+        kt_kernel_ext._xpu_stream_bridge_fail_sync(int(stream.sycl_queue), "unchecked failure")
+        torch.xpu.synchronize()
+        with pytest.raises(RuntimeError, match="unchecked failure"):
+            kt_kernel_ext._xpu_stream_bridge_fail_sync(int(torch.xpu.Stream().sycl_queue), "never submitted")
+        kt_kernel_ext.check_xpu_stream_bridge()
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_shutdown_waits_for_submitted_host_functions(bridge_env, mode):
+    """shutdown() returns only once the host functions already submitted have run: they may still use the
+    caller's state. And their errors, parked before shutdown() dropped them, do not surface after it."""
+    bridge_env.setenv("KT_XPU_BRIDGE", mode)
+    _shutdown_bridge()
+    stream = torch.xpu.Stream()
+    state, error_at_return, error_later = kt_kernel_ext._xpu_stream_bridge_shutdown_drain_probe(
+        int(stream.sycl_queue), 300
+    )
+    assert state == "finished", f"[{mode}] shutdown() returned while a submitted host function was still running"
+    assert error_at_return == "", error_at_return
+    assert error_later == "", f"[{mode}] an error from before shutdown() surfaced after it: {error_later}"
 
 
 @pytest.mark.xpu
@@ -732,6 +799,7 @@ def test_host_function_cannot_reenter_the_bridge(mode):
     """
     env = {k: v for k, v in os.environ.items() if not k.startswith("KT_XPU_BRIDGE")}
     env["KT_XPU_BRIDGE"] = mode
+    env.update(_child_import_env())
     try:
         child = subprocess.run(
             [sys.executable, "-c", _REENTRY_CHILD], env=env, capture_output=True, text=True, timeout=90

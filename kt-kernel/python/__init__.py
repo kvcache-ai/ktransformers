@@ -30,7 +30,7 @@ Example usage:
 
     Accelerator-agnostic stream helpers (cuda / npu / xpu) for the stream-callback API:
     >>> kt_kernel.current_stream_handle("xpu")  # int(torch.xpu.current_stream().sycl_queue)
-    >>> kt_kernel.synchronize_device("xpu")
+    >>> kt_kernel.synchronize_device("xpu")  # also raises a CPU task error from the XPU stream bridge
 
 Environment Variables:
     KT_KERNEL_CPU_VARIANT: Override automatic detection ('amx', 'avx512', 'avx2')
@@ -78,16 +78,19 @@ if hasattr(_kt_kernel_ext, "shutdown_xpu_stream_bridge"):
     import atexit as _atexit
 
     _atexit.register(_kt_kernel_ext.shutdown_xpu_stream_bridge)
-from .accel import current_stream_handle, synchronize as synchronize_device
+from .accel import check_stream_bridge, current_stream_handle, synchronize as synchronize_device
+
 
 def __getattr__(name):
     if name == "AMXSFTMoEWrapper":
         try:
             from .sft.amx import AMXSFTMoEWrapper
+
             return AMXSFTMoEWrapper
         except (ImportError, AttributeError):
             return None
     raise AttributeError(f"module 'kt_kernel' has no attribute {name!r}")
+
 
 # Read version from package metadata (preferred) or fallback to project root
 try:
@@ -126,6 +129,7 @@ __all__ = [
     "generate_gpu_experts_masks",
     "current_stream_handle",
     "synchronize_device",
+    "check_stream_bridge",
     "kt_kernel_ext",
     "__cpu_variant__",
     "__int8_kernel__",

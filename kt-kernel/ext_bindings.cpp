@@ -750,8 +750,12 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
         "Configured default of the XPU stream bridge, 'l0' or 'host_task' (env KT_XPU_BRIDGE; recording queues "
         "always use host_task).");
   m.def("shutdown_xpu_stream_bridge", &kt::xpu::shutdown, py::call_guard<py::gil_scoped_release>(),
-        "Stop the XPU stream bridge workers and release their Level Zero events; idempotent, the bridge restarts "
-        "lazily on the next use.");
+        "Stop the XPU stream bridge workers and release their Level Zero events, after waiting for the host "
+        "functions already submitted; idempotent, the bridge restarts lazily on the next use.");
+  m.def("check_xpu_stream_bridge", &kt::xpu::check_error,
+        "Raise RuntimeError with the first error a bridged CPU task (host function or sync drain) hit since the "
+        "last launch or check, and clear it. A failed CPU task still releases the GPU, so call this after "
+        "synchronizing the device and before using the output (kt_kernel.synchronize_device() does).");
   m.def(
       "_xpu_stream_bridge_reentry_probe",
       [](intptr_t queue, unsigned int timeout_ms) {
@@ -760,6 +764,19 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       py::arg("queue"), py::arg("timeout_ms") = 10000, py::call_guard<py::gil_scoped_release>(),
       "Test hook: a bridged host function calls back into the bridge while shutdown() joins its thread; returns "
       "the two error messages, or ['timeout', 'timeout'] on a deadlock.");
+  m.def(
+      "_xpu_stream_bridge_fail_sync",
+      [](intptr_t queue, const std::string& message) { kt::xpu::fail_sync(reinterpret_cast<void*>(queue), message); },
+      py::arg("queue"), py::arg("message"), py::call_guard<py::gil_scoped_release>(),
+      "Test hook: a sync edge whose drain throws `message`, as one collecting a failed CPU task does.");
+  m.def(
+      "_xpu_stream_bridge_shutdown_drain_probe",
+      [](intptr_t queue, unsigned int sleep_ms) {
+        return kt::xpu::shutdown_drain_probe(reinterpret_cast<void*>(queue), sleep_ms);
+      },
+      py::arg("queue"), py::arg("sleep_ms") = 300, py::call_guard<py::gil_scoped_release>(),
+      "Test hook: shutdown() right after launching a slow host function that then throws; returns whether it "
+      "had finished when shutdown() returned, and check_xpu_stream_bridge()'s error then and later.");
 #endif
   py::class_<WorkerPool>(m, "WorkerPool").def(py::init<int>());
   py::class_<WorkerPoolConfig>(m, "WorkerPoolConfig")
