@@ -191,36 +191,46 @@ detect_torch_xpu() {
   fi
 }
 
+# Prints 1, 0 or nothing for the variable named $1, reading it the way setup.py's _env_get_bool()
+# does (surrounding whitespace ignored, case-insensitive); nothing means unset or unrecognised.
+env_bool() {
+  local value
+  eval "value=\${$1:-}"
+  value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  case "$value" in
+    1|on|true|yes|y|enable|enabled) echo 1 ;;
+    0|off|false|no|n|disable|disabled) echo 0 ;;
+  esac
+}
+
 # True iff another GPU backend was explicitly requested; sets KT_OTHER_GPU_BACKEND for the message.
 KT_OTHER_GPU_BACKEND=""
 other_gpu_backend_requested() {
-  local name value
+  local name
   for name in CPUINFER_USE_CUDA CPUINFER_USE_ROCM CPUINFER_USE_MUSA CPUINFER_USE_MACA \
               CPUINFER_USE_ASCEND_NPU CPUINFER_USE_SYCL; do
-    eval "value=\${$name:-}"
-    case "$value" in
-      1|ON|on|TRUE|true|YES|yes) KT_OTHER_GPU_BACKEND="$name"; return 0 ;;
-    esac
+    if [ "$(env_bool "$name")" = 1 ]; then
+      KT_OTHER_GPU_BACKEND="$name"; return 0
+    fi
   done
-  # setup.py auto-detects CUDA, but only when CPUINFER_USE_XPU is not already set; exporting it here
-  # would pre-empt that and silently turn a CUDA host's build into an XPU one.
-  if [ -n "${CUDA_HOME:-}" ] && [ -x "${CUDA_HOME}/bin/nvcc" ]; then
-    KT_OTHER_GPU_BACKEND="a CUDA toolkit (\$CUDA_HOME)"; return 0
-  fi
-  if command -v nvcc &> /dev/null || [ -x /usr/local/cuda/bin/nvcc ]; then
-    KT_OTHER_GPU_BACKEND="a CUDA toolkit (nvcc)"; return 0
+  # setup.py auto-detects CUDA, but only when CPUINFER_USE_CUDA does not decide it and
+  # CPUINFER_USE_XPU is not already set; exporting the latter here would pre-empt that and silently
+  # turn a CUDA host's build into an XPU one. An explicit CUDA opt-out is respected, as in setup.py.
+  if [ -z "$(env_bool CPUINFER_USE_CUDA)" ]; then
+    if [ -n "${CUDA_HOME:-}" ] && [ -x "${CUDA_HOME}/bin/nvcc" ]; then
+      KT_OTHER_GPU_BACKEND="a CUDA toolkit (\$CUDA_HOME)"; return 0
+    fi
+    if command -v nvcc &> /dev/null || [ -x /usr/local/cuda/bin/nvcc ]; then
+      KT_OTHER_GPU_BACKEND="a CUDA toolkit (nvcc)"; return 0
+    fi
   fi
   KT_OTHER_GPU_BACKEND=""
   return 1
 }
 
-# True iff CPUINFER_BUILD_ALL_VARIANTS asks for a multi-variant (distribution) build. Accepts the
-# same truthy spellings as setup.py's _env_get_bool.
+# True iff CPUINFER_BUILD_ALL_VARIANTS asks for a multi-variant (distribution) build.
 multi_variant_build_requested() {
-  case "$(printf '%s' "${CPUINFER_BUILD_ALL_VARIANTS:-}" | tr '[:upper:]' '[:lower:]')" in
-    1|on|true|yes|y|enable|enabled) return 0 ;;
-  esac
-  return 1
+  [ "$(env_bool CPUINFER_BUILD_ALL_VARIANTS)" = 1 ]
 }
 
 # True iff the dev files the KTRANSFORMERS_USE_XPU CMake branch requires are present: the SYCL
@@ -229,21 +239,28 @@ multi_variant_build_requested() {
 KT_XPU_MISSING=""
 detect_sycl_headers() {
   KT_XPU_MISSING=""
-  local root found_sycl=0 found_ze_h=0 found_ze_lib=0
+  local root py_prefix found_sycl=0 found_ze_h=0 found_ze_lib=0
+  local -a ze_header_dirs ze_lib_dirs
+  # Keep these lists in step with find_xpu_prerequisites() in setup.py and with the
+  # KTRANSFORMERS_USE_XPU block in CMakeLists.txt: a Level Zero from conda, pip (the build
+  # interpreter's prefix) or a oneAPI root is as valid as a distro one.
+  py_prefix="$(python3 -c 'import sys; print(sys.prefix)' 2> /dev/null || true)"
+  ze_header_dirs=("${LEVEL_ZERO_ROOT:+$LEVEL_ZERO_ROOT/include}" "${CONDA_PREFIX:+$CONDA_PREFIX/include}"
+                  "${py_prefix:+$py_prefix/include}")
+  ze_lib_dirs=("${CONDA_PREFIX:+$CONDA_PREFIX/lib}" "${py_prefix:+$py_prefix/lib}" /usr/lib/x86_64-linux-gnu
+               /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/local/lib /usr/lib)
   for root in "${CPUINFER_SYCL_ROOT:-}" "${SYCL_ROOT:-}" "${CMPLR_ROOT:-}" \
               "${ONEAPI_ROOT:+$ONEAPI_ROOT/compiler/latest}" /opt/intel/oneapi/compiler/latest; do
     [ -n "$root" ] || continue
     [ -f "$root/include/sycl/sycl.hpp" ] && found_sycl=1
-    [ -f "$root/include/level_zero/ze_api.h" ] && found_ze_h=1
+    ze_header_dirs+=("$root/include")
+    ze_lib_dirs+=("$root/lib" "$root/lib64")
   done
-  for root in "${LEVEL_ZERO_ROOT:+$LEVEL_ZERO_ROOT/include}" "${CONDA_PREFIX:+$CONDA_PREFIX/include}" \
-              /usr/include /usr/local/include; do
+  ze_header_dirs+=(/usr/include /usr/local/include)
+  for root in "${ze_header_dirs[@]}"; do
     [ -n "$root" ] && [ -f "$root/level_zero/ze_api.h" ] && found_ze_h=1
   done
-  # Keep this list in step with the KTRANSFORMERS_USE_XPU block in CMakeLists.txt and with
-  # find_xpu_prerequisites() in setup.py: a conda/pip Level Zero is as valid as a distro one.
-  for root in "${CONDA_PREFIX:+$CONDA_PREFIX/lib}" /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu \
-              /usr/lib64 /usr/local/lib /usr/lib; do
+  for root in "${ze_lib_dirs[@]}"; do
     [ -n "$root" ] && [ -e "$root/libze_loader.so" ] && found_ze_lib=1
   done
   [ "$found_sycl" = 1 ] || KT_XPU_MISSING="$KT_XPU_MISSING sycl/sycl.hpp"
@@ -478,7 +495,7 @@ build_step() {
   # otherwise probe the active Python env and enable the SYCL/Level Zero stream bridge if it has an XPU.
   echo ""
   echo "Intel XPU Detection:"
-  if [ -n "${CPUINFER_USE_XPU:-}" ]; then
+  if [ -n "$(env_bool CPUINFER_USE_XPU)" ]; then
     echo "  XPU: User override = $CPUINFER_USE_XPU"
   elif other_gpu_backend_requested; then
     # Backends are mutually exclusive; auto-enabling XPU next to an explicitly requested one

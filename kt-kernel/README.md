@@ -771,13 +771,17 @@ and linked with `libsycl` / `libze_loader` (no icpx involved).
 - Intel oneAPI SYCL headers: `source /opt/intel/oneapi/setvars.sh`, or `export CPUINFER_SYCL_ROOT=<oneAPI compiler root>`
 - Level Zero headers and loader: `sudo apt install level-zero-dev`
 
-**Build.** `./install.sh build` (the default x86 path) turns the bridge on automatically when
-`torch.xpu.is_available()` and the SYCL/Level Zero dev files are present, and builds CPU-only (with a message)
-otherwise. It is left off for multi-variant (distribution) builds, which must stay importable on hosts with no
-SYCL runtime; `--manual` leaves the choice to the auto-detection in `setup.py`. A plain `pip install .` cannot auto-detect it either, because pip's build isolation
-hides torch from the build interpreter — pass `CPUINFER_USE_XPU=1` as below, or add `--no-build-isolation`.
-Use `--no-deps`: this project pins `torch==2.9.1`, so a plain install would replace your XPU torch with the
-PyPI build and `torch.xpu.is_available()` would become False.
+**Build.** `./install.sh build` (the default x86 path) turns the bridge on automatically when `torch.xpu.is_available()`
+and the SYCL/Level Zero dev files are present, and builds CPU-only (with a message) otherwise. Multi-variant
+(distribution) builds leave it off, because they must stay importable on hosts with no SYCL runtime; `--manual` leaves
+the choice to the auto-detection in `setup.py`. Keep pip from resolving dependencies: this project pins `torch==2.9.1`,
+so a plain install would replace your XPU torch with the PyPI build and `torch.xpu.is_available()` would become False.
+```bash
+source /opt/intel/oneapi/setvars.sh
+CPUINFER_PIP_NO_DEPS=1 ./install.sh build
+```
+A plain `pip install .` cannot auto-detect the bridge, because pip's build isolation hides torch from the build
+interpreter. Pass `CPUINFER_USE_XPU=1` (or add `--no-build-isolation`), and `--no-deps` for the same reason as above:
 ```bash
 source /opt/intel/oneapi/setvars.sh
 CPUINFER_USE_XPU=1 pip install . --no-deps

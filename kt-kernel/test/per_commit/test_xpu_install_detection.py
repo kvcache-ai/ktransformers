@@ -41,6 +41,9 @@ args = sys.argv[1:]
 real = os.environ["XPU_TEST_REAL_PYTHON"]
 if args[:1] == ["-c"] and "torch.xpu.is_available()" in args[1]:
     sys.exit(0)  # install.sh's and setup.py's torch.xpu probe: report an XPU
+if args[:1] == ["-c"] and "sys.prefix" in args[1] and os.environ.get("XPU_TEST_PY_PREFIX"):
+    print(os.environ["XPU_TEST_PY_PREFIX"])  # install.sh asking where the build interpreter lives
+    sys.exit(0)
 if args[:2] == ["-m", "pip"]:
     env = {{k: v for k, v in os.environ.items() if k.startswith("CPUINFER_")}}
     with open(os.environ["XPU_TEST_EVENTS"], "a") as f:
@@ -63,6 +66,7 @@ _DRIVER = """\
 import os, runpy, sys
 setup_py = os.environ["XPU_TEST_SETUP_PY"]
 sys.executable = os.environ["XPU_TEST_FAKE_PYTHON"]
+sys.prefix = os.environ.get("XPU_TEST_PY_PREFIX") or sys.prefix
 os.chdir(os.path.dirname(setup_py))
 sys.argv = [setup_py, "build_ext", "--build-temp", os.environ["XPU_TEST_BUILD_TEMP"],
             "--build-lib", os.environ["XPU_TEST_BUILD_LIB"]]
@@ -114,9 +118,9 @@ def build_env(tmp_path):
     return installer, env
 
 
-def run_entry(build_env, entry, extra):
+def run_entry(build_env, entry, extra, drop=()):
     installer, env = build_env
-    env = env | extra
+    env = {k: v for k, v in (env | extra).items() if k not in drop}
     if entry == "install.sh":
         cmd = ["bash", str(installer / "install.sh"), "build"]
     else:
@@ -165,6 +169,59 @@ def test_single_variant_build_auto_enables_xpu(build_env, entry):
     assert XPU_ON in configures[0], output
     if entry == "install.sh":
         assert env["CPUINFER_USE_XPU"] == "1", output
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("spelling", ["True", " enabled ", "Y"])
+def test_other_backend_spellings_keep_xpu_off(build_env, entry, spelling):
+    # setup.py reads CPUINFER_USE_ROCM with _env_get_bool(); install.sh must accept the same spellings,
+    # or it enables XPU next to ROCm and setup.py aborts with "mutually exclusive".
+    env, configures, output = run_entry(build_env, entry, {"CPUINFER_USE_ROCM": spelling})
+    assert "mutually exclusive" not in output, output
+    assert len(configures) == 1, output
+    assert "-DKTRANSFORMERS_USE_ROCM=ON" in configures[0], output
+    assert XPU_ON not in configures[0], output
+    if entry == "install.sh":
+        assert env["CPUINFER_USE_XPU"] == "0", output
+
+
+@pytest.mark.parametrize("entry", ENTRIES)
+@pytest.mark.parametrize("opt_out", ["0", "OFF", " false "])
+def test_cuda_opt_out_with_nvcc_installed_still_auto_enables_xpu(build_env, entry, opt_out):
+    # A CUDA toolkit on PATH only matters while CPUINFER_USE_CUDA is unset, as in setup.py.
+    installer, env = build_env
+    tools = Path(env["PATH"].split(os.pathsep)[0])
+    (tools / "nvcc").write_text("#!/bin/sh\nexit 0\n")
+    (tools / "nvcc").chmod(0o755)
+    env_out, configures, output = run_entry(build_env, entry, {"CPUINFER_USE_CUDA": opt_out})
+    assert len(configures) == 1, output
+    assert XPU_ON in configures[0], output
+    assert "-DKTRANSFORMERS_USE_CUDA=ON" not in configures[0], output
+    if entry == "install.sh":
+        assert env_out["CPUINFER_USE_XPU"] == "1", output
+
+
+@needs_no_cuda
+@pytest.mark.parametrize("entry", ENTRIES)
+def test_level_zero_under_python_prefix_and_oneapi_lib_is_accepted(build_env, entry, tmp_path):
+    # Headers only under the build interpreter's prefix, the loader only in the oneAPI root's lib/:
+    # setup.py accepts both, so install.sh must not veto the build with CPUINFER_USE_XPU=0.
+    # (The host's own /usr Level Zero, if any, is also visible here, so this case only discriminates
+    # on hosts without one.)
+    installer, env = build_env
+    sycl = Path(env["CPUINFER_SYCL_ROOT"])
+    (sycl / "include/level_zero/ze_api.h").unlink()
+    (sycl / "lib").mkdir(parents=True, exist_ok=True)
+    (sycl / "lib/libze_loader.so").write_text("")
+    prefix = tmp_path / "py-prefix"
+    (prefix / "include/level_zero").mkdir(parents=True)
+    (prefix / "include/level_zero/ze_api.h").write_text("")
+    extra = {"XPU_TEST_PY_PREFIX": str(prefix)}
+    env_out, configures, output = run_entry(build_env, entry, extra, drop=("CONDA_PREFIX",))
+    assert len(configures) == 1, output
+    assert XPU_ON in configures[0], output
+    if entry == "install.sh":
+        assert env_out["CPUINFER_USE_XPU"] == "1", output
 
 
 if __name__ == "__main__":
