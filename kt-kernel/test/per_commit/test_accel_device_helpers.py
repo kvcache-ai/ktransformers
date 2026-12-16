@@ -908,10 +908,11 @@ def test_a_stream_of_another_device_is_rejected(monkeypatch, path):
 
 
 @pytest.mark.cpu
-def test_cpu_buffers_are_not_shared_across_devices(monkeypatch):
+def test_each_device_gets_its_own_output_buffers(monkeypatch):
     """KExpertsCPUBuffer caches per batch size, but output_gpu lives on one device. A same-sized forward on another
-    device ("meta" stands in for a second GPU) must get buffers of its own, for a captured batch size too, and
-    each device keeps hitting its cached buffers: a captured graph points into them."""
+    device ("meta" stands in for a second GPU) must get an output_gpu of its own, for a captured batch size too,
+    and keep hitting it: a captured graph points into it. The CPU tensors stay shared: a layer's deferred experts
+    write output_cpu[next_slot], and the next layer adds to it, whichever device it runs on."""
     _require_deps()
     for name in ("zeros", "full"):  # pinning needs an accelerator; these buffers only have to exist
         real = getattr(torch, name)
@@ -923,25 +924,30 @@ def test_cpu_buffers_are_not_shared_across_devices(monkeypatch):
         ("temp_bs", 0),
         ("temp_device", None),
         ("temp_buffer", ()),
+        ("_temp_buffers", {}),
     ):
-        monkeypatch.setattr(cache, attr, value)
+        monkeypatch.setattr(cache, attr, value, raising=False)
     monkeypatch.setattr(cache, "_qlen_cache", {})
 
     def get(device, batch_size):
         return cache.get_buffer(torch.zeros(batch_size, 8, device=device), 2)
 
-    captured = get("cpu", 4)  # a capture batch size
-    captured_other = get("meta", 4)
-    assert captured_other is not captured and all(t.device.type == "meta" for t in captured_other[-1])
-    assert get("cpu", 4) is captured and get("meta", 4) is captured_other
+    def shares_cpu_tensors(a, b):
+        return len(a) == len(b) and all(x is y for x, y in zip(a[:-1], b[:-1]))
 
-    temp = get("cpu", 3)  # a temporary one
-    assert get("cpu", 3) is temp
-    other = get("meta", 3)
-    assert other is not temp and other[-1][0].device.type == "meta"
-    assert get("meta", 3) is other
+    for batch_size in (4, 3):  # a capture batch size, then a temporary one
+        first = get("cpu", batch_size)
+        other = get("meta", batch_size)
+        assert other[-1] is not first[-1] and all(t.device.type == "meta" for t in other[-1])
+        assert all(t.device.type == "cpu" for t in first[-1])
+        assert shares_cpu_tensors(first, other), batch_size
+        # Layers alternating between the devices keep hitting the same sets.
+        for _ in range(2):
+            assert get("cpu", batch_size) is first and get("meta", batch_size) is other
 
-    # Temporary sets come and go; the captured ones of both devices stay.
+    # A new temporary size replaces the temporary sets; the captured ones of both devices stay.
+    captured, captured_other = get("cpu", 4), get("meta", 4)
+    get("cpu", 5)
     assert get("meta", 4) is captured_other and get("cpu", 4) is captured
 
 

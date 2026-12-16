@@ -467,10 +467,11 @@ class KExpertsCPUBuffer:
     """
 
     capture_bs: List = list()
-    capture_buffers: Dict = dict()  # keyed by (batch size, device)
+    capture_buffers: Dict = dict()  # keyed by (batch size, device); the devices share the CPU tensors
     temp_bs: int = 0
     temp_device: Optional[torch.device] = None
     temp_buffer: tuple = tuple()
+    _temp_buffers: Dict = dict()  # temp_bs's sets by (batch size, device), sharing temp_buffer's CPU tensors
     buffer_depth: int = 2
     # Native tasks/captured host callbacks store raw pointers to these CPU-only
     # scalars. Unlike DMA buffers, they are not covered by the pinned allocator's
@@ -484,17 +485,47 @@ class KExpertsCPUBuffer:
         batch_size = hidden_states.shape[0]
         device = hidden_states.device
 
-        pin_memory = True
-
-        # Cached per batch size and device: output_gpu belongs to one device. A forward of the same size on another
-        # device (several GPUs in one process) gets buffers of its own; its output would otherwise land on the
-        # wrong device, copied on a queue its drain does not order.
+        # The CPU tensors are cached per batch size and shared by every device: a layer's deferred experts write
+        # output_cpu[next_slot], and the next layer adds its own experts to it wherever it runs. output_gpu belongs
+        # to one device, so each device gets its own. Otherwise a forward of the same size on another device would
+        # get its output on the wrong device, copied on a queue its drain does not order.
         cached = cls.capture_buffers.get((batch_size, device))
         if cached is not None:
             return cached
-        if batch_size == cls.temp_bs and device == cls.temp_device:
-            return cls.temp_buffer
+        if batch_size == cls.temp_bs:
+            if device == cls.temp_device:
+                return cls.temp_buffer
+            cached = cls._temp_buffers.get((batch_size, device))
+            if cached is not None:
+                cls.temp_device, cls.temp_buffer = device, cached
+                return cached
 
+        cpu_tensors = None
+        if batch_size == cls.temp_bs and cls.temp_buffer:
+            cpu_tensors = cls.temp_buffer[:-1]
+        else:
+            cpu_tensors = next((buf[:-1] for (bs, _), buf in cls.capture_buffers.items() if bs == batch_size), None)
+        if cpu_tensors is None:
+            cpu_tensors = cls._alloc_cpu_tensors(batch_size, hidden_size, num_experts_per_tok)
+        output_gpu = [
+            torch.zeros((batch_size, hidden_size), device=hidden_states.device, dtype=hidden_states.dtype)
+            for _ in range(cls.buffer_depth)
+        ]
+
+        cur_buffer = (*cpu_tensors, output_gpu)
+        if batch_size in cls.capture_bs:
+            cls.capture_buffers[(batch_size, device)] = cur_buffer
+        if batch_size != cls.temp_bs:
+            cls._temp_buffers = {}
+        cls._temp_buffers[(batch_size, device)] = cur_buffer
+        cls.temp_bs = batch_size
+        cls.temp_device = device
+        cls.temp_buffer = cur_buffer
+        return cur_buffer
+
+    @classmethod
+    def _alloc_cpu_tensors(cls, batch_size, hidden_size, num_experts_per_tok):
+        pin_memory = True
         input_tensor_cpu = [
             torch.zeros((batch_size, hidden_size), device="cpu", pin_memory=pin_memory, dtype=torch.bfloat16)
             for _ in range(cls.buffer_depth)
@@ -523,26 +554,14 @@ class KExpertsCPUBuffer:
             ]
         # These lengths describe allocated shapes, not mutable request metadata.
         bsz_tensor_cpu = cls._qlen_cache[qlen_key]
-        output_gpu = [
-            torch.zeros((batch_size, hidden_size), device=hidden_states.device, dtype=hidden_states.dtype)
-            for _ in range(cls.buffer_depth)
-        ]
-
-        cur_buffer = (
+        return (
             input_tensor_cpu,
             immediate_experts_ids_cpu,
             deferred_experts_ids_cpu,
             weights_cpu,
             output_cpu,
             bsz_tensor_cpu,
-            output_gpu,
         )
-        if batch_size in cls.capture_bs:
-            cls.capture_buffers[(batch_size, device)] = cur_buffer
-        cls.temp_bs = batch_size
-        cls.temp_device = device
-        cls.temp_buffer = cur_buffer
-        return cur_buffer
 
 
 class _MoEBase:
@@ -1296,3 +1315,4 @@ class BaseMoEWrapper(_MoEBase, ABC):
         KExpertsCPUBuffer.temp_bs = 0
         KExpertsCPUBuffer.temp_device = None
         KExpertsCPUBuffer.temp_buffer = tuple()
+        KExpertsCPUBuffer._temp_buffers = dict()
