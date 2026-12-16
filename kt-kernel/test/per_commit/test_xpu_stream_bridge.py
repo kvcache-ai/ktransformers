@@ -19,7 +19,7 @@ Exercises ``CPUInfer.submit_with_cuda_stream`` / ``sync_with_cuda_stream`` on a 
   host functions already submitted, in both modes;
 * host functions that call back into the bridge, in a child process;
 * a CPUInfer that Python drops while its callbacks are still queued, in a child process;
-* the GIL released while a stream call blocks.
+* the GIL released while a stream call or a bridge getter blocks.
 
 Requires an XPU build of the extension (``CPUINFER_USE_XPU=1``) and an Intel GPU; skipped otherwise.
 """
@@ -596,6 +596,48 @@ def test_blocking_sync_with_cuda_stream_releases_the_gil(bridge_env, moe_under_t
     assert during >= 0.3 * rate * blocked_ms, (
         f"another Python thread made {during} steps during a {blocked_ms:.0f} ms call, against "
         f"{rate * blocked_ms:.0f} when free: sync_with_cuda_stream held the GIL while it waited"
+    )
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("getter", ["xpu_stream_bridge_mode", "xpu_stream_bridge_events"])
+def test_bridge_getters_release_the_gil_while_shutdown_holds_the_registry(bridge_env, getter):
+    """shutdown() holds the bridge registry while it waits for the host functions already submitted, and the
+    getters wait for that lock. They must not hold the GIL meanwhile, or no other Python thread runs, and the
+    work shutdown() waits for may need one. A spinning thread has to keep making progress during the call."""
+    stream = torch.xpu.Stream()
+    progress = [0]
+    stop = threading.Event()
+
+    def spin():
+        while not stop.is_set():
+            progress[0] += 1
+
+    # Launches a host function that sleeps 600 ms, then calls shutdown(), which waits for it holding the lock.
+    prober = threading.Thread(
+        target=kt_kernel_ext._xpu_stream_bridge_shutdown_drain_probe, args=(int(stream.sycl_queue), 600), daemon=True
+    )
+    prober.start()
+    time.sleep(0.15)  # the launch and shutdown()'s lock, well inside the 600 ms
+    spinner = threading.Thread(target=spin, daemon=True)
+    spinner.start()
+    try:
+        before = progress[0]
+        start = time.perf_counter()
+        getattr(kt_kernel_ext, getter)()
+        blocked_ms = (time.perf_counter() - start) * 1000
+        during = progress[0] - before
+        rate = _spin_rate_per_ms(progress)
+    finally:
+        stop.set()
+        spinner.join()
+        prober.join(timeout=30)
+    assert not prober.is_alive(), "the shutdown probe did not return"
+
+    assert blocked_ms >= 50, f"{getter}() returned after {blocked_ms:.1f} ms without waiting for shutdown()"
+    assert during >= 0.3 * rate * blocked_ms, (
+        f"another Python thread made {during} steps during a {blocked_ms:.0f} ms call, against "
+        f"{rate * blocked_ms:.0f} when free: {getter}() held the GIL while it waited for the registry"
     )
 
 

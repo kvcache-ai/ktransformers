@@ -744,9 +744,11 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
         "True iff the ACL callback worker is started and dispatching reports.");
 #endif
 #if defined(KTRANSFORMERS_USE_XPU)
-  m.def("xpu_stream_bridge_events", &kt::xpu::bridge_events,
+  // The getters without the GIL too: they take the bridge registry lock, which shutdown() holds while it waits
+  // for queued GPU work and callbacks, and that work may need another Python thread to run.
+  m.def("xpu_stream_bridge_events", &kt::xpu::bridge_events, py::call_guard<py::gil_scoped_release>(),
         "Configured Level Zero event ring size per queue in 'l0' mode (env KT_XPU_BRIDGE_EVENTS).");
-  m.def("xpu_stream_bridge_mode", &kt::xpu::bridge_mode,
+  m.def("xpu_stream_bridge_mode", &kt::xpu::bridge_mode, py::call_guard<py::gil_scoped_release>(),
         "Configured default of the XPU stream bridge, 'l0' or 'host_task' (env KT_XPU_BRIDGE; recording queues "
         "always use host_task).");
   m.def("shutdown_xpu_stream_bridge", &kt::xpu::shutdown, py::call_guard<py::gil_scoped_release>(),
