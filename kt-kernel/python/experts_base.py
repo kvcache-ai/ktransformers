@@ -309,11 +309,29 @@ def _reject_sync_path_under_capture(device: torch.device) -> None:
 _NO_STREAM_SCOPE = nullcontext()
 
 
+def _reject_stream_of_another_device(device, stream, caller: str) -> None:
+    """A Stream object must belong to the device the tensors are on. torch runs their copies on that device's
+    current stream, and entering another device's stream changes only that device's, so the copies would not be
+    ordered with the CPU task the stream carries. Raises before anything is staged or submitted."""
+    stream_device = getattr(stream, "device", None)
+    stream_index = getattr(stream_device, "index", getattr(stream, "device_index", None))
+    if stream_index is None:
+        return  # every torch Stream has a device; a stand-in without one has nothing to compare
+    index = device.index
+    if index is None:
+        index = getattr(torch, device.type).current_device()
+    if stream_index != index:
+        raise ValueError(
+            f"kt_kernel: {caller}() was given a stream of {device.type}:{stream_index}, but the tensors are on "
+            f"{device.type}:{index}. kt-kernel stages its copies on the tensors' device; pass one of its streams."
+        )
+
+
 def _xpu_stream_scope(device: torch.device, stream, caller: str):
     """``(context, handle)`` for running on the xpu stream a caller named.
 
-    A ``torch.xpu.Stream`` is entered and its queue handle returned. A raw ``sycl_queue`` handle (or
-    ``None``) must be the current stream's, and any other is rejected rather than raced: torch.xpu has
+    A ``torch.xpu.Stream`` of the tensors' device is entered and its queue handle returned. A raw ``sycl_queue``
+    handle (or ``None``) must be the current stream's, and any other is rejected rather than raced: torch.xpu has
     no ``ExternalStream``, and ``get_stream_from_external()`` registers a new stream on every call.
     Raises before anything is staged. On the bridge path this runs twice per layer, so the raw-handle
     case costs well under a microsecond (see ``accel.current_stream_handle``).
@@ -325,6 +343,7 @@ def _xpu_stream_scope(device: torch.device, stream, caller: str):
     else:
         stream_cls = getattr(getattr(torch, "xpu", None), "Stream", None)
         if stream_cls is not None and isinstance(stream, stream_cls):
+            _reject_stream_of_another_device(device, stream, caller)
             return torch.xpu.stream(stream), int(stream.sycl_queue)
         current = current_stream_handle(device)
         if stream is None or int(stream) == current:
@@ -337,6 +356,20 @@ def _xpu_stream_scope(device: torch.device, stream, caller: str):
     )
 
 
+def _xpu_queue_handle(device: torch.device, stream, caller: str) -> int:
+    """Queue handle for a bridge call that stages nothing, so any queue of the tensors' device will do: a
+    ``torch.xpu.Stream``'s own, a raw handle as it is, ``None`` the current stream's."""
+    if type(stream) is int:
+        return stream
+    if stream is None:
+        return current_stream_handle(device)
+    stream_cls = getattr(getattr(torch, "xpu", None), "Stream", None)
+    if stream_cls is not None and isinstance(stream, stream_cls):
+        _reject_stream_of_another_device(device, stream, caller)
+        return int(stream.sycl_queue)
+    return int(stream)
+
+
 def _foreign_stream_scope(device: torch.device, stream, caller: str):
     """Stream scope for another accelerator's stream given to an XPU-built extension (npu, say).
 
@@ -346,6 +379,7 @@ def _foreign_stream_scope(device: torch.device, stream, caller: str):
     mod = getattr(torch, device.type, None)
     stream_cls = getattr(mod, "Stream", None)
     if stream_cls is not None and isinstance(stream, stream_cls):
+        _reject_stream_of_another_device(device, stream, caller)
         return mod.stream(stream)
     external = getattr(mod, "ExternalStream", None)
     if external is not None:
@@ -368,7 +402,7 @@ def _fallback_stream_scope(device: torch.device, stream, caller: str):
     caller's work, and the device synchronisation after the input copies cannot repair a copy that
     ran before its producer. So the named stream is made current for them:
 
-    * ``cuda``: a ``torch.cuda.Stream`` is entered, a raw ``cudaStream_t`` through
+    * ``cuda``: a ``torch.cuda.Stream`` of the tensors' device is entered, a raw ``cudaStream_t`` through
       ``torch.cuda.ExternalStream`` (a no-op when it already is the current stream).
     * ``xpu``: see ``_xpu_stream_scope``; a handle that is not the current stream's is rejected.
     * another accelerator given to an XPU-built extension (``_foreign_stream_scope``): as for cuda,
@@ -381,6 +415,7 @@ def _fallback_stream_scope(device: torch.device, stream, caller: str):
         return nullcontext()
     if device.type == "cuda":
         if isinstance(stream, torch.cuda.Stream):
+            _reject_stream_of_another_device(device, stream, caller)
             return torch.cuda.stream(stream)
         return torch.cuda.stream(torch.cuda.ExternalStream(int(stream), device=device))
     if device.type == "xpu":
@@ -865,6 +900,10 @@ class BaseMoEWrapper(_MoEBase, ABC):
             # Asked of the caller's stream, the one that may be recording (see submit_forward).
             with _fallback_stream_scope(hidden_states.device, cuda_stream, "forward_on_pinned_buffers"):
                 _reject_sync_path_under_capture(hidden_states.device)
+        elif hidden_states.device.type == "xpu":
+            # Nothing is staged here, so only the queue handle matters. Resolved (and a Stream of another device
+            # rejected) before either task is submitted, so a bad stream leaves no half-submitted forward.
+            cuda_stream = _xpu_queue_handle(hidden_states.device, cuda_stream, "forward_on_pinned_buffers")
         incremental = BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
         immediate_task = self.moe.forward_task(
             bsz_slot_tensor.data_ptr(),
@@ -912,9 +951,6 @@ class BaseMoEWrapper(_MoEBase, ABC):
             if bypass:
                 self.cpu_infer.submit(deferred_task)
             else:
-                if hidden_states.device.type == "xpu":
-                    # Nothing is staged here, so only the queue handle matters (a torch.xpu.Stream gives it).
-                    cuda_stream = _xpu_stream_scope(hidden_states.device, cuda_stream, "forward_on_pinned_buffers")[1]
                 self.cpu_infer.submit_with_cuda_stream(cuda_stream, deferred_task)
             BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = True
 

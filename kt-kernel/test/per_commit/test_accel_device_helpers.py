@@ -488,11 +488,13 @@ def _install_fake_cuda(monkeypatch, events, capturing=False):
     """
 
     class Stream:
-        pass
+        def __init__(self, handle=None, device=None):
+            self.handle = handle
+            self.device = device if device is not None else torch.device("cuda", 0)
 
     class ExternalStream(Stream):
         def __init__(self, handle, device=None):
-            self.handle = handle
+            super().__init__(handle, device)
 
     current = {"handle": None}
 
@@ -602,8 +604,9 @@ def _add_fake_xpu_streams(fake, recording):
     whose ``sycl_queue`` is in ``recording`` record."""
 
     class Stream:
-        def __init__(self, sycl_queue):
+        def __init__(self, sycl_queue, device_index=0):
             self.sycl_queue = sycl_queue
+            self.device = torch.device("xpu", device_index)
 
     fake.current_queue = FAKE_SYCL_QUEUE
     fake.Stream = Stream
@@ -682,9 +685,10 @@ def _install_fake_accelerator(monkeypatch, name, capturing=(), handle_attr="npu_
     fake = types.SimpleNamespace(current=0, current_handle=current_handle, events=[])
 
     class Stream:
-        def __init__(self, handle):
+        def __init__(self, handle, device_index=0):
             setattr(self, handle_attr, handle)
             self.handle = handle
+            self.device = types.SimpleNamespace(type=name, index=device_index)
 
     fake.Stream = Stream
     fake.current_device = lambda: fake.current
@@ -831,6 +835,76 @@ def test_bridge_path_rejects_an_xpu_handle_that_is_not_current(monkeypatch):
     with pytest.raises(ValueError, match="current stream"):
         wrapper.sync_forward(_FakeXpuTensor(), other)
     assert events == []
+
+
+@pytest.mark.cpu
+def test_deferred_forward_on_the_bridge_takes_any_queue_handle(monkeypatch):
+    """forward_on_pinned_buffers() stages nothing, so a raw handle that is not the current stream's is fine there.
+    It must not be rejected halfway, after the immediate task was submitted and before the deferred one."""
+    _require_deps()
+    fake = _install_fake_xpu(monkeypatch)
+    _add_fake_xpu_streams(fake, recording=set())
+    events = []
+    wrapper = _make_bridge_wrapper(monkeypatch, events, fake)
+    wrapper.max_deferred_experts_per_token = 1
+    other = FAKE_SYCL_QUEUE + 0x40
+
+    wrapper.forward_on_pinned_buffers(_FakeXpuTensor(), other)
+    assert events == [("submit", "cpu-moe-task"), ("submit_with_cuda_stream", other, FAKE_SYCL_QUEUE)]
+    assert experts_base.BaseMoEWrapper._layer_has_pending_deferred[0] is True
+
+
+def _stream_of_device(monkeypatch, path, device_index):
+    """(wrapper, events, tensor factory, stream on ``device_index``) for one path that takes a Stream object."""
+    device_type = "xpu" if path.startswith("xpu") else path
+    events = []
+    if device_type == "xpu":
+        if path == "xpu-sync":
+            _select_sync_path(monkeypatch, "forced")
+        fake = _install_fake_xpu(monkeypatch)
+        _add_fake_xpu_streams(fake, recording=set())
+        stream = fake.Stream(0x7800, device_index)
+    else:
+        _select_xpu_built_extension(monkeypatch)
+        if path == "cuda":
+            _install_fake_cuda(monkeypatch, events)
+            stream = torch.cuda.Stream(0x1234, device=torch.device("cuda", device_index))
+        else:
+            fake = _install_fake_accelerator(monkeypatch, "npu")
+            events = fake.events
+            stream = fake.Stream(0x3100, device_index)
+    if path == "xpu-bridge":
+        wrapper = _make_bridge_wrapper(monkeypatch, events, fake)
+    else:
+        wrapper = _make_recording_wrapper(monkeypatch, events)
+
+    def tensor(index=None):
+        return _FakeXpuTensor(device=_fake_device(device_type, index))
+
+    return wrapper, events, tensor, stream
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("path", ["xpu-bridge", "xpu-sync", "cuda", "npu"])
+def test_a_stream_of_another_device_is_rejected(monkeypatch, path):
+    """torch runs the copies on the tensors' device, and entering a stream of another device changes only that
+    device's current stream, so the copies would not be ordered with the CPU task. Rejected before anything is
+    staged or submitted; a stream of the tensors' device (not the selected one) is taken."""
+    _require_deps()
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+    wrapper, events, tensor, stream = _stream_of_device(monkeypatch, path, device_index=1)
+    wrapper.max_deferred_experts_per_token = 1
+
+    with pytest.raises(ValueError, match="a stream of [a-z]+:1, but the tensors are on [a-z]+:0"):
+        wrapper.submit_forward(tensor(), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), stream)
+    with pytest.raises(ValueError, match="a stream of [a-z]+:1"):
+        wrapper.sync_forward(tensor(), stream)
+    with pytest.raises(ValueError, match="a stream of [a-z]+:1"):
+        wrapper.forward_on_pinned_buffers(tensor(), stream)
+    assert events == []
+
+    wrapper.submit_forward(tensor(1), torch.zeros(1, 1, dtype=torch.long), torch.ones(1, 1), stream)
+    assert any(event[0] == "stage_copies" for event in events), events
 
 
 @pytest.mark.cpu
