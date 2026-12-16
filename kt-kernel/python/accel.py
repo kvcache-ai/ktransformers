@@ -81,16 +81,31 @@ def synchronize(device: DeviceLike) -> None:
     mod.synchronize(device)
 
 
+def _is_capturing_on(mod: ModuleType, device: torch.device) -> bool:
+    """``mod.is_current_stream_capturing()`` for ``device``, not for the currently selected device.
+
+    The torch call takes no device argument: it asks about the current stream of the current
+    device. An explicit index that is not the current device is queried inside ``mod.device(...)``,
+    which restores the previous device on exit. The common case (no index, or the current one)
+    does not switch devices.
+    """
+    if device.index is None or device.index == mod.current_device():
+        return bool(mod.is_current_stream_capturing())
+    with mod.device(device.index):
+        return bool(mod.is_current_stream_capturing())
+
+
 def is_capturing(device: DeviceLike) -> bool:
     """True iff ``device``'s current stream is being graph-captured; False on any failure.
 
     Never raises: callers use it to decide whether a ``synchronize()`` is legal right now.
     """
     try:
+        device = _as_device(device)
         mod = device_module(device)
         if mod is None:
             return False
-        return bool(mod.is_current_stream_capturing())
+        return _is_capturing_on(mod, device)
     except Exception:
         return False
 

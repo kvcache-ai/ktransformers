@@ -7,6 +7,7 @@ XPU fallback logic in ``kt_kernel.experts_base`` without any GPU: ``torch.xpu`` 
 module so the dispatch logic can be verified on CPU-only CI hosts.
 """
 
+import contextlib
 import importlib.util
 import logging
 import os
@@ -50,11 +51,26 @@ class _FakeStream:
         self.sycl_queue = sycl_queue
 
 
-def _install_fake_xpu(monkeypatch, capturing=False, capture_raises=False):
-    """Replace ``torch.xpu`` with a stand-in that records what the helpers call."""
-    fake = types.SimpleNamespace(calls=[])
+def _install_fake_xpu(monkeypatch, capturing=False, capture_raises=False, current=0):
+    """Replace ``torch.xpu`` with a stand-in that records what the helpers call.
+
+    ``capturing`` is a bool (every device) or a set of device indices whose current stream records.
+    Like torch's, the fake ``is_current_stream_capturing()`` only answers for the selected device.
+    """
+    fake = types.SimpleNamespace(calls=[], current=current)
     fake.is_available = lambda: True
     fake.current_stream = lambda *args, **kwargs: _FakeStream(FAKE_SYCL_QUEUE)
+    fake.current_device = lambda: fake.current
+
+    @contextlib.contextmanager
+    def device(index):
+        previous, fake.current = fake.current, index
+        try:
+            yield
+        finally:
+            fake.current = previous
+
+    fake.device = device
 
     def synchronize(device=None):
         fake.calls.append(("synchronize", device))
@@ -63,7 +79,9 @@ def _install_fake_xpu(monkeypatch, capturing=False, capture_raises=False):
         fake.calls.append(("is_current_stream_capturing",))
         if capture_raises:
             raise RuntimeError("fake torch.xpu: capture query failed")
-        return capturing
+        if isinstance(capturing, bool):
+            return capturing
+        return fake.current in capturing
 
     fake.synchronize = synchronize
     fake.is_current_stream_capturing = is_current_stream_capturing
@@ -173,6 +191,31 @@ def test_fake_xpu_dispatch(monkeypatch):
     assert accel.is_capturing(torch.device("xpu")) is False
     _install_fake_xpu(monkeypatch, capturing=True)
     assert accel.is_capturing(torch.device("xpu")) is True
+
+
+@pytest.mark.cpu
+def test_is_capturing_asks_about_the_requested_device(monkeypatch):
+    """torch's capture query has no device argument; it answers for the selected device only.
+
+    With xpu:0 selected and xpu:1 recording, a check for xpu:1 must see the capture, or the
+    synchronous path would synchronize (or submit) in the middle of it.
+    """
+    _require_deps()
+    fake = _install_fake_xpu(monkeypatch, capturing={1}, current=0)
+    monkeypatch.setattr(experts_base, "_sglang_is_capture_mode", lambda: False)
+
+    assert accel.is_capturing("xpu:1") is True
+    assert accel.is_capturing(torch.device("xpu:0")) is False
+    assert accel.is_capturing("xpu") is False  # no index: the selected device
+    assert experts_base._xpu_is_capturing(torch.device("xpu:1")) is True
+    assert experts_base._xpu_is_capturing(torch.device("xpu:0")) is False
+
+    experts_base._wait_device(torch.device("xpu:1"))
+    assert _synchronize_calls(fake) == [], "xpu:1 is recording; synchronizing it would fail the capture"
+    with pytest.raises(RuntimeError, match="cannot be recorded into an XPU graph"):
+        experts_base._reject_sync_path_under_xpu_capture(torch.device("xpu:1"))
+    experts_base._reject_sync_path_under_xpu_capture(torch.device("xpu:0"))
+    assert fake.current == 0, "the capture checks must restore the selected device"
 
 
 @pytest.mark.cpu

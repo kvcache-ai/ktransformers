@@ -17,6 +17,7 @@ import logging
 import os
 
 from kt_kernel import kt_kernel_ext
+from kt_kernel.accel import _is_capturing_on
 
 logger = logging.getLogger(__name__)
 
@@ -239,15 +240,19 @@ def _wait_device(device: torch.device) -> None:
             return
         torch.cuda.synchronize(device)
     elif device.type == "xpu":
-        if _xpu_is_capturing():
+        if _xpu_is_capturing(device):
             return
         torch.xpu.synchronize(device)
 
 
-def _xpu_is_capturing() -> bool:
-    """True while the current xpu stream, or sglang's capture loop, records a graph."""
+def _xpu_is_capturing(device: torch.device) -> bool:
+    """True while ``device``'s current xpu stream, or sglang's capture loop, records a graph.
+
+    ``device`` matters: torch only reports on the currently selected device, and the input may sit
+    on another one (see ``accel._is_capturing_on``).
+    """
     try:
-        if torch.xpu.is_current_stream_capturing():
+        if _is_capturing_on(torch.xpu, device):
             return True
     except Exception:
         pass
@@ -262,7 +267,7 @@ def _reject_sync_path_under_xpu_capture(device: torch.device) -> None:
     so the task would read inputs that have not been copied yet, and graph replays would never
     submit it again. CUDA and NPU are left as they are.
     """
-    if device.type != "xpu" or not _xpu_is_capturing():
+    if device.type != "xpu" or not _xpu_is_capturing(device):
         return
     raise RuntimeError(
         "kt-kernel: the synchronous CPU-MoE path cannot be recorded into an XPU graph. It submits "
