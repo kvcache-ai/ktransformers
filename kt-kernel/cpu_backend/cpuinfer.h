@@ -38,10 +38,14 @@
 #include "task_queue.h"
 #include "worker_pool.h"
 
-// Python owns a CPUInfer through a std::shared_ptr (see ext_bindings.cpp), so that the stream callbacks the XPU
-// bridge queues can hold it: a callback may run long after Python dropped the object. When nothing owns it through
-// a shared_ptr (a C++ caller's own instance), weak_from_this() is empty and that caller keeps it alive.
+#if defined(KTRANSFORMERS_USE_XPU)
+// In XPU builds Python owns a CPUInfer through a std::shared_ptr (see ext_bindings.cpp), so that the stream callbacks
+// the bridge queues can hold it: a callback may run long after Python dropped the object. When nothing owns it
+// through a shared_ptr (a C++ caller's own instance), weak_from_this() is empty and that caller keeps it alive.
 class CPUInfer : public std::enable_shared_from_this<CPUInfer> {
+#else
+class CPUInfer {
+#endif
  public:
   CPUInfer(int thread_num) {
     printf("CPUInfer[0x%lx]: Hello\n", (intptr_t)this);
@@ -94,7 +98,7 @@ class CPUInfer : public std::enable_shared_from_this<CPUInfer> {
   }
 #ifndef KTRANSFORMERS_CPU_ONLY
   void submit_with_cuda_stream(intptr_t user_cuda_stream, std::pair<intptr_t, intptr_t> params) {
-#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) ||                     \
+#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) || \
     defined(KTRANSFORMERS_USE_MUSA) || defined(KTRANSFORMERS_USE_ROCM) || defined(KTRANSFORMERS_USE_MACA) || \
     defined(KTRANSFORMERS_USE_ASCEND_NPU)
     void (*func)(void*) = (void (*)(void*))params.first;
@@ -128,7 +132,7 @@ class CPUInfer : public std::enable_shared_from_this<CPUInfer> {
   }
 #ifndef KTRANSFORMERS_CPU_ONLY
   void sync_with_cuda_stream(intptr_t user_cuda_stream, size_t allow_n_pending = 0) {
-#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) ||                     \
+#if defined(KTRANSFORMERS_USE_CUDA) || defined(KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS) || \
     defined(KTRANSFORMERS_USE_MUSA) || defined(KTRANSFORMERS_USE_ROCM) || defined(KTRANSFORMERS_USE_MACA) || \
     defined(KTRANSFORMERS_USE_ASCEND_NPU)
     SyncArgs* args = new SyncArgs{this, allow_n_pending};
