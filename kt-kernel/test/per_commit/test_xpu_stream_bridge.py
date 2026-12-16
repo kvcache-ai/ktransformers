@@ -1053,7 +1053,7 @@ def test_cpuinfer_runs_its_queued_tasks_before_it_is_destroyed(bridge_env, mode)
 
 
 _TASK_ROUTING_CHILD = """
-import ctypes, gc, json, os, sys, time
+import ctypes, gc, json, os, sys, time, weakref
 import torch
 
 sys.path[:0] = json.loads(os.environ["KT_TEST_CHILD_PATH"])
@@ -1075,7 +1075,15 @@ config.max_len = 32
 config.gate_proj, config.up_proj, config.down_proj = (w.data_ptr() for w in weights)
 config.gate_scale = 0
 config.pool = cpu_infer.backend_
-moe = ext.moe.AMXInt8_MOE(config)
+
+
+class Owner:  # stands for the tensors an MoE reads in place (AVX2 RAWINT4's weights)
+    pass
+
+
+owner = Owner()
+owner_ref = weakref.ref(owner)
+moe = ext.moe.AMXInt8_MOE(config, owner) if case == "borrowed_held" else ext.moe.AMXInt8_MOE(config)
 if case != "failed_forward":  # an MoE whose weights were never loaded fails its forward ("Not Loaded")
     expert_map = torch.arange(experts, dtype=torch.int64)
     cpu_infer.submit(moe.load_weights_task(expert_map.data_ptr()))
@@ -1134,6 +1142,41 @@ elif case == "mask_freed":
     result["count_after"] = strong_count()
     if result["mask_while_alive"] == [0, 1]:  # the layout above holds; otherwise do not read through it again
         result["mask_after_drop"] = held_mask()
+elif case == "borrowed_held":
+    # The MoE holds what it borrows until it is freed, which a forward queued behind GPU work delays. It is freed on
+    # the thread that ran the forward, without the GIL, so the reference is dropped by the next Python code here.
+    busy = torch.randn((8192, 8192), dtype=torch.bfloat16, device="xpu")
+    torch.matmul(busy, busy)
+    torch.xpu.synchronize()
+    start = time.perf_counter()
+    torch.matmul(busy, busy)
+    torch.xpu.synchronize()
+    matmuls = max(10, round(0.5 / (time.perf_counter() - start)))  # ~0.5 s of GPU work ahead of the forward
+    with torch.xpu.stream(stream):
+        for _ in range(matmuls):
+            torch.matmul(busy, busy)
+        cpu_infer.submit_with_cuda_stream(queue, task)
+    del owner, moe
+    gc.collect()
+    result["queued_when_dropped"] = not stream.query()
+    result["held_while_queued"] = owner_ref() is not None
+    with torch.xpu.stream(stream):
+        cpu_infer.sync_with_cuda_stream(queue, 0)
+    torch.xpu.synchronize()
+    ext.check_xpu_stream_bridge()
+    deadline = time.monotonic() + 5
+    while owner_ref() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    result["released_after_the_forward"] = owner_ref() is None
+    result["count_after"] = strong_count()
+    # Dropped with nothing queued, an MoE releases what it holds at once, on this thread.
+    second = Owner()
+    second_ref = weakref.ref(second)
+    other = ext.moe.AMXInt8_MOE(config, second)
+    del second
+    result["second_held"] = second_ref() is not None
+    del other
+    result["second_released_at_once"] = second_ref() is None
 elif case == "args_untouched":
     # Each task adapter the MoE has, through both submit paths. An adapter that still read the instance from its
     # arguments would dereference null here.
@@ -1250,6 +1293,20 @@ def test_the_mask_copy_is_freed_with_its_moe(bridge_env):
     assert result["mask_while_alive"] == [0, 1], f"the control block layout is not the one expected: {result}"
     assert result["count_after"] == 0, result
     assert result["mask_after_drop"] is None, f"the MoE is gone but its mask copy is not: {result}"
+
+
+@pytest.mark.xpu
+@pytest.mark.parametrize("mode", ["l0", "host_task"])
+def test_an_moe_holds_what_it_borrows_until_its_queued_work_ran(bridge_env, mode):
+    """AVX2 RAWINT4 reads its weights in place, through pointers the wrapper's tensors own. Queued (and recorded)
+    work keeps the MoE alive after Python drops it, so the MoE holds the owner it is given for as long as it lives,
+    and releases it once that work has run, from a thread without the GIL."""
+    result = _run_task_routing_child(mode, "borrowed_held")
+    assert result["queued_when_dropped"], f"[{mode}] the setup did not hold: {result}"
+    assert result["held_while_queued"], f"[{mode}] the owner went before the forward that reads it ran: {result}"
+    assert result["released_after_the_forward"], f"[{mode}] the owner outlived its MoE: {result}"
+    assert result["count_after"] == 0, result
+    assert result["second_held"] and result["second_released_at_once"], result
 
 
 @pytest.mark.xpu

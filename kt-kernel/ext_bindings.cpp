@@ -26,6 +26,9 @@
 #include "cpu_backend/ascend_callback_worker.h"
 #endif
 #if defined(KTRANSFORMERS_USE_XPU)
+#include <mutex>
+#include <utility>
+
 #include "cpu_backend/vendors/xpu.h"
 // The CPUInfer a task adapter enqueues on: the one its submit or launch names (CPUInfer::submitted_to), because every
 // submit of a task shares its Args. The other builds read the field CPUInfer::submit() wrote into them, as before.
@@ -203,24 +206,75 @@ std::vector<std::vector<T*>> uint_to_void_ptr_nested(const std::vector<std::vect
       })
 
 #if defined(KTRANSFORMERS_USE_XPU)
+// Drops a Python reference from any thread. The last owner of a MoE can be a CPU worker or a bridge thread, which
+// must not take the GIL: ~CPUInfer waits for its queued tasks and may hold it. So without the GIL the reference is
+// handed to the interpreter's main thread (Py_AddPendingCall), which drops it the next time it runs Python code.
+namespace kt_py_release {
+struct State {
+  std::mutex mu;
+  std::vector<PyObject*> pending;
+  bool scheduled = false;  // a drain() is queued, or about to be
+};
+
+State& state() {
+  static State* const instance = new State();  // never deleted: a worker may release during static destruction
+  return *instance;
+}
+
+int drain(void*) {  // run by the interpreter, holding the GIL
+  std::vector<PyObject*> objects;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    objects.swap(state().pending);
+    state().scheduled = false;
+  }
+  for (PyObject* obj : objects) Py_DECREF(obj);
+  return 0;
+}
+
+void release(PyObject* obj) {
+  if (obj == nullptr || !Py_IsInitialized()) return;          // the interpreter is gone (or going): leak it
+  if (py::detail::get_thread_state_unchecked() != nullptr) {  // this thread holds the GIL
+    Py_DECREF(obj);
+    return;
+  }
+  bool schedule = false;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    state().pending.push_back(obj);
+    schedule = !std::exchange(state().scheduled, true);
+  }
+  if (schedule && Py_AddPendingCall(&drain, nullptr) != 0) {
+    std::lock_guard<std::mutex> lock(state().mu);
+    state().scheduled = false;  // the interpreter's queue is full: the next release() tries again
+  }
+}
+}  // namespace kt_py_release
+
 // A bridged or queued task keeps its MoE alive after Python drops the wrapper (register_task_owner, enqueue_owned),
 // but the expert mask the config points to is the wrapper's tensor. So the MoE gets its own copy, freed with it. The
-// mask is fixed once the config is built: num_gpu_experts is computed from it there.
+// mask is fixed once the config is built: num_gpu_experts is computed from it there. Likewise `borrowed`, the owner
+// of memory the MoE reads in place through its config's pointers (AVX2 RAWINT4's per-expert weights), is held until
+// the MoE is freed, so for as long as queued or recorded work can still read it.
 template <class MoeClass, class Config>
-std::shared_ptr<MoeClass> make_moe_with_own_mask(Config config) {
+std::shared_ptr<MoeClass> make_moe_for_python(Config config, py::object borrowed) {
   std::shared_ptr<std::vector<uint8_t>> mask;
   if (config.gpu_experts_mask != nullptr) {
     mask = std::make_shared<std::vector<uint8_t>>(config.gpu_experts_mask, config.gpu_experts_mask + config.expert_num);
     config.gpu_experts_mask = mask->data();
   }
+  MoeClass* moe = new MoeClass(config);
+  PyObject* owner = borrowed.is_none() ? nullptr : borrowed.inc_ref().ptr();
   // The deleter lives as long as the MoE's control block, which the forward tasks' never-freed Args keep through their
-  // weak_ptr: it frees the mask together with the MoE, not with the control block.
-  return std::shared_ptr<MoeClass>(new MoeClass(config), [mask = std::move(mask)](MoeClass* moe) mutable {
-    delete moe;
+  // weak_ptr: it frees the mask and releases the owner together with the MoE, not with the control block.
+  return std::shared_ptr<MoeClass>(moe, [mask = std::move(mask), owner](MoeClass* m) mutable {
+    delete m;
     mask.reset();
+    kt_py_release::release(std::exchange(owner, nullptr));
   });
 }
-#define KT_MOE_INIT(MoeClass, Config) py::init(&make_moe_with_own_mask<MoeClass, Config>)
+#define KT_MOE_INIT(MoeClass, Config) \
+  py::init(&make_moe_for_python<MoeClass, Config>), py::arg("config"), py::arg("borrowed") = py::none()
 #else
 #define KT_MOE_INIT(MoeClass, Config) py::init<Config>()
 #endif
