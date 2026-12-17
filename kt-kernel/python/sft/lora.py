@@ -151,12 +151,15 @@ def _collect_kt_full_weight_params(wrappers) -> list[nn.Parameter]:
     if wrappers:
         for wrapper in wrappers:
             if getattr(wrapper, "_full_weight_grad", False) and wrapper.wrapper is not None:
-                if wrapper.wrapper.gate_proj_buf is not None:
-                    params.append(wrapper.wrapper.gate_proj_buf)
-                if wrapper.wrapper.up_proj_buf is not None:
-                    params.append(wrapper.wrapper.up_proj_buf)
-                if wrapper.wrapper.down_proj_buf is not None:
-                    params.append(wrapper.wrapper.down_proj_buf)
+                if getattr(wrapper.wrapper, "is_packed_full_weight", False):
+                    params.extend(p for _, p in wrapper.wrapper.iter_full_weight_named_params())
+                else:
+                    if wrapper.wrapper.gate_proj_buf is not None:
+                        params.append(wrapper.wrapper.gate_proj_buf)
+                    if wrapper.wrapper.up_proj_buf is not None:
+                        params.append(wrapper.wrapper.up_proj_buf)
+                    if wrapper.wrapper.down_proj_buf is not None:
+                        params.append(wrapper.wrapper.down_proj_buf)
 
     return params
 
@@ -231,11 +234,16 @@ def get_kt_named_trainable_params(model: nn.Module) -> list[tuple[str, nn.Parame
         prefix = f"kt.layers.{layer_idx}.experts"
         backend = getattr(wrapper, "wrapper", None)
         if getattr(wrapper, "_full_weight_grad", False) and backend is not None:
-            for name, parameter in (
-                ("gate_proj", getattr(backend, "gate_proj_buf", None)),
-                ("up_proj", getattr(backend, "up_proj_buf", None)),
-                ("down_proj", getattr(backend, "down_proj_buf", None)),
-            ):
+            named_base = (
+                backend.iter_full_weight_named_params()
+                if getattr(backend, "is_packed_full_weight", False)
+                else (
+                    ("gate_proj", getattr(backend, "gate_proj_buf", None)),
+                    ("up_proj", getattr(backend, "up_proj_buf", None)),
+                    ("down_proj", getattr(backend, "down_proj_buf", None)),
+                )
+            )
+            for name, parameter in named_base:
                 if isinstance(parameter, nn.Parameter):
                     owned_names[id(parameter)] = f"{prefix}.base.{name}"
         fused = getattr(wrapper, "_fused_expert_lora_params", None) or ()
