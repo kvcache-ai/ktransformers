@@ -194,7 +194,8 @@ struct BufferBBF16Impl {
     pack_block(strip.data(), k, n_block_begin, n_block_size);
   }
 
-  void to_mat(ggml_bf16_t* dst, int ith, int nth) const {
+  void to_mat_strided(ggml_bf16_t* dst, int dst_stride, int ith, int nth) const {
+    assert(dst_stride >= k);
     auto [n_start, n_end] = K::split_range_n(n, ith, nth);
     int n_block_begin = n_start;
     int n_block_size = n_end - n_block_begin;
@@ -206,19 +207,23 @@ struct BufferBBF16Impl {
         int k_block_size = std::min(K_BLOCK, k - k_block_begin);
         for (int k_begin = 0; k_begin < k_block_size; k_begin += K_STEP) {
           const ggml_bf16_t* tile_src =
-              b + n_block_begin * k + k_block_begin * n_block_size + n_begin * k_block_size + k_begin * N_STEP;
+              b + static_cast<size_t>(n_block_begin) * k + static_cast<size_t>(k_block_begin) * n_block_size +
+              static_cast<size_t>(n_begin) * k_block_size + static_cast<size_t>(k_begin) * N_STEP;
           memcpy(tile_copy, tile_src, sizeof(tile_copy));
           transpose_16x16_32bit((__m512i*)tile_copy);
           transpose_16x16_32bit((__m512i*)(tile_copy + TILE_N * K_STEP));
           for (int i = 0; i < N_STEP; i++) {
             __m512i* s = (__m512i*)(tile_copy + i * K_STEP);
-            __m512i* d = (__m512i*)(dst + (size_t)(n_block_begin + n_begin + i) * k + k_block_begin + k_begin);
+            __m512i* d = (__m512i*)(dst + static_cast<size_t>(n_block_begin + n_begin + i) * dst_stride +
+                                    k_block_begin + k_begin);
             avx512_copy_32xbf16(s, d);
           }
         }
       }
     }
   }
+
+  void to_mat(ggml_bf16_t* dst, int ith, int nth) const { to_mat_strided(dst, k, ith, nth); }
 
   void from_bb_transposed(const BufferBBF16Impl& src, int ith, int nth) {
     assert(n == src.k && k == src.n);

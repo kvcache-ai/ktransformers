@@ -2412,13 +2412,14 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
                 calls++;
               };
 
+              const bool packed_grad = sft_config_.full_weight_packed;
               if (do_down) {
                 const ggml_bf16_t* intermediate = cache.intermediate_cache + pos_start * I;
                 profile_operation(timings.pack_b_ns, timings.pack_b_calls, [&] {
                   DWeightKernel::pack_b_transposed(b, intermediate, I, i_start, i_count, routes);
                 });
 
-                ggml_bf16_t* down_dst = gdp + static_cast<size_t>(expert_idx) * H * F;
+                ggml_bf16_t* down_dst = gdp + static_cast<size_t>(expert_idx) * H * (packed_grad ? I : F);
                 for (int h_tile = 0; h_tile < h_tiles; ++h_tile) {
                   const int h_start = h_tile * TILE_M;
                   const int h_count = std::min(TILE_M, H - h_start);
@@ -2426,8 +2427,13 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
                     DWeightKernel::multiply(padded_k, scratch.c0(), shared_grad_output, b, h_start, 0);
                   });
                   profile_operation(timings.store_ns, timings.store_calls, [&] {
-                    DWeightKernel::store_bf16(scratch.c0(), down_dst + static_cast<size_t>(h_start) * F + i_start, F,
-                                              h_count, i_count, accumulate_optimizer_grads, optimizer_grad_scale);
+                    if (packed_grad) {
+                      DWeightKernel::store_bf16_packed_tile(scratch.c0(), down_dst, H, I, h_start, i_start,
+                                                            accumulate_optimizer_grads, optimizer_grad_scale);
+                    } else {
+                      DWeightKernel::store_bf16(scratch.c0(), down_dst + static_cast<size_t>(h_start) * F + i_start, F,
+                                                h_count, i_count, accumulate_optimizer_grads, optimizer_grad_scale);
+                    }
                   });
                 }
                 return;
@@ -2440,8 +2446,9 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
                 DWeightKernel::pack_a_transposed(a1, up_grad, I, i_start, i_count, routes);
               });
 
-              ggml_bf16_t* gate_dst = ggp + static_cast<size_t>(expert_idx) * F * H;
-              ggml_bf16_t* up_dst = gup_ptr + static_cast<size_t>(expert_idx) * F * H;
+              const size_t gu_stride = static_cast<size_t>(expert_idx) * (packed_grad ? I : F) * H;
+              ggml_bf16_t* gate_dst = ggp + gu_stride;
+              ggml_bf16_t* up_dst = gup_ptr + gu_stride;
               for (int h_tile = 0; h_tile < h_tiles; ++h_tile) {
                 const int h_start = h_tile * TILE_N;
                 const int h_count = std::min(TILE_N, H - h_start);
@@ -2450,10 +2457,17 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
                   DWeightKernel::multiply(padded_k, scratch.c1(), a1, shared_input, 0, h_start);
                 });
                 profile_operation(timings.store_ns, timings.store_calls, [&] {
-                  DWeightKernel::store_bf16(scratch.c0(), gate_dst + static_cast<size_t>(i_start) * H + h_start, H,
-                                            i_count, h_count, accumulate_optimizer_grads, optimizer_grad_scale);
-                  DWeightKernel::store_bf16(scratch.c1(), up_dst + static_cast<size_t>(i_start) * H + h_start, H,
-                                            i_count, h_count, accumulate_optimizer_grads, optimizer_grad_scale);
+                  if (packed_grad) {
+                    DWeightKernel::store_bf16_packed_tile(scratch.c0(), gate_dst, I, H, i_start, h_start,
+                                                          accumulate_optimizer_grads, optimizer_grad_scale);
+                    DWeightKernel::store_bf16_packed_tile(scratch.c1(), up_dst, I, H, i_start, h_start,
+                                                          accumulate_optimizer_grads, optimizer_grad_scale);
+                  } else {
+                    DWeightKernel::store_bf16(scratch.c0(), gate_dst + static_cast<size_t>(i_start) * H + h_start, H,
+                                              i_count, h_count, accumulate_optimizer_grads, optimizer_grad_scale);
+                    DWeightKernel::store_bf16(scratch.c1(), up_dst + static_cast<size_t>(i_start) * H + h_start, H,
+                                              i_count, h_count, accumulate_optimizer_grads, optimizer_grad_scale);
+                  }
                 });
               }
             },
@@ -3212,6 +3226,94 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     }
   }
 
+  void unpack_forward_weights_to_full_bf16(void* gate_dst, void* up_dst, void* down_dst, int full_intermediate_size,
+                                           int intermediate_offset) const {
+    if constexpr (!kSupportsDirectBf16Reload) {
+      throw std::runtime_error("unpack_forward_weights_to_full_bf16 requires GemmKernel224BF16");
+    } else {
+      const int H = config_.hidden_size;
+      const int I = config_.intermediate_size;
+      if (gate_dst == nullptr || up_dst == nullptr || down_dst == nullptr) {
+        throw std::runtime_error("unpack_forward_weights_to_full_bf16 requires all three destination pointers");
+      }
+      if (intermediate_offset < 0 || full_intermediate_size < intermediate_offset + I) {
+        throw std::runtime_error("invalid TP slice for unpack_forward_weights_to_full_bf16");
+      }
+
+      const auto* physical_to_logical_map = static_cast<const uint64_t*>(config_.physical_to_logical_map);
+      auto* gate = static_cast<ggml_bf16_t*>(gate_dst);
+      auto* up = static_cast<ggml_bf16_t*>(up_dst);
+      auto* down = static_cast<ggml_bf16_t*>(down_dst);
+      auto pool = config_.pool->get_subpool(tp_part_idx);
+
+      const int gate_up_nth = T::recommended_nth(I);
+      pool->do_work_stealing_job(
+          gate_up_nth * config_.expert_num, nullptr,
+          [&, gate_up_nth, physical_to_logical_map](int task_id) {
+            const int physical_expert = task_id / gate_up_nth;
+            const int ith = task_id % gate_up_nth;
+            const size_t logical_expert = expert_map(physical_to_logical_map, physical_expert);
+            const size_t dst_offset =
+                logical_expert * full_intermediate_size * H + static_cast<size_t>(intermediate_offset) * H;
+            gate_bb_[physical_expert]->to_mat_strided(gate + dst_offset, H, ith, gate_up_nth);
+            up_bb_[physical_expert]->to_mat_strided(up + dst_offset, H, ith, gate_up_nth);
+          },
+          nullptr);
+
+      const int down_nth = T::recommended_nth(H);
+      pool->do_work_stealing_job(
+          down_nth * config_.expert_num, nullptr,
+          [&, down_nth, physical_to_logical_map](int task_id) {
+            const int physical_expert = task_id / down_nth;
+            const int ith = task_id % down_nth;
+            const size_t logical_expert = expert_map(physical_to_logical_map, physical_expert);
+            const size_t dst_offset = logical_expert * H * full_intermediate_size + intermediate_offset;
+            down_bb_[physical_expert]->to_mat_strided(down + dst_offset, full_intermediate_size, ith, down_nth);
+          },
+          nullptr);
+    }
+  }
+
+  void transform_pool_buffer(const void* src_ptr, void* dst_ptr, int proj, bool pack) const {
+    if constexpr (!kSupportsDirectBf16Reload) {
+      throw std::runtime_error("pack/unpack_pool_buffer requires GemmKernel224BF16");
+    } else {
+      if (src_ptr == nullptr || dst_ptr == nullptr || src_ptr == dst_ptr) {
+        throw std::invalid_argument("pack/unpack_pool_buffer requires distinct non-null src_ptr and dst_ptr");
+      }
+      const void* pool_ptr = pack ? dst_ptr : src_ptr;
+      if (reinterpret_cast<uintptr_t>(pool_ptr) % 64 != 0) {
+        throw std::invalid_argument("pack/unpack_pool_buffer requires 64-byte aligned pool buffer");
+      }
+      const int n = (proj == 2) ? config_.hidden_size : config_.intermediate_size;
+      const int k = (proj == 2) ? config_.intermediate_size : config_.hidden_size;
+      if (n % 32 != 0 || k % 32 != 0) {
+        throw std::runtime_error("pack/unpack_pool_buffer requires n and k to be multiples of 32");
+      }
+      const size_t expert_bytes = Base::forward_weight_expert_bytes_for(proj);
+      const auto* p2l = static_cast<const uint64_t*>(config_.physical_to_logical_map);
+      auto* row_base = const_cast<ggml_bf16_t*>(static_cast<const ggml_bf16_t*>(pack ? src_ptr : dst_ptr));
+      auto* pool_base = const_cast<uint8_t*>(static_cast<const uint8_t*>(pool_ptr));
+      const int nth = T::recommended_nth(n);
+      config_.pool->get_subpool(tp_part_idx)
+          ->do_work_stealing_job(
+              nth * config_.expert_num, nullptr,
+              [&, n, k, nth, expert_bytes, p2l, row_base, pool_base, pack](int task_id) {
+                const int phys = task_id / nth;
+                const int ith = task_id % nth;
+                const size_t logical = expert_map(p2l, phys);
+                typename T::BufferB bb(n, k, pool_base + static_cast<size_t>(phys) * expert_bytes);
+                ggml_bf16_t* row_exp = row_base + logical * static_cast<size_t>(n) * k;
+                if (pack) {
+                  bb.from_mat_strided(row_exp, k, ith, nth);
+                } else {
+                  bb.to_mat_strided(row_exp, k, ith, nth);
+                }
+              },
+              nullptr);
+    }
+  }
+
   /**
    * @brief Standalone method for async backward BB repack (Phase 2).
    * Called from TP_MOE_SFT::submit_backward_repack() on a separate thread.
@@ -3255,6 +3357,20 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     shared.ensure_numa_count(tp_part_idx + 1);
     shared.pools[tp_part_idx].bwd_bb_owner_layer = config_.layer_idx;
   }
+
+  void reset_shared_backward_bb_owner() {
+    if (!config_.share_backward_bb || kIsMXFP4Backend) return;
+    auto& shared = SFTSharedPools::instance();
+    std::lock_guard<std::mutex> owner_guard(shared.bwd_bb_mu);
+    shared.ensure_numa_count(tp_part_idx + 1);
+    if (shared.pools[tp_part_idx].bwd_bb_owner_layer == config_.layer_idx) {
+      shared.pools[tp_part_idx].bwd_bb_owner_layer = -1;
+    }
+  }
+
+  void mark_backward_weights_unprepared() { backward_weights_prepared_ = false; }
+
+  int cache_stack_depth() const { return cache_stack_top_; }
 
   /**
    * @brief Set base weight pointers for TP partitioning.

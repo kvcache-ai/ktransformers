@@ -296,6 +296,7 @@ struct GeneralMOEConfig {
   bool load = false;
   bool share_backward_bb = false;
   bool share_cache_pool = false;
+  bool full_weight_packed = false;
 
   // Internal allocation policy selected by the SFT constructor, before base
   // buffers are allocated. Not exposed as a Python/YAML configuration option.

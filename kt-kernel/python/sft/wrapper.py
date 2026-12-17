@@ -613,6 +613,34 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
     # Native FP8 and RAWINT4 use kt_weight_path as raw-checkpoint provenance,
     # not as a pre-packed .kt directory.
     use_kt_weight_path = kt_weight_path is not None and expert_weight_format not in {"fp8", "rawint4"}
+    from .config import normalize_full_weight_storage, validate_packed_full_weight_storage
+
+    full_weight_storage = normalize_full_weight_storage(getattr(cfg, "kt_full_weight_storage", "legacy"))
+    if full_weight_storage == "packed":
+        validate_packed_full_weight_storage(
+            storage=full_weight_storage,
+            backend=kt_method,
+            expert_weight_format=expert_weight_format,
+            full_weight_grad=full_weight_grad,
+            lora_rank=lora_rank,
+            train_mode=train_mode,
+            num_gpu_experts=requested_num_gpu_experts,
+            use_lora_experts=use_lora_experts,
+            check_lora_rank_in_full_mode=True,
+        )
+        if hidden_size % 32 != 0:
+            raise ValueError(f"kt_full_weight_storage='packed' requires hidden_size % 32 == 0, got {hidden_size}")
+        if (
+            threadpool_count < 1
+            or moe_config.intermediate_size % threadpool_count != 0
+            or (moe_config.intermediate_size // threadpool_count) % 32 != 0
+        ):
+            raise ValueError(
+                "kt_full_weight_storage='packed' requires every TP intermediate slice divisible by 32; "
+                f"intermediate_size={moe_config.intermediate_size}, threadpool_count={threadpool_count}"
+            )
+        if use_kt_weight_path:
+            raise ValueError("kt_full_weight_storage='packed' does not support direct .kt kt_weight_path loading")
     if use_kt_weight_path:
         logger.info(
             "Loading %s weights from kt_weight_path: %s",
@@ -989,6 +1017,7 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
 
                 # These flags are consumed while the C++ config is built.
                 wrapper.share_backward_bb = cfg.kt_share_backward_bb
+                wrapper.kt_full_weight_storage = full_weight_storage
                 wrapper.reuse_checkpoint_forward = reuse_checkpoint_forward
                 wrapper.activation_policy = activation_policy
                 wrapper.share_cache_pool = not cpu_activation_retain
@@ -1042,11 +1071,18 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
                     )
 
                 if full_weight_grad:
-                    wrapper.init_full_weight_grad_buffers(
-                        gate_proj=wrapper.gate_proj if wrapper.gate_proj is not None else gate_proj,
-                        up_proj=wrapper.up_proj if wrapper.up_proj is not None else up_proj,
-                        down_proj=wrapper.down_proj if wrapper.down_proj is not None else down_proj,
-                    )
+                    if full_weight_storage == "packed":
+                        # Release row-major load tensors before allocating packed gradient buffers.
+                        gate_proj = None
+                        up_proj = None
+                        down_proj = None
+                        wrapper.init_full_weight_grad_buffers()
+                    else:
+                        wrapper.init_full_weight_grad_buffers(
+                            gate_proj=wrapper.gate_proj if wrapper.gate_proj is not None else gate_proj,
+                            up_proj=wrapper.up_proj if wrapper.up_proj is not None else up_proj,
+                            down_proj=wrapper.down_proj if wrapper.down_proj is not None else down_proj,
+                        )
                 else:
                     wrapper.gate_proj = None
                     wrapper.up_proj = None

@@ -228,6 +228,37 @@ class BF16DWeightKernel {
       }
     }
   }
+
+  static void store_bf16_packed_tile(const float* source, ggml_bf16_t* packed_expert_base, int n, int k, int n_begin,
+                                     int k_begin, bool accumulate = false, float scale = 1.0f) {
+    using BB = Kernel::BufferB;
+    static_assert(M_STEP == BB::N_STEP && N_STEP == BB::K_STEP && N_STEP == 32,
+                  "store_bf16_packed_tile requires 32x32 BF16 tiles");
+    assert(n % BB::N_STEP == 0 && k % BB::K_STEP == 0);
+    assert(n_begin % BB::N_STEP == 0 && k_begin % BB::K_STEP == 0);
+    const int n_block_begin = (n_begin / BB::N_BLOCK) * BB::N_BLOCK;
+    const int n_within = n_begin - n_block_begin;
+    const int n_block_size = std::min(BB::N_BLOCK, n - n_block_begin);
+    const int k_block_begin = (k_begin / BB::K_BLOCK) * BB::K_BLOCK;
+    const int k_within = k_begin - k_block_begin;
+    const int k_block_size = std::min(BB::K_BLOCK, k - k_block_begin);
+    ggml_bf16_t* tile_dst = packed_expert_base + static_cast<size_t>(n_block_begin) * k +
+                            static_cast<size_t>(k_block_begin) * n_block_size +
+                            static_cast<size_t>(n_within) * k_block_size + static_cast<size_t>(k_within) * BB::N_STEP;
+
+    alignas(64) ggml_bf16_t tile[M_STEP * N_STEP];
+    if (accumulate) {
+      std::memcpy(tile, tile_dst, sizeof(tile));
+      transpose_16x16_32bit(reinterpret_cast<__m512i*>(tile));
+      transpose_16x16_32bit(reinterpret_cast<__m512i*>(tile + BB::TILE_N * BB::K_STEP));
+    }
+
+    store_bf16(source, tile, N_STEP, M_STEP, N_STEP, accumulate, scale);
+
+    transpose_16x16_32bit(reinterpret_cast<__m512i*>(tile));
+    transpose_16x16_32bit(reinterpret_cast<__m512i*>(tile + BB::TILE_N * BB::K_STEP));
+    std::memcpy(tile_dst, tile, sizeof(tile));
+  }
 };
 
 }  // namespace amx

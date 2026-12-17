@@ -545,6 +545,10 @@ class KTMoEFunction(torch.autograd.Function):
                 grad_weights = gw_rows.to(dtype=torch.bfloat16).view(ctx.weights_shape).to(dtype=ctx.weights_dtype)
                 dump_backward(ctx.layer_idx, rank, gi_rows, gw_rows)
                 if rank == 0:
+                    if getattr(ctx.wrapper, "is_packed_full_weight", False):
+                        raise RuntimeError(
+                            "KT_DEBUG_DUMP_DIR dump_dw is not supported when kt_full_weight_storage='packed'"
+                        )
                     dump_dw(
                         ctx.layer_idx,
                         (ctx.wrapper.grad_gate_proj_buf, ctx.wrapper.grad_up_proj_buf, ctx.wrapper.grad_down_proj_buf),

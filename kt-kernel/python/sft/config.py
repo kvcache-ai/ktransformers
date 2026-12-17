@@ -56,6 +56,63 @@ _KNOWN_SFT_BACKENDS = {
 ActivationRetention = Literal["retain", "recompute"]
 ExpertWeightFormat = Literal["bf16", "int8", "fp8", "rawint4", "mxfp4"]
 WeightLifecycle = Literal["persistent", "ephemeral"]
+FullWeightStorage = Literal["legacy", "packed"]
+_VALID_FULL_WEIGHT_STORAGE = ("legacy", "packed")
+
+
+def normalize_full_weight_storage(value: Any) -> str:
+    """Normalize and validate kt_full_weight_storage ('legacy' or 'packed')."""
+    if value is None:
+        return "legacy"
+    if not isinstance(value, str):
+        raise ValueError(f"kt_full_weight_storage must be one of {list(_VALID_FULL_WEIGHT_STORAGE)}, got {value!r}")
+    normalized = value.strip().lower()
+    if normalized not in _VALID_FULL_WEIGHT_STORAGE:
+        raise ValueError(f"kt_full_weight_storage must be one of {list(_VALID_FULL_WEIGHT_STORAGE)}, got {value!r}")
+    return normalized
+
+
+def validate_packed_full_weight_storage(
+    *,
+    storage: Any,
+    backend: str | None,
+    expert_weight_format: str | None = None,
+    full_weight_grad: bool,
+    lora_rank: int | None,
+    train_mode: str | None = "full",
+    num_gpu_experts: int | None = 0,
+    use_lora_experts: bool = False,
+    check_lora_rank_in_full_mode: bool = True,
+) -> str:
+    """Validate all preconditions required when kt_full_weight_storage='packed'."""
+    mode = normalize_full_weight_storage(storage)
+    if mode == "legacy":
+        return mode
+    if str(backend or "").lower() not in {"amxbf16", "amxbf16_sft"}:
+        raise ValueError(f"kt_full_weight_storage='packed' requires the AMXBF16 backend, got {backend!r}")
+    if expert_weight_format is not None and str(expert_weight_format).lower() != "bf16":
+        raise ValueError(
+            f"kt_full_weight_storage='packed' requires kt_expert_weight_format='bf16', got {expert_weight_format!r}"
+        )
+    if train_mode != "full" or not bool(full_weight_grad):
+        raise ValueError(
+            "kt_full_weight_storage='packed' requires full fine-tuning "
+            f"(kt_train_mode='full', full_weight_grad=True, lora_rank=0); got train_mode={train_mode!r}, "
+            f"full_weight_grad={full_weight_grad!r}, lora_rank={lora_rank!r}"
+        )
+    if check_lora_rank_in_full_mode and int(lora_rank or 0) != 0:
+        raise ValueError(f"kt_full_weight_storage='packed' requires lora_rank == 0, got {lora_rank!r}")
+    if int(num_gpu_experts or 0) != 0:
+        raise ValueError(f"kt_full_weight_storage='packed' requires kt_num_gpu_experts == 0, got {num_gpu_experts!r}")
+    if bool(use_lora_experts):
+        raise ValueError("kt_full_weight_storage='packed' does not support kt_use_lora_experts=True")
+    if os.environ.get("KT_SHM_HUB", "0") == "1":
+        raise ValueError("kt_full_weight_storage='packed' is not supported when KT_SHM_HUB=1")
+    if os.environ.get("KT_GPU_EXPERTS", "0") == "1":
+        raise ValueError("kt_full_weight_storage='packed' is not supported when KT_GPU_EXPERTS=1")
+    if os.environ.get("KT_DEBUG_DUMP_DIR"):
+        raise ValueError("kt_full_weight_storage='packed' is not supported when KT_DEBUG_DUMP_DIR is set")
+    return mode
 
 
 @dataclass(frozen=True)
@@ -292,6 +349,7 @@ class KTConfig:
     kt_full_weight_grad: bool | None = (
         None  # auto-set True when train_mode in (full, hybrid)
     )
+    kt_full_weight_storage: FullWeightStorage | str = "legacy"  # "legacy" | "packed"
 
     # LoRA Experts (GPU-side extra experts)
     kt_use_lora_experts: bool | None = None
@@ -706,3 +764,17 @@ class KTConfig:
                 raise ValueError(
                     "kt_weight_lifecycle='ephemeral' is supported only for INT8 .kt weights"
                 )
+        # LLaMA-Factory forwards its default lora_rank even for finetuning_type='full'
+        # (normalized to 0 in wrapper.py when train_mode == 'full'), so strict lora_rank==0
+        # enforcement for train_mode=='full' runs in wrapper.py and AMXSFTMoEWrapper.
+        self.kt_full_weight_storage = validate_packed_full_weight_storage(
+            storage=self.kt_full_weight_storage,
+            backend=self.kt_backend,
+            expert_weight_format=self.kt_expert_weight_format,
+            full_weight_grad=bool(self.kt_full_weight_grad),
+            lora_rank=self.kt_lora_rank,
+            train_mode=self.kt_train_mode,
+            num_gpu_experts=self.kt_num_gpu_experts,
+            use_lora_experts=bool(self.kt_use_lora_experts),
+            check_lora_rank_in_full_mode=False,
+        )

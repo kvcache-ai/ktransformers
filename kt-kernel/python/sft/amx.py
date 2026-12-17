@@ -21,6 +21,7 @@ from kt_kernel_ext.moe import MOESFTConfig
 logger = logging.getLogger(__name__)
 
 from ..utils.loader import BF16SafeTensorLoader, MXFP4SafeTensorLoader, SafeTensorLoader
+from .config import validate_packed_full_weight_storage
 
 try:
     from kt_kernel_ext.moe import (
@@ -119,6 +120,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         zero_point: bool = True,
         full_weight_grad: bool = False,
         swiglu_limit: float = 0.0,
+        full_weight_storage: str = "legacy",
     ):
         if not _HAS_AMX_SFT_SUPPORT and not (
             is_mxfp4_sft_method(method)
@@ -150,6 +152,7 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             lora_dropout=lora_dropout,
             max_cache_depth=max_cache_depth,
             full_weight_grad=full_weight_grad,
+            full_weight_storage=full_weight_storage,
         )
 
         self.method = method
@@ -224,6 +227,9 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             self.group_size = 32
             self.zero_point = False
 
+        if getattr(self, "is_packed_full_weight", False):
+            self._validate_packed_storage()
+
         if method not in _SFT_METHOD_TO_CLASS:
             raise ValueError(f"Unknown SFT method: {method}. Supported: {list(_SFT_METHOD_TO_CLASS.keys())}")
 
@@ -239,6 +245,45 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         self.down_scale: Optional[torch.Tensor] = None
 
         self._moe_class = moe_class
+
+    def _validate_packed_storage(self) -> None:
+        validate_packed_full_weight_storage(
+            storage=self.kt_full_weight_storage,
+            backend=self.method,
+            full_weight_grad=self._full_weight_grad,
+            lora_rank=self.lora_rank,
+            train_mode="full",
+            num_gpu_experts=self.num_gpu_experts,
+        )
+        if self.hidden_size % 32 != 0:
+            raise ValueError(f"kt_full_weight_storage='packed' requires hidden_size % 32 == 0, got {self.hidden_size}")
+        if self.threadpool_count < 1 or self.moe_intermediate_size % self.threadpool_count != 0:
+            raise ValueError(
+                "kt_full_weight_storage='packed' requires moe_intermediate_size divisible by threadpool_count"
+            )
+        if (self.moe_intermediate_size // self.threadpool_count) % 32 != 0:
+            raise ValueError(
+                "kt_full_weight_storage='packed' requires intermediate_size_per_tp % 32 == 0, "
+                f"got {self.moe_intermediate_size // self.threadpool_count}"
+            )
+
+    def unpack_full_weights_into(self, gate_dst: torch.Tensor, up_dst: torch.Tensor, down_dst: torch.Tensor) -> None:
+        if self.moe is None:
+            raise RuntimeError("C++ MOE instance is not initialized")
+        self.moe.unpack_forward_weights_to_full_bf16(
+            gate_dst.data_ptr(), up_dst.data_ptr(), down_dst.data_ptr(), self.moe_intermediate_size, 0, -1
+        )
+
+    def reload_packed_full_weights_from_tensors(
+        self, gate_src: torch.Tensor, up_src: torch.Tensor, down_src: torch.Tensor
+    ) -> None:
+        if self.moe is None:
+            raise RuntimeError("C++ MOE instance is not initialized")
+        g, u, d = gate_src.contiguous(), up_src.contiguous(), down_src.contiguous()
+        self._wait_for_pending_backward_repack()
+        self.moe.set_base_weight_pointers(g.data_ptr(), u.data_ptr(), d.data_ptr())
+        self.cpu_infer.submit(self.moe.load_weights_task())
+        self.cpu_infer.sync()
 
     # ========== Template method: C++ task construction ==========
 
@@ -275,15 +320,16 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
                 0,  # grad_gate_proj, grad_up_proj, grad_down_proj
             )
 
-        # Base weight grad pointers (nullptr if not in full mode)
+        # Base weight grad pointers (nullptr if not in full mode; packed uses set_packed_grad_buffers)
+        use_rowmajor_grad_ptrs = self._full_weight_grad and not getattr(self, "is_packed_full_weight", False)
         grad_gate_proj_ptr = (
-            self.grad_gate_proj_buf.data_ptr() if self._full_weight_grad and self.grad_gate_proj_buf is not None else 0
+            self.grad_gate_proj_buf.data_ptr() if use_rowmajor_grad_ptrs and self.grad_gate_proj_buf is not None else 0
         )
         grad_up_proj_ptr = (
-            self.grad_up_proj_buf.data_ptr() if self._full_weight_grad and self.grad_up_proj_buf is not None else 0
+            self.grad_up_proj_buf.data_ptr() if use_rowmajor_grad_ptrs and self.grad_up_proj_buf is not None else 0
         )
         grad_down_proj_ptr = (
-            self.grad_down_proj_buf.data_ptr() if self._full_weight_grad and self.grad_down_proj_buf is not None else 0
+            self.grad_down_proj_buf.data_ptr() if use_rowmajor_grad_ptrs and self.grad_down_proj_buf is not None else 0
         )
 
         backward_args = (
@@ -374,6 +420,17 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
         config.share_backward_bb = getattr(self, "share_backward_bb", False)
         config.share_cache_pool = getattr(self, "share_cache_pool", False)
         config.full_weight_grad = self._full_weight_grad
+        if getattr(self, "is_packed_full_weight", False):
+            self._validate_packed_storage()
+            if (
+                getattr(self, "_use_kt_direct_load", False)
+                or getattr(self, "_use_projs_path", False)
+                or getattr(self, "_use_rawint4_tensor_path", False)
+            ):
+                raise ValueError("kt_full_weight_storage='packed' supports BF16 tensor loading only")
+            if getattr(self, "moe", None) is not None:
+                raise RuntimeError("Recreating C++ MOE object is forbidden when kt_full_weight_storage='packed'")
+            config.full_weight_packed = True
         config.authoritative_optimizer_grads = self._uses_authoritative_optimizer_grads
         config.physical_to_logical_map = self._physical_to_logical_map_cpu.data_ptr()
         config.swiglu_limit = self.swiglu_limit
@@ -448,9 +505,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             self.cpu_infer.submit(self.moe.warm_up_task())
             self.cpu_infer.sync()
 
-        # Release Python-side weight tensors (C++ copied them)
-        # In full_weight_grad mode, keep them for nn.Parameter initialization
-        if not self._full_weight_grad:
+        # Release Python-side weight tensors (C++ copied them).
+        # In legacy full_weight_grad mode, keep them for nn.Parameter initialization;
+        # in packed mode, drop them immediately because C++ owns the authoritative pool.
+        if not self._full_weight_grad or getattr(self, "is_packed_full_weight", False):
             self.gate_proj = None
             self.up_proj = None
             self.down_proj = None
@@ -1001,6 +1059,53 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             self.down_lora_b.data_ptr(),
         )
 
+    def _assert_packed_pool_aliases(self) -> None:
+        from .base import _FULL_WEIGHT_PROJS
+
+        packed_map = getattr(self, "_packed_proj_params", None) or {}
+        tp_count = int(self.threadpool_count)
+        for proj, short_proj in _FULL_WEIGHT_PROJS:
+            parts = packed_map.get(proj)
+            if not parts or len(parts) != tp_count:
+                raise RuntimeError(
+                    f"Layer {self.layer_idx} {proj}: missing packed Parameter bindings "
+                    f"(got {0 if not parts else len(parts)}, expected {tp_count})"
+                )
+            for tp_part, param in enumerate(parts):
+                ptr, pool_nbytes = self.moe.forward_weight_pool(short_proj, tp_part)
+                expected_ptr = int(ptr)
+                expected_nbytes = int(pool_nbytes)
+                if tp_part == 0 and getattr(self, f"{proj}_buf", None) is not param:
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {proj}.tp0: {proj}_buf attribute was replaced "
+                        "and no longer references the registered packed Parameter"
+                    )
+                actual_ptr = int(param.data_ptr())
+                actual_storage_nbytes = int(param.untyped_storage().nbytes())
+                actual_numel_bytes = int(param.numel()) * int(param.element_size())
+                if (
+                    actual_ptr != expected_ptr
+                    or actual_storage_nbytes != expected_nbytes
+                    or actual_numel_bytes != expected_nbytes
+                ):
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {proj}.tp{tp_part}: packed Parameter no longer aliases "
+                        f"C++ forward pool (expected ptr={hex(expected_ptr)}, nbytes={expected_nbytes}; "
+                        f"got data_ptr={hex(actual_ptr)}, storage_nbytes={actual_storage_nbytes}, "
+                        f"numel_bytes={actual_numel_bytes}, shape={tuple(param.shape)})"
+                    )
+                if (
+                    param.ndim != 1
+                    or param.dtype != torch.bfloat16
+                    or param.device.type != "cpu"
+                    or not param.is_contiguous()
+                ):
+                    raise RuntimeError(
+                        f"Layer {self.layer_idx} {proj}.tp{tp_part}: packed Parameter must remain a contiguous "
+                        f"1-D CPU BF16 tensor (got ndim={param.ndim}, dtype={param.dtype}, "
+                        f"device={param.device}, contiguous={param.is_contiguous()})"
+                    )
+
     def update_base_weights(self) -> None:
         """Sync updated base weight parameters back to C++ kernel after optimizer step."""
         if not self._weights_loaded:
@@ -1009,6 +1114,22 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             return  # No base weights to update in LoRA mode
         if self.gate_proj_buf is None:
             raise RuntimeError("Base weight buffers not initialized. Call init_full_weight_grad_buffers() first.")
+
+        if getattr(self, "_pending_resume_checkpoint_meta", None) is not None:
+            from .checkpoint import validate_resumed_full_weight_optimizer_layout
+
+            validate_resumed_full_weight_optimizer_layout(self)
+
+        if getattr(self, "is_packed_full_weight", False):
+            if self.moe is None or not hasattr(self.moe, "invalidate_weight_derived_caches"):
+                raise RuntimeError(
+                    f"Layer {self.layer_idx}: kt_full_weight_storage='packed' requires "
+                    "moe.invalidate_weight_derived_caches(); recreating the C++ MOE object is forbidden"
+                )
+            self._assert_packed_pool_aliases()
+            self.moe.invalidate_weight_derived_caches()
+            self._backward_repack_pending = False
+            return
 
         logger.info(f"Layer {self.layer_idx}: update_base_weights() - syncing updated weights to C++ kernel")
 
