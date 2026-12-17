@@ -2400,8 +2400,31 @@ def verify_model(
         console.print(f"  [green]✓ Fetched {len(official_hashes)} file hashes from remote[/green]")
         console.print()
 
-        # Step 2 & 3: Calculate local SHA256 and compare (with Progress bar)
-        from kt_kernel.cli.utils.model_verifier import calculate_local_sha256
+        # Step 2 & 3: Calculate local hashes and compare (with Progress bar)
+        from kt_kernel.cli.utils.model_verifier import (
+            digest_kind,
+            list_local_model_files,
+            relative_model_path,
+            select_remote_hashes,
+            verify_local_hashes,
+        )
+
+        selected_hashes = select_remote_hashes(official_hashes, files_to_verify)
+        if not selected_hashes:
+            print_error("No verifiable files found in remote repository")
+            console.print()
+            continue
+
+        local_dir_path = Path(selected_model.path)
+        local_files = {
+            relative_model_path(local_dir_path, path): path for path in list_local_model_files(local_dir_path)
+        }
+        files_to_hash = [
+            local_files[name]
+            for name, digest in selected_hashes.items()
+            if digest_kind(digest) == "sha256" and name in local_files
+        ]
+        total_files = len(files_to_hash)
 
         with Progress(
             SpinnerColumn(),
@@ -2411,33 +2434,9 @@ def verify_model(
             TimeElapsedColumn(),
             console=console,
         ) as progress:
-            # Step 2: Calculate local SHA256 hashes (no timeout)
-            local_dir_path = Path(selected_model.path)
-
-            # Determine which files to hash
-            if files_to_verify:
-                # Only hash files that need re-verification
-                clean_filenames = {
-                    Path(f.replace(" (missing)", "").replace(" (hash mismatch)", "").strip()).name
-                    for f in files_to_verify
-                }
-                # Collect files matching *.safetensors, *.json, *.py
-                files_to_hash = []
-                for pattern in ["*.safetensors", "*.json", "*.py"]:
-                    files_to_hash.extend(
-                        [f for f in local_dir_path.glob(pattern) if f.is_file() and f.name in clean_filenames]
-                    )
-            else:
-                # Collect all important files: *.safetensors, *.json, *.py
-                files_to_hash = []
-                for pattern in ["*.safetensors", "*.json", "*.py"]:
-                    files_to_hash.extend([f for f in local_dir_path.glob(pattern) if f.is_file()])
-
-            total_files = len(files_to_hash)
-
-            # Create progress task for local hashing
             hash_task_id = progress.add_task("[yellow]Calculating local SHA256...", total=total_files)
             completed_count = [0]
+            compare_task_id = [None]
 
             def local_hash_callback(msg: str):
                 if "Using" in msg and "workers" in msg:
@@ -2450,84 +2449,39 @@ def verify_model(
                         filename = msg.split("✓")[1].strip().split("(")[0].strip()
                         progress.update(hash_task_id, advance=1, description=f"[yellow]Hashing: {filename[:40]}...")
 
-            local_hashes = calculate_local_sha256(
+            def before_compare(total, hashed):
+                progress.remove_task(hash_task_id)
+                console.print(f"  [green]✓ Calculated {hashed} local file hashes[/green]")
+                compare_task_id[0] = progress.add_task("[blue]Comparing hashes...", total=total)
+
+            def compare_callback(idx, total, filename, status, official_hash, local_hash):
+                if status == "missing":
+                    if verbose:
+                        console.print(f"  [red]✗ {filename} (missing)[/red]")
+                elif status == "mismatch":
+                    if verbose:
+                        console.print(f"  [red]✗ {filename} (hash mismatch)[/red]")
+                elif status == "passed":
+                    if verbose:
+                        console.print(f"  [green]✓ {filename}[/green]")
+                if compare_task_id[0] is not None:
+                    progress.update(compare_task_id[0], advance=1)
+
+            result = verify_local_hashes(
                 local_dir_path,
-                "*.safetensors",
+                official_hashes,
+                files_to_verify=files_to_verify,
                 progress_callback=local_hash_callback,
-                files_list=files_to_hash if files_to_verify else None,
+                before_compare_callback=before_compare,
+                compare_callback=compare_callback,
             )
+            if compare_task_id[0] is not None:
+                progress.remove_task(compare_task_id[0])
 
-            progress.remove_task(hash_task_id)
-            console.print(f"  [green]✓ Calculated {len(local_hashes)} local file hashes[/green]")
-
-            # Step 3: Compare hashes
-            # If re-verifying specific files, only compare those files
-            if files_to_verify:
-                # Build set of clean filenames to verify
-                clean_verify_filenames = {
-                    Path(f.replace(" (missing)", "").replace(" (hash mismatch)", "").strip()).name
-                    for f in files_to_verify
-                }
-                # Filter official_hashes to only include files we're re-verifying
-                hashes_to_compare = {
-                    filename: hash_value
-                    for filename, hash_value in official_hashes.items()
-                    if Path(filename).name in clean_verify_filenames
-                }
-            else:
-                # First-time verification: compare all files
-                hashes_to_compare = official_hashes
-
-            compare_task_id = progress.add_task("[blue]Comparing hashes...", total=len(hashes_to_compare))
-
-            files_failed = []
-            files_missing = []
-            files_passed = 0
-
-            for filename, official_hash in hashes_to_compare.items():
-                file_basename = Path(filename).name
-
-                # Find matching local file
-                local_hash = None
-                for local_file, local_hash_value in local_hashes.items():
-                    if Path(local_file).name == file_basename:
-                        local_hash = local_hash_value
-                        break
-
-                if local_hash is None:
-                    files_missing.append(filename)
-                    if verbose:
-                        console.print(f"  [red]✗ {file_basename} (missing)[/red]")
-                elif local_hash.lower() != official_hash.lower():
-                    files_failed.append(f"{filename} (hash mismatch)")
-                    if verbose:
-                        console.print(f"  [red]✗ {file_basename} (hash mismatch)[/red]")
-                else:
-                    files_passed += 1
-                    if verbose:
-                        console.print(f"  [green]✓ {file_basename}[/green]")
-
-                progress.update(compare_task_id, advance=1)
-
-            progress.remove_task(compare_task_id)
-
-            # Build result
-            total_checked = len(hashes_to_compare)  # Use actual compared count
-            if files_failed or files_missing:
-                all_failed = files_failed + [f"{f} (missing)" for f in files_missing]
-                result = {
-                    "status": "failed",
-                    "files_checked": total_checked,
-                    "files_passed": files_passed,
-                    "files_failed": all_failed,
-                }
-            else:
-                result = {
-                    "status": "passed",
-                    "files_checked": total_checked,
-                    "files_passed": files_passed,
-                    "files_failed": [],
-                }
+        if result["status"] == "error":
+            print_error(result.get("error_message", "Verification failed"))
+            console.print()
+            continue
 
         # Update registry status and display results
         if result["status"] == "passed":
