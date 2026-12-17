@@ -1,5 +1,6 @@
 import glob
 import os
+import platform
 import weakref
 import torch
 import ctypes
@@ -17,7 +18,7 @@ from .loader import (
     NVFP4SafeTensorLoader,
     MXFP8SafeTensorLoader,
 )
-from kt_kernel_ext.moe import MOEConfig
+from kt_kernel_ext.moe import MOE, MOEConfig
 import kt_kernel_ext.moe as _moe_mod
 
 AMXInt4_MOE = getattr(_moe_mod, "AMXInt4_MOE", None)
@@ -45,6 +46,17 @@ _HAS_AMXINT4_SUPPORT = AMXInt4_MOE is not None
 _HAS_AMXINT8_SUPPORT = AMXInt8_MOE is not None
 _HAS_RAWINT4_SUPPORT = AMXInt4_KGroup_MOE is not None
 _HAS_RAWINT4_BLOCKED_SUPPORT = AMXInt4_KGroupBlocked_MOE is not None
+# On Arm the only MoE module bound in ext_bindings is LLAMA_MOE_TP, which owns a
+# complete MXFP4 NEON kernel; the ISA probes below only look for the x86 class
+# names, so they report MXFP4 as unavailable even though it works. Detect the
+# architecture instead of widening those probes to cover a backend that is not
+# what the x86 code path expects.
+_IS_ARM = platform.machine().lower() in ("aarch64", "arm64")
+
+# ggml type ids used when the Arm LLAMA_MOE kernel consumes block_mxfp4.
+GGML_TYPE_BF16 = 30
+GGML_TYPE_MXFP4 = 39
+
 _HAS_MXFP4_SUPPORT = AMXFP4_KGroup_MOE is not None
 _HAS_MXFP8_SUPPORT = AMXMXFP8_KGroup_MOE is not None
 _HAS_FP8_SUPPORT = AMXFP8_MOE is not None
@@ -681,7 +693,9 @@ class NativeMoEWrapper(BaseMoEWrapper):
             )
         if method == "NVFP4" and not _HAS_AVX2_MXFP4_SUPPORT:
             raise RuntimeError("NVFP4 needs the AVX2 FP4 backend (AVX2MXFP4_MOE), which is not compiled in.")
-        if method == "MXFP4" and not (_HAS_MXFP4_SUPPORT or _HAS_AVX2_MXFP4_SUPPORT):
+        if method == "MXFP4" and not (
+            _HAS_MXFP4_SUPPORT or _HAS_AVX2_MXFP4_SUPPORT or _IS_ARM
+        ):
             raise RuntimeError(
                 "MXFP4 backend not available. Required ISA (any one of):\n"
                 "  - AVX512F + AVX512BW + AVX512_BF16 (for AMX/AVX-512 backend)\n"
@@ -743,7 +757,8 @@ class NativeMoEWrapper(BaseMoEWrapper):
         elif method in ("GPTQ_INT4", "SYCL_GPTQ_INT4"):
             return GPTQSafeTensorLoader(weight_path)
         elif method == "MXFP4":
-            return MXFP4SafeTensorLoader(weight_path)
+            # Arm LLAMA_MOE consumes ggml block_mxfp4, x86 keeps split weight/scale.
+            return MXFP4SafeTensorLoader(weight_path, pack_block=_IS_ARM)
         elif method == "NVFP4":
             return NVFP4SafeTensorLoader(weight_path)
         elif method == "MXFP8":
@@ -776,6 +791,11 @@ class NativeMoEWrapper(BaseMoEWrapper):
         loader = self.loader
         if loader is None:
             loader = NativeMoEWrapper._create_loader(self.method, self.weight_path)
+
+        # True when the Arm loader interleaved weight and scale into ggml
+        # block_mxfp4, so there is no separate scale tensor and LLAMA_MOE is the
+        # backend. x86 keeps the split layout and never takes this path.
+        arm_packed = self.method == "MXFP4" and getattr(loader, "pack_block", False)
 
         t0 = time.time()
         _candidates = [
@@ -838,8 +858,12 @@ class NativeMoEWrapper(BaseMoEWrapper):
                 assert self.gate_scales[0].dtype == torch.float32, "Expected float32 scales for FP8_PERCHANNEL"
             elif self.method == "MXFP4":
                 # ue8m0 is losslessly representable in bf16 (8-bit exponent, 0 mantissa);
-                # the loader has already done that conversion.
-                assert self.gate_scales[0].dtype == torch.bfloat16, "Expected bf16 scales for MXFP4"
+                # the loader has already done that conversion. On Arm the loader
+                # packs the scale into block_mxfp4, so there is no separate tensor.
+                if not arm_packed:
+                    assert (
+                        self.gate_scales[0].dtype == torch.bfloat16
+                    ), "Expected bf16 scales for MXFP4"
             elif self.method == "NVFP4":
                 # e4m3 block scale x per-tensor global, folded to bf16 by the loader.
                 assert self.gate_scales[0].dtype == torch.bfloat16, "Expected bf16 scales for NVFP4"
@@ -857,6 +881,12 @@ class NativeMoEWrapper(BaseMoEWrapper):
 
         # BF16 has no scales, pass empty lists (will use 0/nullptr for consistency)
         if self.method == "BF16":
+            gate_scale_ptrs = [[0 for _ in self.gate_weights]]
+            up_scale_ptrs = [[0 for _ in self.up_weights]]
+            down_scale_ptrs = [[0 for _ in self.down_weights]]
+        elif self.gate_scales is None:
+            # MXFP4 on Arm: the scale lives inside each block_mxfp4, so the C++
+            # side must take the interleaved buffer and no scale table.
             gate_scale_ptrs = [[0 for _ in self.gate_weights]]
             up_scale_ptrs = [[0 for _ in self.up_weights]]
             down_scale_ptrs = [[0 for _ in self.down_weights]]
@@ -894,11 +924,28 @@ class NativeMoEWrapper(BaseMoEWrapper):
                 f"only valid for FP8/MXFP4/MXFP8."
             )
         moe_config.swiglu_limit = self.swiglu_limit
-
-        # Use gate_projs instead of gate_proj for per-expert pointers
-        moe_config.gate_projs = gate_ptrs
-        moe_config.up_projs = up_ptrs
-        moe_config.down_projs = down_ptrs
+        if arm_packed:
+            # LLAMA_MOE reads ggml block_mxfp4: it needs ggml type ids because
+            # MOEConfig leaves them uninitialised, walks experts linearly off a
+            # single base pointer (never the per-expert lists), and sizes its
+            # fp32 scratch by group_max_len, whose default makes the first
+            # forward allocate for minutes. LlamafileMoEWrapper uses the same
+            # m_block/group_min_len pair.
+            moe_config.gate_type = GGML_TYPE_MXFP4
+            moe_config.up_type = GGML_TYPE_MXFP4
+            moe_config.down_type = GGML_TYPE_MXFP4
+            moe_config.hidden_type = GGML_TYPE_BF16
+            moe_config.m_block = 32
+            moe_config.group_min_len = 10
+            moe_config.group_max_len = self.chunked_prefill_size
+            moe_config.gate_proj = gate_ptrs[0][0]
+            moe_config.up_proj = up_ptrs[0][0]
+            moe_config.down_proj = down_ptrs[0][0]
+        else:
+            # Use gate_projs instead of gate_proj for per-expert pointers
+            moe_config.gate_projs = gate_ptrs
+            moe_config.up_projs = up_ptrs
+            moe_config.down_projs = down_ptrs
         moe_config.gate_scales = gate_scale_ptrs
         moe_config.up_scales = up_scale_ptrs
         moe_config.down_scales = down_scale_ptrs
@@ -923,6 +970,14 @@ class NativeMoEWrapper(BaseMoEWrapper):
                 )
             retain_source_weights = backend_cls is AVX2RawInt4_MOE
             self.moe = backend_cls(moe_config)
+        elif arm_packed:
+            # The loader already interleaved each 32-element group into a ggml
+            # block_mxfp4, so the x86 kernels and their group_size knob do not
+            # apply.
+            moe_config.quant_config.bits = 4
+            moe_config.quant_config.group_size = 32
+            moe_config.quant_config.zero_point = False
+            self.moe = MOE(moe_config)
         elif self.method == "MXFP4":
             # MXFP4: E2M1 nibble-packed weights, ue8m0/bf16 per-32 group scale
             # (e.g. DeepSeek-V4-Flash routed experts)

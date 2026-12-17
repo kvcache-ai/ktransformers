@@ -74,6 +74,11 @@ def _should_bypass_stream_callback(device: torch.device) -> bool:
     """Return True iff we must use the synchronous submit/sync path."""
     if os.environ.get("KT_FORCE_SYNC_SUBMIT", "") == "1":
         return True
+    if device.type == "cpu":
+        # No device stream exists to enqueue the host callback on, so
+        # submit_with_cuda_stream would queue the task and never fire it.
+        # This is the path used for CPU-only numerics checks.
+        return True
     if device.type == "npu" and not _uses_external_npu_report_subscriber():
         # Without a dispatcher thread, aclrtLaunchCallback tasks never fire and
         # submit_with_cuda_stream would hang forever. Degrade to sync instead.
