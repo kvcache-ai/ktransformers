@@ -1334,16 +1334,20 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
             else ((gate_name, gate_scales), (down_name, down_scales))
         )
 
-        for exp_id in range(expert_count):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _load_one(exp_id: int):
             for proj, dst in weight_projs:
                 w = self.load_tensor(f"{prefix}.{exp_id}.{proj}.weight", device).contiguous()
                 if w.dtype != torch.uint8:
                     w = w.view(torch.uint8)
                 dst[exp_id] = w
-
             for proj, dst in scale_projs:
-                s = self.load_tensor(f"{prefix}.{exp_id}.{proj}.{scale_suffix}", device)
-                dst[exp_id] = self._ue8m0_to_bf16(s, reject_non_finite=reject_non_finite_scales)
+                sc = self.load_tensor(f"{prefix}.{exp_id}.{proj}.{scale_suffix}", device)
+                dst[exp_id] = self._ue8m0_to_bf16(sc, reject_non_finite=reject_non_finite_scales)
+
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            list(ex.map(_load_one, range(expert_count)))
 
         print(
             f"[MXFP4SafeTensorLoader] Loaded {expert_count} "

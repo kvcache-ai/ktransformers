@@ -772,6 +772,8 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def("sync_with_cuda_stream", &CPUInfer::sync_with_cuda_stream, py::arg("user_cuda_stream"),
            py::arg("allow_n_pending") = 0)
       .def("submit_with_cuda_stream", &CPUInfer::submit_with_cuda_stream)
+      .def("submit_fused_with_cuda_stream", &CPUInfer::submit_fused_with_cuda_stream)
+      .def("sync_fused_with_cuda_stream", &CPUInfer::sync_fused_with_cuda_stream)
 #endif
       ;
 

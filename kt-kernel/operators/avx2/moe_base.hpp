@@ -375,6 +375,11 @@ class AVX2_MOE_BASE {
       activated_expert++;
     }
 
+    if (activated_expert == 0) {
+      std::memset(output, 0, (size_t)config_.hidden_size * sizeof(float));
+      return;
+    }
+
     size_t offset = 0;
     for (int i = 0; i < activated_expert; i++) {
       auto expert_idx = m_expert_id_map_[i];
