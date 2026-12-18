@@ -5,6 +5,9 @@
 """
 import json
 import hashlib
+import os
+import tempfile
+import threading
 from pathlib import Path
 from typing import Optional, Dict, Any
 
@@ -58,6 +61,7 @@ def _get_sglang_moe_architectures():
 
 # 获取 MoE 架构列表（优先从 sglang 获取）
 MOE_ARCHITECTURES = _get_sglang_moe_architectures()
+_CACHE_LOCK = threading.RLock()
 
 
 def _get_cache_file():
@@ -83,10 +87,28 @@ def _load_all_cache():
 def _save_all_cache(cache_data):
     """保存所有缓存数据"""
     cache_file = _get_cache_file()
+    temp_path = None
     try:
-        with open(cache_file, "w") as f:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            encoding="utf-8",
+            dir=cache_file.parent,
+            prefix=f".{cache_file.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            temp_path = f.name
             json.dump(cache_data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, cache_file)
+        temp_path = None
     except Exception as e:
+        if temp_path is not None:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
         import warnings
 
         warnings.warn(f"Failed to save MoE cache: {e}")
@@ -141,16 +163,17 @@ def _save_cache(model_path: Path, result: Dict[str, Any]):
         config_path = model_path / "config.json"
         fingerprint = _compute_config_fingerprint(config_path)
 
-        all_cache = _load_all_cache()
+        with _CACHE_LOCK:
+            all_cache = _load_all_cache()
 
-        all_cache[model_path_str] = {
-            "fingerprint": fingerprint,
-            "result": result,
-            "cache_version": 2,
-            "last_updated": __import__("datetime").datetime.now().isoformat(),
-        }
+            all_cache[model_path_str] = {
+                "fingerprint": fingerprint,
+                "result": result,
+                "cache_version": 2,
+                "last_updated": __import__("datetime").datetime.now().isoformat(),
+            }
 
-        _save_all_cache(all_cache)
+            _save_all_cache(all_cache)
     except Exception as e:
         import warnings
 
