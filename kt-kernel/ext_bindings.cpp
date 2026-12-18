@@ -1039,6 +1039,8 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       // V4-Flash 2604B SwiGLU clamp limit (0.0 = disabled). See common.hpp.
       .def_readwrite("swiglu_limit", &GeneralMOEConfig::swiglu_limit)
       .def_readwrite("swiglu_alpha", &GeneralMOEConfig::swiglu_alpha)
+      .def_readwrite("is_gated", &GeneralMOEConfig::is_gated)
+      .def_readwrite("act_type", &GeneralMOEConfig::act_type)
 
       ;
 
