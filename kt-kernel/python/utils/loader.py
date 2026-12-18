@@ -1216,10 +1216,54 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
     EXPERTS_PATH_TPL = "{base}.ffn.experts"
     PROJ_NAMES = ("w1", "w3", "w2")  # (gate, up, down)
 
+    def __init__(self, file_path: str):
+        super().__init__(file_path)
+        abs_path = os.path.abspath(file_path)
+        self._folder_path = os.path.dirname(abs_path) if os.path.isfile(abs_path) else abs_path
+        self._mistral_ns_to_moe_sublayer = self._load_mistral_shortcut_map()
+
+    def _load_mistral_shortcut_map(self) -> dict[int, int]:
+        """Parse Mistral Large 5 / NemoChonk params.json hybrid_layer_pattern
+        into shortcut layer_idx -> Megatron MoE sublayer_idx."""
+        import json
+
+        params_path = os.path.join(self._folder_path, "params.json")
+        if not os.path.isfile(params_path):
+            return {}
+        try:
+            with open(params_path, "r", encoding="utf-8") as f:
+                params = json.load(f)
+        except Exception:
+            return {}
+        pattern = params.get("hybrid_layer_pattern")
+        if not isinstance(pattern, str) or not pattern:
+            return {}
+        mapping: dict[int, int] = {}
+        ns_idx = 0
+        sub_i = 0
+        n = len(pattern)
+        while sub_i < n:
+            ch = pattern[sub_i]
+            nxt = pattern[sub_i + 1] if sub_i + 1 < n else None
+            if ch in ("M", "*") and nxt == "E":
+                mapping[ns_idx] = sub_i
+                sub_i += 2
+            else:
+                sub_i += 1
+            ns_idx += 1
+        return mapping
+
     def _experts_prefix_candidates(self, base_key: str) -> list[str]:
         candidates = [self.EXPERTS_PATH_TPL.format(base=base_key)]
         if base_key.startswith("model."):
             candidates.append(self.EXPERTS_PATH_TPL.format(base=base_key[len("model.") :]))
+        # Mistral Large 5 / NemoChonk Megatron naming: layers.{sublayer_idx}.experts
+        if self._mistral_ns_to_moe_sublayer:
+            parts = base_key.rsplit(".", 1)
+            if len(parts) == 2 and parts[1].isdigit():
+                sub_idx = self._mistral_ns_to_moe_sublayer.get(int(parts[1]))
+                if sub_idx is not None:
+                    candidates.append(f"layers.{sub_idx}.experts")
         return list(dict.fromkeys(candidates))
 
     @staticmethod
@@ -1265,33 +1309,50 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
         if prefix is None:
             raise ValueError(f"No MXFP4 experts found under any of: {self._experts_prefix_candidates(base_key)}")
 
+        is_gated = self.has_tensor(f"{prefix}.0.{up_name}.weight")
+        scale_suffix = (
+            "weight_scale"
+            if self.has_tensor(f"{prefix}.0.{gate_name}.weight_scale")
+            else "scale"
+        )
+
         gate_weights = [None] * expert_count
-        up_weights = [None] * expert_count
+        up_weights = [None] * expert_count if is_gated else []
         down_weights = [None] * expert_count
         gate_scales = [None] * expert_count
-        up_scales = [None] * expert_count
+        up_scales = [None] * expert_count if is_gated else []
         down_scales = [None] * expert_count
 
-        for exp_id in range(expert_count):
-            for proj, dst in (
-                (gate_name, gate_weights),
-                (up_name, up_weights),
-                (down_name, down_weights),
-            ):
+        weight_projs = (
+            ((gate_name, gate_weights), (up_name, up_weights), (down_name, down_weights))
+            if is_gated
+            else ((gate_name, gate_weights), (down_name, down_weights))
+        )
+        scale_projs = (
+            ((gate_name, gate_scales), (up_name, up_scales), (down_name, down_scales))
+            if is_gated
+            else ((gate_name, gate_scales), (down_name, down_scales))
+        )
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _load_one(exp_id: int):
+            for proj, dst in weight_projs:
                 w = self.load_tensor(f"{prefix}.{exp_id}.{proj}.weight", device).contiguous()
                 if w.dtype != torch.uint8:
                     w = w.view(torch.uint8)
                 dst[exp_id] = w
+            for proj, dst in scale_projs:
+                sc = self.load_tensor(f"{prefix}.{exp_id}.{proj}.{scale_suffix}", device)
+                dst[exp_id] = self._ue8m0_to_bf16(sc, reject_non_finite=reject_non_finite_scales)
 
-            for proj, dst in (
-                (gate_name, gate_scales),
-                (up_name, up_scales),
-                (down_name, down_scales),
-            ):
-                s = self.load_tensor(f"{prefix}.{exp_id}.{proj}.scale", device)
-                dst[exp_id] = self._ue8m0_to_bf16(s, reject_non_finite=reject_non_finite_scales)
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            list(ex.map(_load_one, range(expert_count)))
 
-        print(f"[MXFP4SafeTensorLoader] Loaded {expert_count} experts from {prefix}")
+        print(
+            f"[MXFP4SafeTensorLoader] Loaded {expert_count} "
+            f"{'gated' if is_gated else 'non-gated'} experts from {prefix}"
+        )
         return {
             "gate": gate_weights,
             "up": up_weights,
