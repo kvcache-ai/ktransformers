@@ -275,6 +275,20 @@ def run_backend_accuracy_test(backend_name, backend_cls, threshold, qlen, quant_
             assert diff < threshold, f"{backend_name} accuracy test failed: diff={diff.item():.6f} >= {threshold}"
 
 
+def _quantize_rawint4(weight_bf16, quant_group_size=group_size):
+    """Vectorized RAWINT4 quantization for [..., N, K] BF16 weights."""
+    assert weight_bf16.shape[-1] % 2 == 0 and weight_bf16.shape[-1] % quant_group_size == 0
+    w = weight_bf16.float().unflatten(-1, (-1, quant_group_size))
+    amax = w.abs().amax(dim=-1)
+    scales_f32 = torch.where(amax > 0, amax / 7.0, torch.ones_like(amax))
+    scales = scales_f32.to(torch.bfloat16).contiguous()
+    q = torch.round(w / scales_f32.unsqueeze(-1)).clamp(-8, 7).to(torch.int16) + 8
+    q_pairs = q.flatten(-2).unflatten(-1, (-1, 2)).to(torch.uint8)
+    qweight = ((q_pairs[..., 1] << 4) | q_pairs[..., 0]).contiguous()
+    deq = ((q - 8).float() * scales.float().unsqueeze(-1)).flatten(-2)
+    return qweight, scales, deq
+
+
 def test_rawint4_accuracy():
     backends = available_backends()
     if not backends:
@@ -284,6 +298,93 @@ def test_rawint4_accuracy():
     for backend_name, backend_cls, threshold in backends:
         run_backend_accuracy_test(backend_name, backend_cls, threshold, qlen=1)
         run_backend_accuracy_test(backend_name, backend_cls, threshold, qlen=16)
+
+
+def _run_avx2_rawint4_routed_case(num_experts, hidden, inter, quant_group_size, expert_ids, weights, threshold=0.12):
+    qlen, top_k = expert_ids.shape
+    physical_to_logical_map = torch.arange(num_experts, dtype=torch.int64).contiguous()
+    cpu_infer = kt_kernel_ext.CPUInfer(CPUINFER_PARAM)
+
+    with torch.inference_mode():
+        torch.manual_seed(1000 + quant_group_size + qlen)
+        gate_qw, gate_scales, gate_deq = _quantize_rawint4(
+            (torch.randn((num_experts, inter, hidden)) / 10.0).to(torch.bfloat16), quant_group_size
+        )
+        up_qw, up_scales, up_deq = _quantize_rawint4(
+            (torch.randn((num_experts, inter, hidden)) / 10.0).to(torch.bfloat16), quant_group_size
+        )
+        down_qw, down_scales, down_deq = _quantize_rawint4(
+            (torch.randn((num_experts, hidden, inter)) / 10.0).to(torch.bfloat16), quant_group_size
+        )
+
+        config = kt_kernel_ext.moe.MOEConfig(num_experts, top_k, hidden, inter, 0)
+        config.max_len = max(max_len, qlen)
+        config.gate_proj, config.up_proj, config.down_proj = gate_qw.data_ptr(), up_qw.data_ptr(), down_qw.data_ptr()
+        config.gate_scale, config.up_scale, config.down_scale = (
+            gate_scales.data_ptr(),
+            up_scales.data_ptr(),
+            down_scales.data_ptr(),
+        )
+        config.quant_config.bits = 4
+        config.quant_config.group_size = quant_group_size
+        config.quant_config.zero_point = False
+        config.pool = cpu_infer.backend_
+
+        moe = kt_kernel_ext.moe.AVX2RawInt4_MOE(config)
+        cpu_infer.submit(moe.load_weights_task(physical_to_logical_map.data_ptr()))
+        cpu_infer.sync()
+
+        input_data = (torch.randn((qlen, hidden)) / 100.0).to(torch.bfloat16).contiguous()
+        output = torch.empty((qlen, hidden), dtype=torch.bfloat16).contiguous()
+        bsz_tensor = torch.tensor([qlen], dtype=torch.int32)
+        cpu_infer.submit(
+            moe.forward_task(
+                bsz_tensor.data_ptr(),
+                top_k,
+                expert_ids.data_ptr(),
+                weights.data_ptr(),
+                input_data.data_ptr(),
+                output.data_ptr(),
+                False,
+            )
+        )
+        cpu_infer.sync()
+
+        ref_output = torch.zeros((qlen, hidden), dtype=torch.float32)
+        input_fp32 = input_data.float()
+        for e in range(num_experts):
+            tok_idx, slot_idx = torch.where(expert_ids == e)
+            if tok_idx.numel() == 0:
+                continue
+            out_e = mlp_torch(input_fp32[tok_idx], gate_deq[e], up_deq[e], down_deq[e])
+            ref_output.index_add_(0, tok_idx, out_e * weights[tok_idx, slot_idx].unsqueeze(-1))
+        ref_output = ref_output.to(torch.bfloat16)
+
+        assert torch.isfinite(output.float()).all()
+        diff = torch.mean(torch.abs(output.float() - ref_output.float())) / (
+            torch.mean(torch.abs(ref_output.float())) + 1e-8
+        )
+        assert diff < threshold, (
+            f"AVX2RawInt4_MOE (group_size={quant_group_size}, qlen={qlen}, hidden={hidden}, inter={inter}) "
+            f"diff={diff.item():.6f} >= {threshold}"
+        )
+
+
+@pytest.mark.parametrize("quant_group_size", [32, 128])
+def test_avx2_rawint4_tails_and_large_batch(quant_group_size):
+    """Exercise AVX2 rawint4 group_size=32/128, 4-row m tails (1..7), and large batch."""
+    if not hasattr(kt_kernel_ext.moe, "AVX2RawInt4_MOE"):
+        pytest.skip("AVX2RawInt4_MOE is not available")
+
+    tail_experts = [e for e, m_count in enumerate((1, 2, 3, 4, 5, 6, 7)) for _ in range(m_count)]
+    tail_ids = torch.tensor(tail_experts, dtype=torch.int64).unsqueeze(1).contiguous()
+    tail_weights = torch.ones((len(tail_experts), 1), dtype=torch.float32).contiguous()
+    _run_avx2_rawint4_routed_case(7, 256, 128, quant_group_size, tail_ids, tail_weights)
+
+    large_qlen = 517
+    large_ids = torch.zeros((large_qlen, 1), dtype=torch.int64).contiguous()
+    large_weights = torch.ones((large_qlen, 1), dtype=torch.float32).contiguous()
+    _run_avx2_rawint4_routed_case(1, 512, 128, quant_group_size, large_ids, large_weights)
 
 
 def test_amxint4_kgroup_accuracy():
