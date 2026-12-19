@@ -785,13 +785,16 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
               throw std::runtime_error("load_weights: lid " + std::to_string(lid) +
                                        " out of bounds (size=" + std::to_string(config_.gate_projs[0].size()) + ")");
             }
-            if (config_.gate_projs[0][lid] == nullptr || config_.up_projs[0][lid] == nullptr ||
+            if (config_.gate_projs[0][lid] == nullptr ||
+                (config_.is_gated && config_.up_projs[0][lid] == nullptr) ||
                 config_.down_projs[0][lid] == nullptr) {
               throw std::runtime_error("load_weights: null weight pointer for expert " + std::to_string(lid));
             }
             // tp_part_idx == 0 guaranteed here, so offset is 0. Copy full expert weights.
             gate_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.gate_projs[0][lid], 0, 1);
-            up_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.up_projs[0][lid], 0, 1);
+            if (config_.is_gated) {
+              up_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.up_projs[0][lid], 0, 1);
+            }
             down_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.down_projs[0][lid], 0, 1);
           },
           nullptr);
@@ -804,13 +807,16 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
             uint64_t lid = expert_map(physical_to_logical_map, expert_idx);
             // H2: Bounds check (already validated in weight loading, but be safe)
             if (lid >= config_.gate_scales[0].size()) return;
-            if (config_.gate_scales[0][lid] == nullptr || config_.up_scales[0][lid] == nullptr ||
+            if (config_.gate_scales[0][lid] == nullptr ||
+                (config_.is_gated && config_.up_scales[0][lid] == nullptr) ||
                 config_.down_scales[0][lid] == nullptr)
               return;
             size_t scale_elem_count = ((size_t)config_.hidden_size * config_.intermediate_size) / group_size;
             // tp_part_idx == 0 guaranteed here, so offset is 0
             convert_or_copy(gate_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.gate_scales[0][lid], scale_elem_count);
-            convert_or_copy(up_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.up_scales[0][lid], scale_elem_count);
+            if (config_.is_gated) {
+              convert_or_copy(up_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.up_scales[0][lid], scale_elem_count);
+            }
             convert_or_copy(down_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.down_scales[0][lid], scale_elem_count);
           },
           nullptr);
@@ -1026,8 +1032,9 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
         size_t gate_up_wt_per_expert = (size_t)per_tp_interm * tpc.hidden_size / 2;
         size_t gate_up_alloc = ((size_t)tpc.expert_num * gate_up_wt_per_expert + 63) & ~(size_t)63;
         uint8_t* gate_buf = (uint8_t*)std::aligned_alloc(64, gate_up_alloc);
-        uint8_t* up_buf = (uint8_t*)std::aligned_alloc(64, gate_up_alloc);
-        if (!gate_buf || !up_buf) throw std::runtime_error("aligned_alloc failed for MXFP4 gate/up_buf");
+        uint8_t* up_buf = config.is_gated ? (uint8_t*)std::aligned_alloc(64, gate_up_alloc) : nullptr;
+        if (!gate_buf || (config.is_gated && !up_buf))
+          throw std::runtime_error("aligned_alloc failed for MXFP4 gate/up_buf");
         tp_owned_gate_bufs_[i] = gate_buf;
         tp_owned_up_bufs_[i] = up_buf;
         // down: [hidden × intermediate], TP slices along K → non-contiguous
@@ -1050,7 +1057,8 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
                 throw std::runtime_error("TP_MOE load_weights: lid " + std::to_string(lid) +
                                          " out of bounds (size=" + std::to_string(config.gate_projs[0].size()) + ")");
               }
-              if (config.gate_projs[0][lid] == nullptr || config.up_projs[0][lid] == nullptr ||
+              if (config.gate_projs[0][lid] == nullptr ||
+                  (config.is_gated && config.up_projs[0][lid] == nullptr) ||
                   config.down_projs[0][lid] == nullptr) {
                 throw std::runtime_error("TP_MOE load_weights: null weight pointer for expert " + std::to_string(lid));
               }
@@ -1059,22 +1067,27 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
               // Each TP partition handles per_tp_interm rows starting at row i*per_tp_interm
               size_t n_byte_off = (size_t)i * per_tp_interm * tpc.hidden_size / 2;
               uint8_t* dst_gate = gate_buf + (size_t)eid * gate_up_wt_per_expert;
-              uint8_t* dst_up = up_buf + (size_t)eid * gate_up_wt_per_expert;
               std::memcpy(dst_gate, (const uint8_t*)config.gate_projs[0][lid] + n_byte_off, gate_up_wt_per_expert);
-              std::memcpy(dst_up, (const uint8_t*)config.up_projs[0][lid] + n_byte_off, gate_up_wt_per_expert);
               tp->gate_bb_[eid]->b = dst_gate;
-              tp->up_bb_[eid]->b = dst_up;
+              if (config.is_gated) {
+                uint8_t* dst_up = up_buf + (size_t)eid * gate_up_wt_per_expert;
+                std::memcpy(dst_up, (const uint8_t*)config.up_projs[0][lid] + n_byte_off, gate_up_wt_per_expert);
+                tp->up_bb_[eid]->b = dst_up;
+              }
 
               // gate/up scales: contiguous → convert BF16→FP32
               size_t scale_count = (size_t)(tpc.hidden_size / group_size) * per_tp_interm;
               size_t scale_off = (size_t)i * per_tp_interm * (tpc.hidden_size / group_size);
-              if (config.gate_scales[0][lid] == nullptr || config.up_scales[0][lid] == nullptr) {
+              if (config.gate_scales[0][lid] == nullptr ||
+                  (config.is_gated && config.up_scales[0][lid] == nullptr)) {
                 throw std::runtime_error("TP_MOE load_weights: null scale pointer for expert " + std::to_string(lid));
               }
               convert_or_copy(tp->gate_bb_[eid]->d, (const ggml_bf16_t*)config.gate_scales[0][lid] + scale_off,
                               scale_count);
-              convert_or_copy(tp->up_bb_[eid]->d, (const ggml_bf16_t*)config.up_scales[0][lid] + scale_off,
-                              scale_count);
+              if (config.is_gated) {
+                convert_or_copy(tp->up_bb_[eid]->d, (const ggml_bf16_t*)config.up_scales[0][lid] + scale_off,
+                                scale_count);
+              }
 
               // down weights: K-split, non-contiguous → per-row memcpy into repack buf
               uint8_t* src_down = (uint8_t*)config.down_projs[0][lid];

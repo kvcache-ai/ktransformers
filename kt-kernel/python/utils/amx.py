@@ -724,8 +724,12 @@ class NativeMoEWrapper(BaseMoEWrapper):
         numa_nodes: Optional[List[int]] = None,
         swiglu_limit: float = 0.0,
         swiglu_alpha: float = 0.0,
+        is_gated: bool = True,
+        activation: str = "silu",
     ):
         self._swiglu_alpha = float(swiglu_alpha)
+        self.is_gated = bool(is_gated)
+        self._activation = str(activation)
         # Defence in depth: reject swiglu_limit on methods whose native MoE
         # activation contract has not been validated.  The block-FP8 backend
         # shares the same MOEConfig/act_fn path as MXFP4/MXFP8 and is required
@@ -986,17 +990,17 @@ class NativeMoEWrapper(BaseMoEWrapper):
         # Build pointer lists: [numa_id][expert_id] -> pointer
         # Since RAWINT4/FP8/BF16 has no numa sharding, numa dimension is 1
         gate_ptrs = [[t.data_ptr() for t in self.gate_weights]]
-        up_ptrs = [[t.data_ptr() for t in self.up_weights]]
+        up_ptrs = [[t.data_ptr() for t in self.up_weights]] if self.is_gated else [[]]
         down_ptrs = [[t.data_ptr() for t in self.down_weights]]
 
         # BF16 has no scales, pass empty lists (will use 0/nullptr for consistency)
         if self.method == "BF16":
             gate_scale_ptrs = [[0 for _ in self.gate_weights]]
-            up_scale_ptrs = [[0 for _ in self.up_weights]]
+            up_scale_ptrs = [[0 for _ in self.up_weights]] if self.is_gated else [[]]
             down_scale_ptrs = [[0 for _ in self.down_weights]]
         else:
             gate_scale_ptrs = [[t.data_ptr() for t in self.gate_scales]]
-            up_scale_ptrs = [[t.data_ptr() for t in self.up_scales]]
+            up_scale_ptrs = [[t.data_ptr() for t in self.up_scales]] if self.is_gated else [[]]
             down_scale_ptrs = [[t.data_ptr() for t in self.down_scales]]
         t3 = time.time()
 
@@ -1028,6 +1032,13 @@ class NativeMoEWrapper(BaseMoEWrapper):
                 f"only valid for FP8/MXFP4/MXFP8."
             )
         moe_config.swiglu_limit = self.swiglu_limit
+        moe_config.is_gated = self.is_gated
+        if not self.is_gated or self._activation == "relu2":
+            moe_config.act_type = 2
+        elif self._activation == "gelu_tanh":
+            moe_config.act_type = 1
+        else:
+            moe_config.act_type = 0
 
         # Use gate_projs instead of gate_proj for per-expert pointers
         moe_config.gate_projs = gate_ptrs
@@ -1064,7 +1075,7 @@ class NativeMoEWrapper(BaseMoEWrapper):
             moe_config.quant_config.bits = 4
             moe_config.quant_config.group_size = group_size
             moe_config.quant_config.zero_point = False
-            backend_cls = _select_mxfp4_backend()
+            backend_cls = AVX2MXFP4_MOE if (not self.is_gated and _HAS_AVX2_MXFP4_SUPPORT) else _select_mxfp4_backend()
             if backend_cls is None:
                 raise RuntimeError(
                     "No MXFP4 backend available after runtime selection. "
