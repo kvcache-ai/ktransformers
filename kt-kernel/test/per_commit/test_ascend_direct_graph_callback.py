@@ -38,9 +38,14 @@ def experts_module(monkeypatch):
     spec = importlib.util.spec_from_file_location("kt_kernel._test_ascend_cb_experts_base", path)
     module = importlib.util.module_from_spec(spec)
     fake_package = ModuleType("kt_kernel")
+    # experts_base imports kt_kernel.accel, which is pure Python: let the stub load it from the source tree.
+    fake_package.__path__ = [str(path.parent)]
     fake_package.kt_kernel_ext = SimpleNamespace()
     with monkeypatch.context() as imports:
         imports.setitem(sys.modules, "kt_kernel", fake_package)
+        # Load kt_kernel.accel against the stub, and afterwards put back what was there before (or nothing).
+        imports.setitem(sys.modules, "kt_kernel.accel", None)
+        del sys.modules["kt_kernel.accel"]
         spec.loader.exec_module(module)
 
     for name in ("zeros", "full"):

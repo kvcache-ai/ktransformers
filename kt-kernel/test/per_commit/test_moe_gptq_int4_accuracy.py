@@ -335,6 +335,69 @@ def test_sycl_preflight_accepts_missing_render_nodes(monkeypatch):
     amx_utils._preflight_sycl_device()
 
 
+@pytest.mark.parametrize(
+    "build, backend, holds",
+    [("xpu", "avx2", True), ("cpu", "avx2", False), ("xpu", "amx", False)],
+    ids=["xpu-avx2", "other-build-avx2", "xpu-copying-backend"],
+)
+def test_the_avx2_moe_is_given_the_weights_it_borrows_on_xpu_builds(monkeypatch, build, backend, holds):
+    """AVX2 RAWINT4 reads the per-expert weights in place. On an XPU build, queued and recorded work keeps the MoE
+    alive after its wrapper is gone, so the wrapper hands the MoE the weights' owners to hold. Other builds, whose
+    MoE constructors take the config only, and the backends that copy the weights are constructed as before."""
+    amx_utils = load_amx_utils()
+    made = []
+
+    class Backend:
+        def __init__(self, config, *borrowed):
+            made.append(borrowed)
+
+        def load_weights_task(self, expert_map_ptr):
+            return "load"
+
+    class Loader:
+        def load_experts(self, base_key):
+            per_expert = lambda make: [make() for _ in range(2)]  # noqa: E731
+            weights = {n: per_expert(lambda: torch.zeros(64, dtype=torch.uint8)) for n in ("gate", "up", "down")}
+            for n in ("gate", "up", "down"):
+                weights[n + "_scale"] = per_expert(lambda: torch.zeros(64, 2, dtype=torch.bfloat16))
+            return weights
+
+        def close_all_handles(self):
+            pass
+
+    class Config(types.SimpleNamespace):
+        def __init__(self, *args):
+            super().__init__(quant_config=types.SimpleNamespace())
+
+    monkeypatch.setattr(amx_utils, "MOEConfig", Config)
+    monkeypatch.setattr(amx_utils, "AVX2RawInt4_MOE", Backend if backend == "avx2" else object())
+    monkeypatch.setattr(amx_utils, "_select_rawint4_backend", lambda group_size: Backend)
+    monkeypatch.setattr(amx_utils, "_MOE_HOLDS_BORROWED", build == "xpu", raising=False)
+    wrapper = object.__new__(amx_utils.NativeMoEWrapper)
+    wrapper.__dict__.update(
+        loader=Loader(),
+        method="RAWINT4",
+        weight_path=None,
+        layer_idx=0,
+        num_experts=2,
+        num_experts_per_tok=1,
+        hidden_size=64,
+        moe_intermediate_size=64,
+        gpu_experts_mask=torch.zeros(2, dtype=torch.bool),
+        cpu_infer=types.SimpleNamespace(backend_=None, submit=lambda task: None, sync=lambda: None),
+        chunked_prefill_size=8,
+        swiglu_limit=0.0,
+    )
+    wrapper.load_weights(torch.arange(2, dtype=torch.int64))
+
+    if holds:
+        assert len(made) == 1 and len(made[0]) == 1, made
+        gate, up, down = made[0][0]
+        assert gate is wrapper.gate_weights and up is wrapper.up_weights and down is wrapper.down_weights
+    else:
+        assert made == [()], made
+
+
 def test_gptq_int4_backend_selection_falls_back_to_avx2_for_large_group_size(monkeypatch):
     amx_utils = load_amx_utils()
     fake_avx2_backend = object()
