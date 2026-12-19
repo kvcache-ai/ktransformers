@@ -312,8 +312,8 @@ struct ForwardCache {
  */
 struct SFTSharedPools {
   struct PerNuma {
-    // BF16 LoRA CPU-recompute scratch. Only one layer/phase on a TP
-    // partition may use these pools, like the shared activation cache.
+    // BF16, INT8 and MXFP4 LoRA CPU-recompute scratch. Only one layer/phase
+    // on a TP partition may use these pools at a time.
     void* recompute_a = nullptr;
     size_t recompute_a_bytes = 0;
     void* recompute_c = nullptr;
@@ -436,18 +436,27 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
   using Base::up_bc_;
 
  private:
+  struct ForwardOutputs {
+    ggml_bf16_t* gate;
+    ggml_bf16_t* up;
+    ggml_bf16_t* down;
+  };
+
   static constexpr size_t kAmxAlignment = 64;
   static inline size_t round_up(size_t x, size_t align) { return (x + align - 1) / align * align; }
+
+  static constexpr bool kSupportsQuantizedRecompute = (kIsInt8Backend && std::is_same_v<Base, AMX_MOE_TP<T>>) ||
+                                                      (kIsMXFP4Backend && std::is_same_v<Base, AMX_FP4_MOE_TP<T>>);
 
   static GeneralMOEConfig base_config(const MOESFTConfig& config) {
     GeneralMOEConfig base = config;
     // The Python wrapper can route requested GPU experts through CPU while
     // preserving the legacy gradient lifecycle. Keep that path's layout too.
-    base.reuse_recompute_workspace =
-        std::is_same_v<T, amx::GemmKernel224BF16> &&
-        (std::is_same_v<Base, AMX_MOE_TP<T>> || std::is_same_v<Base, AMX_BF16_MOE_TP<T>>) && !SkipLoRA &&
-        config.lora_rank > 0 && !config.full_weight_grad && config.share_cache_pool && config.num_gpu_experts == 0 &&
-        config.authoritative_optimizer_grads;
+    constexpr bool supported_bf16 = std::is_same_v<T, amx::GemmKernel224BF16> &&
+                                    (std::is_same_v<Base, AMX_MOE_TP<T>> || std::is_same_v<Base, AMX_BF16_MOE_TP<T>>);
+    base.reuse_recompute_workspace = (supported_bf16 || kSupportsQuantizedRecompute) && !SkipLoRA &&
+                                     config.lora_rank > 0 && !config.full_weight_grad && config.share_cache_pool &&
+                                     config.num_gpu_experts == 0 && config.authoritative_optimizer_grads;
     return base;
   }
 
@@ -465,11 +474,16 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     auto& p = shared.pools[tp_part_idx];
     void* a = SFTSharedPools::acquire(p.recompute_a, p.recompute_a_bytes, a_bytes, kAmxAlignment);
     void* c = SFTSharedPools::acquire(p.recompute_c, p.recompute_c_bytes, c_bytes, kAmxAlignment);
-    // Reacquire on every forward/backward: another layer can grow the pools.
-    // BufferA/C objects are rebound from these views before their phase uses them.
-    Base::gate_up_ba_pool_ = Base::down_ba_pool_ = backward_ba_pool_ = a;
-    Base::gate_bc_pool_ = Base::down_bc_pool_ = backward_bc_pool_ = c;
+    // Another layer can grow the pools. Reacquire in forward and in BF16/INT8 backward.
+    // Each phase sets max_m before rebinding, including INT8 A's scale plane
+    // and MXFP4 C's reduction plane.
+    Base::gate_up_ba_pool_ = Base::down_ba_pool_ = a;
+    Base::gate_bc_pool_ = Base::down_bc_pool_ = c;
     Base::up_bc_pool_ = static_cast<char*>(c) + Base::gate_bc_pool_bytes_;
+    if constexpr (!kIsMXFP4Backend) {
+      backward_ba_pool_ = a;
+      backward_bc_pool_ = c;
+    }
     SFT_POOL_LOG("recompute_work", config_.layer_idx, tp_part_idx, 0, cache_stack_top_, forward_pool_bytes_,
                  cache_pool_bytes_, backward_pool_bytes_, a_bytes + c_bytes, "a=%p a_bytes=%zu c=%p c_bytes=%zu", a,
                  p.recompute_a_bytes, c, p.recompute_c_bytes);
@@ -874,15 +888,24 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
    * - Cache buffers: only allocated when save_for_backward=true
    *
    * @param alloc_cache Whether to allocate cache buffers (for backward pass)
+   * @param routes Upper bound on routed tokens for forward-only output scratch
    */
-  void alloc_forward_buffers(bool alloc_cache) {
+  ForwardOutputs alloc_forward_buffers(bool alloc_cache, size_t routes) {
     bind_recompute_workspace();
+    const bool use_work_outputs = config_.reuse_recompute_workspace && !alloc_cache;
     // 1. Working buffers → shared pool (across all layers on same NUMA)
     size_t work_required = 0;
     work_required += round_up(lora_ba_pool_bytes_, kAmxAlignment);
     work_required += round_up(lora_bc_inter_pool_bytes_, kAmxAlignment);
     work_required += round_up(lora_bc_out_pool_bytes_, kAmxAlignment);
     work_required += round_up(lora_intermediate_bf16_pool_bytes_, kAmxAlignment);
+
+    size_t gate_up_bytes = 0;
+    if (use_work_outputs) {
+      gate_up_bytes = round_up(routes * config_.intermediate_size * sizeof(ggml_bf16_t), kAmxAlignment);
+      const size_t down_bytes = round_up(routes * config_.hidden_size * sizeof(ggml_bf16_t), kAmxAlignment);
+      work_required += 2 * gate_up_bytes + down_bytes;
+    }
 
     // Base-weight gradients reuse the forward pool after LoRA backward is complete.
     if (sft_config_.full_weight_grad) {
@@ -914,8 +937,15 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     assign(&lora_bc_out_pool_, lora_bc_out_pool_bytes_);
     assign(&lora_intermediate_bf16_pool_, lora_intermediate_bf16_pool_bytes_);
 
-    // 2. Cache buffers → per-instance pool
-    if (alloc_cache || config_.reuse_recompute_workspace) {
+    if (use_work_outputs) {
+      // The shared activation cache may still be live on this or another layer.
+      auto* outputs = work_base + offset;
+      return {reinterpret_cast<ggml_bf16_t*>(outputs), reinterpret_cast<ggml_bf16_t*>(outputs + gate_up_bytes),
+              reinterpret_cast<ggml_bf16_t*>(outputs + 2 * gate_up_bytes)};
+    }
+
+    // 2. Cache buffers → per-instance or shared pool
+    if (alloc_cache) {
       const size_t cache_input_bytes = cache_slot_bytes_input_ * max_cache_depth_;
       const size_t cache_intermediate_bytes = cache_slot_bytes_intermediate_ * max_cache_depth_;
       const size_t cache_down_lora_u_bytes = cache_slot_bytes_down_lora_u_ * max_cache_depth_;
@@ -950,8 +980,6 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
       cache_assign(&cache_down_output_pool_, cache_down_output_bytes_);
 
       if (config_.reuse_recompute_workspace) {
-        // The initial no-save forward uses the same physical storage without
-        // publishing a valid backward cache. No legacy output pages are touched.
         m_local_gate_output_ = static_cast<ggml_bf16_t*>(cache_gate_output_pool_);
         m_local_up_output_ = static_cast<ggml_bf16_t*>(cache_up_output_pool_);
         m_local_down_output_ = static_cast<ggml_bf16_t*>(cache_down_output_pool_);
@@ -979,6 +1007,7 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
       cache_down_lora_u_pool_ = nullptr;
       cache_down_output_pool_ = nullptr;
     }
+    return {m_local_gate_output_, m_local_up_output_, m_local_down_output_};
   }
 
   /**
@@ -995,7 +1024,8 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
    * Includes: gradient buffers + backward working buffers
    */
   void alloc_backward_buffers() {
-    bind_recompute_workspace();
+    // MXFP4 backward uses the original packed weights and BF16 working buffers directly.
+    if constexpr (!kIsMXFP4Backend) bind_recompute_workspace();
     // Allocate backward-phase buffers from a single resizable pool (like forward_pool_).
     size_t required = 0;
     required += round_up(grad_buffer_bytes_, kAmxAlignment) * 3;  // grad_intermediate, grad_gate_output, grad_up_output
@@ -1142,6 +1172,18 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     }
   }
 
+  void forward(int qlen, int k, const int64_t* expert_ids, const float* weights, const void* input, void* output) {
+    if constexpr (kSupportsQuantizedRecompute) {
+      if (config_.reuse_recompute_workspace) {
+        // TP warmup goes through forward(). Reuse needs the scratch setup in forward_sft().
+        forward_sft(qlen, k, expert_ids, weights, input, output, false);
+        --lora_dropout_sequence_;
+        return;
+      }
+    }
+    Base::forward(qlen, k, expert_ids, weights, input, output);
+  }
+
   /**
    * @brief SFT Forward pass with optional caching for backward.
    *
@@ -1186,7 +1228,7 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     // ★ Allocate forward-phase buffers ★
     // LoRA working buffers are always needed for forward (even for inference)
     // Cache buffers are only needed when save_for_backward=true
-    alloc_forward_buffers(save_for_backward);
+    const auto outputs = alloc_forward_buffers(save_for_backward, static_cast<size_t>(qlen) * k);
 
     auto pool = config_.pool->get_subpool(tp_part_idx);
 
@@ -1233,9 +1275,9 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
 
     for (int i = 0; i < config_.expert_num; i++) {
       m_local_input_ptr_[i] = m_local_input_ + offset * config_.hidden_size;
-      m_local_gate_output_ptr_[i] = m_local_gate_output_ + offset * config_.intermediate_size;
-      m_local_up_output_ptr_[i] = m_local_up_output_ + offset * config_.intermediate_size;
-      m_local_down_output_ptr_[i] = m_local_down_output_ + offset * config_.hidden_size;
+      m_local_gate_output_ptr_[i] = outputs.gate + offset * config_.intermediate_size;
+      m_local_up_output_ptr_[i] = outputs.up + offset * config_.intermediate_size;
+      m_local_down_output_ptr_[i] = outputs.down + offset * config_.hidden_size;
       offset += m_local_num_[i];
 
       if (m_local_num_[i] == 0) {
@@ -1373,25 +1415,21 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     });
     profiler_.record(SFTProfileStage::FwdInputPack, stage_start);
 
-    if constexpr (kSupportsDirectFullFTCache) {
-      if (use_direct_fullft_cache || config_.reuse_recompute_workspace) {
+    if constexpr (kSupportsDirectFullFTCache || kSupportsQuantizedRecompute) {
+      if (use_direct_fullft_cache || (save_for_backward && config_.reuse_recompute_workspace)) {
         stage_start = profiler_.start();
-        ForwardCache& cache = !save_for_backward       ? cache_stack_[0]
-                              : (cache_stack_top_ > 0) ? cache_stack_[cache_stack_top_ - 1]
-                                                       : push_cache();
-        if (save_for_backward) prepare_cache_metadata(cache, qlen, k, expert_ids, weights, activated_expert);
+        ForwardCache& cache = cache_stack_top_ > 0 ? cache_stack_[cache_stack_top_ - 1] : push_cache();
+        prepare_cache_metadata(cache, qlen, k, expert_ids, weights, activated_expert);
         bind_direct_cache_outputs(cache, activated_expert);
-        cache.valid = save_for_backward;
+        cache.valid = true;
         direct_cache = &cache;
         profiler_.record(SFTProfileStage::FwdCacheMetadata, stage_start);
 
-        if (save_for_backward) {
-          stage_start = profiler_.start();
-          copy_input_to_cache(cache, input, qlen);
-          profiler_.record_bytes(SFTProfileStage::FwdCacheInput,
-                                 static_cast<uint64_t>(qlen) * config_.hidden_size * sizeof(ggml_bf16_t));
-          profiler_.record(SFTProfileStage::FwdCacheInput, stage_start);
-        }
+        stage_start = profiler_.start();
+        copy_input_to_cache(cache, input, qlen);
+        profiler_.record_bytes(SFTProfileStage::FwdCacheInput,
+                               static_cast<uint64_t>(qlen) * config_.hidden_size * sizeof(ggml_bf16_t));
+        profiler_.record(SFTProfileStage::FwdCacheInput, stage_start);
       }
     }
 
@@ -3813,17 +3851,7 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
       lora_intermediate_bf16_pool_bytes_ =
           safe_alloc_tokens * padded_lora_rank_ * sizeof(ggml_bf16_t) * 2 + align_overhead * 2;
 
-      grad_output_ba_size = T::BufferA::required_size(max_m, config_.hidden_size);
-      backward_ba_pool_bytes_ = T::BufferA::required_size(safe_alloc_tokens, config_.hidden_size) + align_overhead;
-      grad_intermediate_bc_size = T::BufferC::required_size(max_m, config_.intermediate_size);
-      grad_gate_up_bc_size = T::BufferC::required_size(max_m, config_.hidden_size);
-      backward_bc_pool_bytes_ = T::BufferC::required_size(safe_alloc_tokens, config_.intermediate_size) +
-                                T::BufferC::required_size(safe_alloc_tokens, config_.hidden_size) + align_overhead * 2;
-
       grad_output_bf16_pool_bytes_ = safe_alloc_tokens * config_.hidden_size * sizeof(ggml_bf16_t) + align_overhead;
-      base_grad_output_bf16_pool_bytes_ = grad_output_bf16_pool_bytes_;
-      lora_grad_out_pool_bytes_ = safe_alloc_tokens * config_.hidden_size * sizeof(float) + align_overhead;
-      lora_inter_proj_pool_bytes_ = safe_alloc_tokens * lora_rank_ * sizeof(float) + align_overhead;
       lora_grad_times_b_pool_bytes_ = safe_alloc_tokens * lora_rank_ * sizeof(float) + align_overhead;
       down_lora_grad_b_accum_pool_bytes_ =
           static_cast<size_t>(config_.expert_num) * config_.hidden_size * lora_rank_ * sizeof(float) + align_overhead;
@@ -3832,12 +3860,16 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
           align_overhead;
 
       if constexpr (kIsFP8Backend) {
+        backward_ba_pool_bytes_ = T::BufferA::required_size(safe_alloc_tokens, config_.hidden_size) + align_overhead;
+        backward_bc_pool_bytes_ = T::BufferC::required_size(safe_alloc_tokens, config_.intermediate_size) +
+                                  T::BufferC::required_size(safe_alloc_tokens, config_.hidden_size) +
+                                  align_overhead * 2;
+        base_grad_output_bf16_pool_bytes_ = grad_output_bf16_pool_bytes_;
+        lora_grad_out_pool_bytes_ = safe_alloc_tokens * config_.hidden_size * sizeof(float) + align_overhead;
+        lora_inter_proj_pool_bytes_ = safe_alloc_tokens * lora_rank_ * sizeof(float) + align_overhead;
         gate_up_backward_bb_size = base_backward_bb_required_size(config_.hidden_size, config_.intermediate_size);
         down_backward_bb_size = base_backward_bb_required_size(config_.intermediate_size, config_.hidden_size);
         backward_bb_pool_bytes_ = config_.expert_num * (gate_up_backward_bb_size * 2 + down_backward_bb_size);
-      } else {
-        // MXFP4 dX consumes the original packed forward weights directly.
-        backward_bb_pool_bytes_ = 0;
       }
     } else {
       // For unsupported kernels (KGroup kernels), set all AMX buffer sizes to 0
@@ -3859,12 +3891,14 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
       down_lora_grad_a_accum_pool_bytes_ = 0;
     }
 
-    if (config_.reuse_recompute_workspace) {
-      const size_t safe_tokens = round_up(Base::pool_count_, M_STEP);
-      // Bwd down finishes converting C to BF16 before bwd gate/up starts.
-      backward_bc_pool_bytes_ =
-          std::max(T::BufferC::required_size(safe_tokens, H), T::BufferC::required_size(safe_tokens, I)) +
-          static_cast<size_t>(config_.expert_num) * kAmxAlignment;
+    if constexpr (!kIsMXFP4Backend) {
+      if (config_.reuse_recompute_workspace) {
+        const size_t safe_tokens = round_up(Base::pool_count_, M_STEP);
+        // Bwd down finishes converting C to BF16 before bwd gate/up starts.
+        backward_bc_pool_bytes_ =
+            std::max(T::BufferC::required_size(safe_tokens, H), T::BufferC::required_size(safe_tokens, I)) +
+            static_cast<size_t>(config_.expert_num) * kAmxAlignment;
+      }
     }
 
     // ★ Bug #18 fix: Cache buffers use aligned_alloc instead of shared_mem_buffer_numa ★
@@ -3970,23 +4004,23 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     lora_gate_intermediate_ptr_.assign(config_.expert_num, nullptr);
     lora_up_intermediate_ptr_.assign(config_.expert_num, nullptr);
 
-    grad_output_ba_.resize(config_.expert_num);
-    grad_intermediate_bc_.resize(config_.expert_num);
-    grad_gate_up_bc_.resize(config_.expert_num);
     grad_output_bf16_ptr_.assign(config_.expert_num, nullptr);
-    base_grad_output_bf16_ptr_.assign(config_.expert_num, nullptr);
-    gate_backward_bb_.resize(config_.expert_num);
-    up_backward_bb_.resize(config_.expert_num);
-    down_backward_bb_.resize(config_.expert_num);
-
-    for (int i = 0; i < config_.expert_num; ++i) {
-      grad_output_ba_[i] = std::make_shared<typename T::BufferA>(max_m, config_.hidden_size, nullptr);
-      grad_intermediate_bc_[i] =
-          std::make_shared<typename T::BufferC>(max_m, config_.intermediate_size, nullptr);
-      grad_gate_up_bc_[i] = std::make_shared<typename T::BufferC>(max_m, config_.hidden_size, nullptr);
-    }
 
     if constexpr (kIsFP8Backend) {
+      grad_output_ba_.resize(config_.expert_num);
+      grad_intermediate_bc_.resize(config_.expert_num);
+      grad_gate_up_bc_.resize(config_.expert_num);
+      base_grad_output_bf16_ptr_.assign(config_.expert_num, nullptr);
+      gate_backward_bb_.resize(config_.expert_num);
+      up_backward_bb_.resize(config_.expert_num);
+      down_backward_bb_.resize(config_.expert_num);
+
+      for (int i = 0; i < config_.expert_num; ++i) {
+        grad_output_ba_[i] = std::make_shared<typename T::BufferA>(max_m, config_.hidden_size, nullptr);
+        grad_intermediate_bc_[i] = std::make_shared<typename T::BufferC>(max_m, config_.intermediate_size, nullptr);
+        grad_gate_up_bc_[i] = std::make_shared<typename T::BufferC>(max_m, config_.hidden_size, nullptr);
+      }
+
       if (backward_bb_pool_ != nullptr) init_backward_bb_pointers();
     }
     lora_weights_prepared_ = false;
@@ -5375,24 +5409,29 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
 
       size_t local_max_m = ((m + M_STEP - 1) / M_STEP) * M_STEP;
 
-      // Allocate BufferA for grad_output
-      grad_output_ba_[expert_idx]->max_m = local_max_m;
-      grad_output_ba_[expert_idx]->set_data(backward_ba_ptr);
-      backward_ba_ptr += align64(T::BufferA::required_size(local_max_m, config_.hidden_size));
+      // Transpose-free MXFP4 consumes and produces BF16 directly.
+      if constexpr (!kIsMXFP4Backend) {
+        // Allocate BufferA for grad_output
+        grad_output_ba_[expert_idx]->max_m = local_max_m;
+        grad_output_ba_[expert_idx]->set_data(backward_ba_ptr);
+        backward_ba_ptr += align64(T::BufferA::required_size(local_max_m, config_.hidden_size));
 
-      // Allocate BufferC for grad_intermediate
-      grad_intermediate_bc_[expert_idx]->max_m = local_max_m;
-      grad_intermediate_bc_[expert_idx]->set_data(backward_bc_ptr);
-      backward_bc_ptr += align64(T::BufferC::required_size(local_max_m, config_.intermediate_size));
+        // Allocate BufferC for grad_intermediate
+        grad_intermediate_bc_[expert_idx]->max_m = local_max_m;
+        grad_intermediate_bc_[expert_idx]->set_data(backward_bc_ptr);
+        backward_bc_ptr += align64(T::BufferC::required_size(local_max_m, config_.intermediate_size));
+      }
 
       // Allocate BF16 buffer for scattered grad_output
       grad_output_bf16_ptr_[expert_idx] = (ggml_bf16_t*)grad_output_bf16_ptr;
       grad_output_bf16_ptr += align64(local_max_m * config_.hidden_size * sizeof(ggml_bf16_t));
 
-      // Preserve the route-weighted upstream gradient for down_proj full-weight gradients.
-      // The working grad_output buffer is overwritten by backward_gate_up_amx().
-      base_grad_output_bf16_ptr_[expert_idx] = (ggml_bf16_t*)base_grad_output_bf16_ptr;
-      base_grad_output_bf16_ptr += align64(local_max_m * config_.hidden_size * sizeof(ggml_bf16_t));
+      if constexpr (!kIsMXFP4Backend) {
+        // Preserve the route-weighted upstream gradient for down_proj full-weight gradients.
+        // The working grad_output buffer is overwritten by backward_gate_up_amx().
+        base_grad_output_bf16_ptr_[expert_idx] = (ggml_bf16_t*)base_grad_output_bf16_ptr;
+        base_grad_output_bf16_ptr += align64(local_max_m * config_.hidden_size * sizeof(ggml_bf16_t));
+      }
     }
 
     // NOTE: no full-buffer memset here; grad_intermediate_ is overwritten by to_mat() for active tokens.
@@ -5455,7 +5494,7 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     }
 
     // Keep an immutable copy before grad_output_bf16_ptr_ is reused as gate/up grad_input scratch.
-    if (sft_config_.full_weight_grad) {
+    if (!kIsMXFP4Backend && sft_config_.full_weight_grad) {
       direct_or_pool(activated_expert, [this](int task_id) {
         int expert_idx = m_expert_id_map_[task_id];
         int num_tokens = m_local_num_[expert_idx];
@@ -6192,39 +6231,36 @@ class AMX_SFT_MOE_TP : public BaseMOE<T> {
     }
 
     // =====================================================
-    // Bug-C Fix Step 2: Allocate backward buffers from shared pool
-    // Note: backward_down_amx already allocated grad_output_ba_ and grad_intermediate_bc_
-    // Here we need grad_gate_up_bc_ which uses the remaining part of backward_bc_pool_
+    // Bind packed GEMM scratch for backends that use transposed weights.
     // =====================================================
     constexpr size_t M_STEP = T::M_STEP;
     auto align64 = [](size_t v) { return (v + 63) & (~(size_t)63); };
 
-    // Calculate offset after grad_intermediate_bc_ allocations
-    size_t grad_intermediate_total = 0;
-    for (int task_id = 0; task_id < activated_expert; task_id++) {
-      int expert_idx = m_expert_id_map_[task_id];
-      size_t local_max_m = ((m_local_num_[expert_idx] + M_STEP - 1) / M_STEP) * M_STEP;
-      grad_intermediate_total += align64(T::BufferC::required_size(local_max_m, config_.intermediate_size));
-    }
+    if constexpr (!kIsMXFP4Backend) {
+      // With reuse, backward_down_amx has finished with C and we can start at offset zero.
+      char* grad_gate_up_bc_ptr = static_cast<char*>(backward_bc_pool_);
+      if (!config_.reuse_recompute_workspace) {
+        for (int task_id = 0; task_id < activated_expert; task_id++) {
+          int expert_idx = m_expert_id_map_[task_id];
+          size_t local_max_m = ((m_local_num_[expert_idx] + M_STEP - 1) / M_STEP) * M_STEP;
+          grad_gate_up_bc_ptr += align64(T::BufferC::required_size(local_max_m, config_.intermediate_size));
+        }
+      }
+      char* gate_up_input_ptr = static_cast<char*>(Base::down_ba_pool_);
 
-    // backward_down_amx has completed, including every reader of its C output.
-    // Reuse C from offset zero and rebind the packed gate/up input view as well.
-    char* grad_gate_up_bc_ptr =
-        (char*)backward_bc_pool_ + (config_.reuse_recompute_workspace ? 0 : grad_intermediate_total);
-    char* gate_up_input_ptr = static_cast<char*>(Base::down_ba_pool_);
+      for (int task_id = 0; task_id < activated_expert; task_id++) {
+        int expert_idx = m_expert_id_map_[task_id];
+        int m = m_local_num_[expert_idx];
+        if (m == 0) continue;
 
-    for (int task_id = 0; task_id < activated_expert; task_id++) {
-      int expert_idx = m_expert_id_map_[task_id];
-      int m = m_local_num_[expert_idx];
-      if (m == 0) continue;
+        size_t local_max_m = ((m + M_STEP - 1) / M_STEP) * M_STEP;
 
-      size_t local_max_m = ((m + M_STEP - 1) / M_STEP) * M_STEP;
-
-      // Allocate BufferC for grad_gate_up
-      grad_gate_up_bc_[expert_idx]->max_m = local_max_m;
-      grad_gate_up_bc_[expert_idx]->set_data(grad_gate_up_bc_ptr);
-      grad_gate_up_bc_ptr += align64(T::BufferC::required_size(local_max_m, config_.hidden_size));
-      if (config_.reuse_recompute_workspace) {
+        // Allocate BufferC for grad_gate_up
+        grad_gate_up_bc_[expert_idx]->max_m = local_max_m;
+        grad_gate_up_bc_[expert_idx]->set_data(grad_gate_up_bc_ptr);
+        grad_gate_up_bc_ptr += align64(T::BufferC::required_size(local_max_m, config_.hidden_size));
+        // Rebind down_ba_ to the cached backward routing in case a no-save
+        // forward or another layer sharing the workspace changed max_m/data.
         down_ba_[expert_idx]->max_m = local_max_m;
         down_ba_[expert_idx]->set_data(gate_up_input_ptr);
         gate_up_input_ptr += align64(Base::buffer_a_required_size(local_max_m, config_.intermediate_size));
