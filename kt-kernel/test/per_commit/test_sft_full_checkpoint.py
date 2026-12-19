@@ -23,6 +23,10 @@ from kt_kernel.sft.lora import load_kt_moe_from_adapter, save_kt_moe_to_adapter
 from kt_kernel.sft.wrapper import wrap_moe_layers_with_kt_wrapper
 from kt_kernel.sft.weights import _clear_original_expert_weights, extract_moe_weights
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=30, suite="default")
+
 
 class _FakeFullBackend:
     def __init__(self, *, expert_num=2, intermediate_size=3, hidden_size=4, fill=0.0):

@@ -7,6 +7,10 @@ import sys
 
 import pytest
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 SFT_PATH = Path(__file__).resolve().parents[2] / "python" / "sft"
 SPEC = importlib.util.spec_from_file_location(

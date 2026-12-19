@@ -17,6 +17,10 @@ from kt_kernel.sft.deepseek_v4 import (
     resolve_native_load_plan,
 )
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 def test_fp8_decode_partial_blocks():
     weight = torch.full((129, 130), 2.0).to(torch.float8_e4m3fn)
