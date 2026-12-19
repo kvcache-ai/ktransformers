@@ -28,6 +28,7 @@ from kt_kernel.cli.utils.console import (
     prompt_choice,
 )
 from kt_kernel.cli.utils.environment import detect_cpu_info, detect_gpus, detect_ram_gb
+from kt_kernel.cli.utils.method_capabilities import supports_weight_scale_buffer_write
 from kt_kernel.cli.utils.user_model_registry import UserModelRegistry
 
 
@@ -659,6 +660,19 @@ def _build_sglang_command(
     if use_kt_kernel:
         # Add kt-weight-path: use quantized weights if available, otherwise use model path
         weight_path_to_use = weights_path if weights_path else model_path
+
+        # GPU layerwise prefill requires writing expert weight scales into GPU
+        # buffers, which not every method's backends implement in C++. Fail
+        # closed instead of letting SGLang crash on the first long prompt.
+        if kt_gpu_prefill_threshold > 0 and not supports_weight_scale_buffer_write(kt_method):
+            print_warning(
+                f"--kt-method {kt_method} cannot write weight scales into GPU buffers; "
+                f"disabling --kt-gpu-prefill-token-threshold "
+                f"(configured {kt_gpu_prefill_threshold}, using 0). "
+                "Use a method that supports GPU prefill (e.g. FP8, MXFP4, NVFP4) "
+                "or pass --kt-gpu-prefill-threshold 0 to silence this warning."
+            )
+            kt_gpu_prefill_threshold = 0
 
         # Add kt-kernel configuration
         cmd.extend(
