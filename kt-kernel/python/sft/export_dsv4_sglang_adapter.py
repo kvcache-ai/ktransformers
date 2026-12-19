@@ -25,6 +25,7 @@ from kt_kernel.sft.artifacts import (
     _write_json_atomic,
 )
 from kt_kernel.sft.deepseek_v4 import (
+    _cache_excludes,
     canonical_non_expert_key,
     inspect_native_checkpoint,
     resolve_native_load_plan,
@@ -41,15 +42,17 @@ _STANDARD = re.compile(
 )
 _TARGET = re.compile(
     r"^model\.layers\.\d+\.(?:self_attn\.(?:q_a_proj|q_b_proj|kv_proj|o_b_proj|compressor\.(?:kv_proj|gate_proj))"
-    r"|mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj))$"
+    r"|mlp\.shared_experts\.(?:gate_proj|up_proj|down_proj)"
+    r"|engram\.(?:wkv|kv_proj))$"
 )
 
 
 def _validate_fused_experts(path, config, rank):
     expected = {}
-    experts = config["n_routed_experts"]
-    hidden, inter = config["hidden_size"], config["moe_intermediate_size"]
-    for layer in range(config["num_hidden_layers"]):
+    text_cfg = config.get("text_config", config)
+    experts = text_cfg["n_routed_experts"]
+    hidden, inter = text_cfg["hidden_size"], text_cfg["moe_intermediate_size"]
+    for layer in range(text_cfg["num_hidden_layers"]):
         for projection, (n, k) in {
             "gate": (inter, hidden),
             "up": (inter, hidden),
@@ -169,12 +172,13 @@ def export(
             raise KTArtifactError(f"standard LoRA pair has no matching base weight: {module}")
         _validate_lora_shape(module, pair["A"], pair["B"], spec["shape"], rank)
     source = inspect_native_checkpoint(source_path)
+    v41 = source["config"].get("model_type") == "deepseek_v41"
+    text_cfg = source["config"]["text_config"] if v41 else source["config"]
     _validate_fused_experts(adapter / FUSED_EXPERT_LORA_NAME, source["config"], rank)
     reverse = {
-        canonical_non_expert_key(key): key
+        canonical_non_expert_key(key, v41=v41): key
         for key in source["inventory"]
-        if not key.startswith("mtp.")
-        and ".experts." not in key
+        if not _cache_excludes(key, v41)
         and not key.endswith(".scale")
     }
     output.mkdir(parents=True)
@@ -205,6 +209,12 @@ def export(
         raise KTArtifactError("standard LoRA pair has no matching base weight")
     model_config = dict(source["config"])
     model_config.pop("quantization_config", None)
+    if v41 and isinstance(model_config.get("text_config"), dict):
+        text_out = dict(model_config["text_config"])
+        text_out.update(
+            torch_dtype="bfloat16", num_nextn_predict_layers=0, use_cache=True
+        )
+        model_config["text_config"] = text_out
     model_config.update(
         torch_dtype="bfloat16", num_nextn_predict_layers=0, use_cache=True
     )
@@ -231,8 +241,8 @@ def export(
         if (
             expert_rank != rank
             or len(expert_tensors)
-            != source["config"]["num_hidden_layers"]
-            * source["config"]["n_routed_experts"]
+            != text_cfg["num_hidden_layers"]
+            * text_cfg["n_routed_experts"]
             * 6
         ):
             raise KTArtifactError("expert adapter rank or tensor inventory mismatch")
