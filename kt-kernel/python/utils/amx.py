@@ -1,5 +1,7 @@
 import glob
+import json
 import os
+import sys
 import weakref
 import torch
 import ctypes
@@ -137,6 +139,107 @@ def _select_sycl_int4_backend():
             "Panther Lake profile requires XMX revision >= 7; rebuild kt-kernel with ./install.sh --sycl"
         )
     return cls
+
+
+def _xmx_npu_requested(weight_path: str, shape: tuple[int, ...], deferred: Optional[int]) -> Optional[str]:
+    mode = os.getenv("KT_SYCL_NPU_PREFILL")
+    cpu = os.getenv("KT_SYCL_XMX_VNNI_PREFILL", "0")
+    if cpu not in ("0", "1") or (cpu == "1" and mode != "hot"):
+        raise ValueError("KT_SYCL_XMX_VNNI_PREFILL must be 0 or 1; enabling it requires KT_SYCL_NPU_PREFILL=hot")
+    if mode is None:
+        return None
+    if mode != "hot":
+        raise ValueError("KT_SYCL_NPU_PREFILL must be hot or unset")
+    if os.getenv("KT_SYCL_XMX_PROFILE") != "panther-lake" or os.getenv("KT_SYCL_XMX_GRAPH", "0") != "0":
+        raise ValueError("XMX NPU prefill requires KT_SYCL_XMX_PROFILE=panther-lake and XMX graph disabled")
+    if not hasattr(_select_sycl_int4_backend(), "enable_hot_npu_prefill"):
+        raise RuntimeError("Rebuild with CPUINFER_USE_INTEL_NPU=1 ./install.sh --sycl for XMX NPU prefill")
+    _validate_intel_npu_prefill(weight_path, shape, deferred, "XMX NPU prefill", (1024, 2048), allow_decode_graph=True)
+    return mode
+
+
+def _vnni_npu_requested(weight_path: str, shape: tuple[int, ...], deferred: Optional[int]) -> Optional[str]:
+    mode = os.getenv("KT_VNNI_NPU_PREFILL")
+    if mode is None:
+        return None
+    if mode != "hot":
+        raise ValueError("KT_VNNI_NPU_PREFILL must be hot or unset")
+    _validate_intel_npu_prefill(weight_path, shape, deferred, "VNNI NPU prefill", (512, 1024, 2048))
+    backend_cls = _select_gptq_int4_backend(128)
+    if backend_cls is None or backend_cls is not AVXVNNI256GPTQInt4Packed_MOE:
+        raise ValueError("VNNI NPU prefill requires KT_GPTQ_INT4_BACKEND=packed")
+    if not hasattr(backend_cls, "enable_hot_npu_prefill"):
+        raise RuntimeError("Rebuild kt-kernel with CPUINFER_USE_INTEL_NPU=1 for VNNI NPU prefill")
+    return mode
+
+
+def _validate_intel_npu_prefill(
+    weight_path: str,
+    shape: tuple[int, ...],
+    deferred: Optional[int],
+    mode: str,
+    chunks: tuple[int, ...] = (2048,),
+    *,
+    allow_decode_graph: bool = False,
+) -> None:
+    if shape not in [(256, 8, 2048, 512, chunk, 1) for chunk in chunks] or deferred:
+        raise ValueError(
+            f"{mode} requires Qwen3.5-35B-A3B dimensions, chunk {'/'.join(map(str, chunks))}, "
+            "one NUMA pool and no deferred experts"
+        )
+
+    with open(os.path.join(weight_path, "config.json")) as file:
+        config = json.load(file)
+    quant = config.get("quantization_config", {})
+    if (
+        config.get("model_type") != "qwen3_5_moe"
+        or config.get("text_config", {}).get("num_hidden_layers") != 40
+        or quant.get("quant_method") != "gptq"
+        or quant.get("bits") != 4
+        or quant.get("group_size") != 128
+        or quant.get("sym") is not True
+        or quant.get("desc_act") is not False
+    ):
+        raise ValueError(f"{mode} requires the symmetric GPTQ INT4 Qwen3.5-35B-A3B checkpoint (group 128)")
+
+    # SGLang passes only a token count into the KT wrapper. Restrict the
+    # service configuration so an eligible forward always denotes prefill.
+    server_args = sys.modules.get("sglang.srt.server_args")
+    if server_args is not None:
+        args = server_args.get_global_server_args()
+        # The packed views borrow fixed host weights. Moving experts after
+        # loading would invalidate the placement assumed by the NPU planner.
+        if (
+            getattr(args, "kt_enable_dynamic_expert_update", False)
+            or getattr(args, "kt_expert_placement_strategy", "uniform") != "uniform"
+            or getattr(args, "kt_num_gpu_experts", None) != 8
+            or getattr(args, "kt_gpu_experts_ratio", None) is not None
+        ):
+            raise ValueError(f"{mode} requires fixed uniform placement with --kt-num-gpu-experts 8")
+        if (
+            args.max_running_requests != 1
+            or args.tp_size != 1
+            or args.pp_size != 1
+            or args.dp_size != 1
+            or args.speculative_algorithm is not None
+            or getattr(args, "enable_piecewise_cuda_graph", False)
+            or args.enable_eplb
+        ):
+            raise ValueError(
+                f"{mode} requires single-request TP/PP/DP=1, no speculation, piecewise CUDA graphs or EPLB"
+            )
+        # SGLang retains KT buffers by captured token count. With no speculation
+        # a batch-one decode graph replays only the single-row XMX path, never
+        # the 1024/2048-row NPU prefill path. Keep other profiles eager-only.
+        if not args.disable_cuda_graph:
+            if not allow_decode_graph:
+                raise ValueError(f"{mode} requires --disable-cuda-graph")
+            if (
+                shape[4] != 2048
+                or getattr(args, "cuda_graph_bs", None) != [1]
+                or getattr(args, "cuda_graph_max_bs", None) != 1
+            ):
+                raise ValueError(f"{mode} requires --disable-cuda-graph or --cuda-graph-bs 1 with chunk 2048")
 
 
 def _select_gptq_int4_backend(group_size: Optional[int] = None):
@@ -701,6 +804,20 @@ class NativeMoEWrapper(BaseMoEWrapper):
             )
 
         weight_path = os.path.abspath(weight_path)
+        npu_shape = (
+            num_experts,
+            num_experts_per_tok,
+            hidden_size,
+            moe_intermediate_size,
+            chunked_prefill_size,
+            threadpool_count,
+        )
+        self._xmx_npu = method == "SYCL_GPTQ_INT4" and _xmx_npu_requested(
+            weight_path, npu_shape, max_deferred_experts_per_token
+        )
+        self._vnni_npu = method == "GPTQ_INT4" and _vnni_npu_requested(
+            weight_path, npu_shape, max_deferred_experts_per_token
+        )
         super().__init__(
             layer_idx=layer_idx,
             num_experts=num_experts,
@@ -780,6 +897,23 @@ class NativeMoEWrapper(BaseMoEWrapper):
         loader = self.loader
         if loader is None:
             loader = NativeMoEWrapper._create_loader(self.method, self.weight_path)
+
+        # On memory-constrained hosts the initial GPU checkpoint scan can
+        # leave most shards in the page cache. Release clean, unmapped pages
+        # before allocating more packed weights; never change global VM policy.
+        if (
+            self.method in ("GPTQ_INT4", "SYCL_GPTQ_INT4")
+            and os.getenv("KT_GPTQ_DROP_CACHE") == "1"
+            and self.layer_idx % (2 if self.method == "SYCL_GPTQ_INT4" else 10) == 0
+            and hasattr(os, "posix_fadvise")
+            and hasattr(os, "POSIX_FADV_DONTNEED")
+        ):
+            for path in set(loader.tensor_file_map.values()):
+                try:
+                    with open(path, "rb") as shard:
+                        os.posix_fadvise(shard.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                except OSError:
+                    pass  # Advisory only; network filesystems may not support it.
 
         t0 = time.time()
         _candidates = [
@@ -1018,6 +1152,8 @@ class NativeMoEWrapper(BaseMoEWrapper):
                     f"{_AVXVNNI256_GPTQ_INT4_MAX_GROUP_SIZE}; AVX2 is used as the fallback when available."
                 )
             self.moe = backend_cls(moe_config)
+            if self._vnni_npu:
+                self.moe.enable_hot_npu_prefill()
         elif self.method == "SYCL_GPTQ_INT4":
             # Same symmetric GPTQ tensor layout as GPTQ_INT4; execution is on
             # the selected SYCL device.
@@ -1028,6 +1164,8 @@ class NativeMoEWrapper(BaseMoEWrapper):
             moe_config.quant_config.zero_point = False
             _preflight_sycl_device()
             self.moe = _select_sycl_int4_backend()(moe_config)
+            if self._xmx_npu:
+                self.moe.enable_hot_npu_prefill()
         elif self.method == "BF16":
             # BF16 has no quantization config needed
             # Prefer AMX backend, fall back to AVX2
@@ -1052,6 +1190,14 @@ class NativeMoEWrapper(BaseMoEWrapper):
             del self.gate_scales
             del self.up_scales
             del self.down_scales
+
+        if self.method == "SYCL_GPTQ_INT4" and (self._xmx_npu or os.getenv("KT_SYCL_XMX_LOW_MEMORY") == "1"):
+            # Return the unused host heap pages from unpacked loader metadata
+            # and FP32 source scales before constructing the next layer.
+            del weights
+            trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+            if trim is not None:
+                trim(0)
 
         t6 = time.time()
 

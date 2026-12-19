@@ -16,6 +16,7 @@ recursive-include cmake *.cmake *.in
 # C++ source files
 recursive-include cpu_backend *.h *.hpp *.cpp *.c *.cc
 recursive-include operators *.h *.hpp *.cpp *.c *.cc
+include operators/intel_npu/CMakeLists.txt
 include ext_bindings.cpp
 
 # Python package

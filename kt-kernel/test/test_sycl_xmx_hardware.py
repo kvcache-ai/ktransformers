@@ -410,24 +410,30 @@ def test_host_profile_snapshot_reset_and_zero_routes(setup, monkeypatch):
     ext, torch, cpu, config, mask, qw, scales = setup
     monkeypatch.setenv("KT_SYCL_XMX_TRACE", "host")
     monkeypatch.setenv("KT_SYCL_XMX_DECODE_MERGE", "separate")
+    # Positive weights make stale results visible on the final route-free prefill.
+    qw.fill_(-1)
+    scales.fill_(0.001)
     moe = ext.moe.SYCLXMXGPTQInt4_MOE(config)
     cpu.submit(moe.load_weights_task())
     cpu.sync()
-    for row_count, expert in ((1, 0), (17, -1)):
+    for row_count, expert in ((1, 0), (17, 0), (17, -1)):
         rows = torch.tensor([row_count], dtype=torch.int32)
         ids = torch.full((row_count, 2), expert, dtype=torch.int64)
         weights = torch.full((row_count, 2), 0.5)
         x = torch.ones(row_count, 128, dtype=torch.bfloat16)
-        out = torch.empty_like(x)
+        out = torch.full_like(x, 1)
         cpu.submit(
             moe.forward_task(
                 rows.data_ptr(), 2, ids.data_ptr(), weights.data_ptr(), x.data_ptr(), out.data_ptr(), False
             )
         )
         cpu.sync()
+        assert out.count_nonzero().item() == (out.numel() if expert >= 0 else 0)
     stats = moe.profile_snapshot()
-    assert stats["decode.calls"] == stats["prefill.calls"] == 1
-    assert stats["decode.routed"] == 2 and stats["prefill.routed"] == 0
+    assert stats["decode.calls"] == 1 and stats["prefill.calls"] == 2
+    assert stats["decode.routed"] == 2 and stats["prefill.routed"] == 34
+    # The last route-free batch must not trigger a copy or consume stale output.
+    assert stats["prefill.host_output_copy_us"] == 0
     assert stats["decode.host_executor_us"] > 0
     assert stats["decode.host_wrapper_us"] >= stats["decode.host_bf16_us"]
     assert not any("device_" in key for key in stats)
@@ -726,9 +732,18 @@ def test_panther_lake_profile_matches_explicit_v6_configuration(monkeypatch):
     for moe in (old, tuned):
         cpu.submit(moe.load_weights_task())
         cpu.sync()
-    for rows in (1, 17, 33):
+    for rows in (1, 17, 33, 31, 1):
         x = torch.randn(rows, 2048, generator=generator).bfloat16()
         ids = torch.tensor([[0, 1, 1, -1]] * rows, dtype=torch.int64)
+        if rows == 31:
+            # Interleave four partial experts, including the very last routed row.
+            # A zero group and scale=1/256 exercise zero handling and signed rounding ties.
+            ids.fill_(-1)
+            for expert, count in enumerate((1, 7, 9, 15)):
+                ids[torch.randperm(rows, generator=generator)[:count], expert] = expert
+            x[:, :128] = 0
+            x[:, 128:256] = (torch.arange(128) * 2 - 127) / 512
+            x[:, 128] = 254 / 512
         weights = torch.softmax(torch.randn(rows, 4, generator=generator), dim=1)
         qlen = torch.tensor([rows], dtype=torch.int32)
         outputs = []

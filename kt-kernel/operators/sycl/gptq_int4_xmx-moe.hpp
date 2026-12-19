@@ -4,6 +4,8 @@
 
 #include <cstdlib>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 
@@ -14,6 +16,9 @@
 #include "gptq_int4_xmx-options.hpp"
 #include "gptq_int4_xmx-prefill.hpp"
 #include "gptq_int4_xmx-profile.hpp"
+#ifdef USE_INTEL_NPU
+#include "../intel_npu/prefill.hpp"
+#endif
 
 // Dedicated single-NUMA executor. No CPU expert-input pools or FP16 weight copy.
 class SYCL_XMX_GPTQ_INT4_MOE_TP {
@@ -140,22 +145,29 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     counts_.resize(c.expert_num);
     offsets_.resize(c.expert_num + 1);
     cursors_.resize(c.expert_num);
-    input_.reserve(static_cast<size_t>(max_rows) * c.hidden_size);
-    activated_.reserve(static_cast<size_t>(max_routed) * c.intermediate_size);
-    down_.reserve(static_cast<size_t>(max_routed) * c.hidden_size);
-    output_.reserve(static_cast<size_t>(max_rows) * c.hidden_size);
-    row_tokens_.reserve(max_routed);
-    slot_rows_.reserve(max_routed);
-    routing_.reserve(max_routed);
-    tiles_.reserve(max_routed);
-    down_tiles_.reserve(max_routed);
-    if (uses_q8(gate_kernel_) || uses_q8(decode_gate_)) {
-      qi_.reserve(static_cast<size_t>(max_rows) * c.hidden_size);
-      si_.reserve(static_cast<size_t>(max_rows) * c.hidden_size / gs);
-    }
-    if (uses_q8(down_kernel_) || uses_q8(decode_down_)) {
-      qm_.reserve(static_cast<size_t>(max_routed) * c.intermediate_size);
-      sm_.reserve(static_cast<size_t>(max_routed) * c.intermediate_size / gs);
+    // Graphs capture workspace pointers, so they keep private storage.
+    const bool reuse_workspace = !use_graph_ && sycl_xmx::low_memory_enabled();
+    workspace_ = reuse_workspace ? shared_workspace() : std::make_shared<Workspace>();
+    {
+      std::unique_lock<std::mutex> lock;
+      if (workspace_->shared) lock = std::unique_lock(workspace_->mutex);
+      workspace_->input.reserve(static_cast<size_t>(max_rows) * c.hidden_size);
+      workspace_->activated.reserve(static_cast<size_t>(max_routed) * c.intermediate_size);
+      workspace_->down.reserve(static_cast<size_t>(max_routed) * c.hidden_size);
+      workspace_->output.reserve(static_cast<size_t>(max_rows) * c.hidden_size);
+      workspace_->row_tokens.reserve(max_routed);
+      workspace_->slot_rows.reserve(max_routed);
+      workspace_->routing.reserve(max_routed);
+      workspace_->tiles.reserve(max_routed);
+      workspace_->down_tiles.reserve(max_routed);
+      if (uses_q8(gate_kernel_) || uses_q8(decode_gate_)) {
+        workspace_->qi.reserve(static_cast<size_t>(max_rows) * c.hidden_size);
+        workspace_->si.reserve(static_cast<size_t>(max_rows) * c.hidden_size / gs);
+      }
+      if (uses_q8(down_kernel_) || uses_q8(decode_down_)) {
+        workspace_->qm.reserve(static_cast<size_t>(max_routed) * c.intermediate_size);
+        workspace_->sm.reserve(static_cast<size_t>(max_routed) * c.intermediate_size / gs);
+      }
     }
     if (options_.panther_lake()) printf("SYCL XMX profile=panther-lake\n");
     printf("Created SYCL_XMX_GPTQ_INT4_MOE mode=%s layer=%d\n", value.c_str(), c.layer_idx);
@@ -194,7 +206,33 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     }
   }
 
+#ifdef USE_INTEL_NPU
+  kt::intel_npu::PackedExpert expert_view(int id) const {
+    auto view = [id](const sycl_xmx::Weight& w) {
+      const auto offset = size_t(id) * w.n * w.k;
+      return kt::intel_npu::PackedProjection{w.packed.data + offset / 8, w.scales.data + offset / w.gs, true};
+    };
+    return {view(gate_), view(up_), view(down_weight_)};
+  }
+#endif
   void forward(int rows, int topk, const int64_t* ids, const float* weights, const void* input, void* output) {
+    auto lock = lock_workspace();
+    forward_locked(rows, topk, ids, weights, input, output);
+  }
+
+  sycl_xmx::PipelineProfile& pipeline_profile() { return profile_; }
+
+ private:
+  template <MOE_TP_PART T>
+  friend class TP_MOE;
+
+  std::unique_lock<std::mutex> lock_workspace() {
+    if (workspace_->shared) return std::unique_lock(workspace_->mutex);
+    return {};
+  }
+
+  // The caller owns the workspace through the last read of the FP32 output.
+  void forward_locked(int rows, int topk, const int64_t* ids, const float* weights, const void* input, void* output) {
     if (rows < 0 || rows > config.max_possible_qlen() || topk < 0 || topk > config.num_experts_per_tok)
       throw std::runtime_error("XMX forward exceeds configured workspace");
     if (rows == 0) return;
@@ -205,7 +243,7 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     auto checkpoint = begin;
     if (profile_.enabled) frame_ = {};
     std::fill(counts_.begin(), counts_.end(), 0);
-    std::fill(slot_rows_.data, slot_rows_.data + rows * topk, -1);
+    std::fill(workspace_->slot_rows.data, workspace_->slot_rows.data + rows * topk, -1);
     for (int slot = 0; slot < rows * topk; ++slot) {
       int64_t expert = ids[slot];
       if (expert >= 0 && expert < config.expert_num && loaded_[expert]) ++counts_[expert];
@@ -219,20 +257,21 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
       int64_t expert = ids[slot];
       if (expert < 0 || expert >= config.expert_num || !loaded_[expert]) continue;
       const int routed = cursors_[expert]++;
-      row_tokens_.data[routed] = slot / topk;
-      slot_rows_.data[slot] = routed;
+      workspace_->row_tokens.data[routed] = slot / topk;
+      workspace_->slot_rows.data[slot] = routed;
     }
     int routed = offsets_.back(), nt = 0, tile_rows = rows == 1 ? 1 : prefill_rows_;
     for (int e = 0; e < config.expert_num; ++e) {
       for (int r = 0; r < counts_[e]; r += tile_rows)
-        tiles_.data[nt++] = {e, offsets_[e] + r, std::min(tile_rows, counts_[e] - r)};
+        workspace_->tiles.data[nt++] = {e, offsets_[e] + r, std::min(tile_rows, counts_[e] - r)};
     }
     down_tile_count_ = nt;
     if (rows > 1 && prefill_down_rows_ != prefill_rows_) {
       down_tile_count_ = 0;
       for (int e = 0; e < config.expert_num; ++e)
         for (int r = 0; r < counts_[e]; r += prefill_down_rows_)
-          down_tiles_.data[down_tile_count_++] = {e, offsets_[e] + r, std::min(prefill_down_rows_, counts_[e] - r)};
+          workspace_->down_tiles.data[down_tile_count_++] = {e, offsets_[e] + r,
+                                                             std::min(prefill_down_rows_, counts_[e] - r)};
     }
     if (profile_.enabled) {
       const auto now = P::Clock::now();
@@ -249,8 +288,8 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
       }
       return;
     }
-    std::memcpy(input_.data, input, static_cast<size_t>(rows) * h * 2);
-    std::memcpy(routing_.data, weights, static_cast<size_t>(rows) * topk * sizeof(float));
+    std::memcpy(workspace_->input.data, input, static_cast<size_t>(rows) * h * 2);
+    std::memcpy(workspace_->routing.data, weights, static_cast<size_t>(rows) * topk * sizeof(float));
     if (profile_.enabled) {
       const auto now = P::Clock::now();
       frame_.host[P::InputCopy] = P::us(checkpoint, now);
@@ -269,14 +308,15 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
           for (float value : values) maximum = std::max(maximum, value);
         }
         const float scale = maximum / 127.0f;
-        si_.data[g] = scale;
+        workspace_->si.data[g] = scale;
         const __m256 inv = _mm256_set1_ps(scale > 0 ? 1.0f / scale : 0.0f);
         for (int j = 0; j < gs; j += 8) {
           __m256 v = _mm256_mul_ps(avx2::load_bf16_to_fp32(src + j), inv);
           __m256i iv = _mm256_cvtps_epi32(_mm256_round_ps(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
           alignas(32) int values[8];
           _mm256_store_si256(reinterpret_cast<__m256i*>(values), iv);
-          for (int r = 0; r < 8; ++r) qi_.data[g * gs + j + r] = static_cast<int8_t>(std::clamp(values[r], -127, 127));
+          for (int r = 0; r < 8; ++r)
+            workspace_->qi.data[g * gs + j + r] = static_cast<int8_t>(std::clamp(values[r], -127, 127));
         }
       }
     }
@@ -311,19 +351,17 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
       }
       throw;
     }
-    if (profile_.enabled) checkpoint = P::Clock::now();
-    std::memcpy(output, output_.data, static_cast<size_t>(rows) * h * sizeof(float));
+    if (output != workspace_->output.data) {
+      if (profile_.enabled) checkpoint = P::Clock::now();
+      std::memcpy(output, workspace_->output.data, static_cast<size_t>(rows) * h * sizeof(float));
+      if (profile_.enabled) frame_.host[P::OutputCopy] = P::us(checkpoint, P::Clock::now());
+    }
     if (profile_.enabled) {
-      const auto now = P::Clock::now();
-      frame_.host[P::OutputCopy] = P::us(checkpoint, now);
-      frame_.host[P::Executor] = P::us(begin, now);
+      frame_.host[P::Executor] = P::us(begin, P::Clock::now());
       profile_.record(rows, frame_);
     }
   }
 
-  sycl_xmx::PipelineProfile& pipeline_profile() { return profile_; }
-
- private:
   sycl_xmx::Options options_;
   sycl_xmx::PipelineProfile profile_;
   sycl_xmx::PipelineProfile::Frame frame_;
@@ -372,35 +410,52 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
   std::vector<bool> loaded_;
   std::vector<int> counts_, offsets_, cursors_;
   sycl_xmx::Weight gate_, up_, down_weight_;
-  sycl_xmx::USM<uint16_t> input_, activated_;
-  sycl_xmx::USM<float> down_, output_, routing_, si_, sm_;
-  sycl_xmx::USM<int8_t> qi_, qm_;
-  sycl_xmx::USM<int> row_tokens_, slot_rows_;
-  sycl_xmx::USM<sycl_xmx::Tile> tiles_, down_tiles_;
+  struct Workspace {
+    bool shared = false;
+    std::mutex mutex;
+    sycl_xmx::USM<uint16_t> input, activated;
+    sycl_xmx::USM<float> down, output, routing, si, sm;
+    sycl_xmx::USM<int8_t> qi, qm;
+    sycl_xmx::USM<int> row_tokens, slot_rows;
+    sycl_xmx::USM<sycl_xmx::Tile> tiles, down_tiles;
+  };
+  static std::shared_ptr<Workspace> shared_workspace() {
+    static std::mutex mutex;
+    static std::weak_ptr<Workspace> weak;
+    std::lock_guard lock(mutex);
+    auto workspace = weak.lock();
+    if (!workspace) {
+      workspace = std::make_shared<Workspace>();
+      workspace->shared = true;
+      weak = workspace;
+    }
+    return workspace;
+  }
+  std::shared_ptr<Workspace> workspace_;
   // Executable graphs must be destroyed before the USM storage they reference.
   std::vector<std::unique_ptr<Graph>> graphs_;
 
   template <int Rows, bool GateUp>
   sycl::event submit_projection(Kernel kernel, const sycl::event* dep, int nt, bool fused = false, bool prefill = false,
                                 const sycl_xmx::Tile* selected_tiles = nullptr) {
-    const auto* tiles = selected_tiles ? selected_tiles : tiles_.data;
+    const auto* tiles = selected_tiles ? selected_tiles : workspace_->tiles.data;
     const auto& first = GateUp ? gate_ : down_weight_;
     const auto* second = GateUp ? &up_ : nullptr;
-    const auto* input = GateUp ? input_.data : activated_.data;
-    const auto* quantized = GateUp ? qi_.data : qm_.data;
-    const auto* scales = GateUp ? si_.data : sm_.data;
-    const auto* tokens = GateUp ? row_tokens_.data : nullptr;
-    auto* activated = GateUp ? activated_.data : nullptr;
-    auto* down = GateUp ? nullptr : down_.data;
+    const auto* input = GateUp ? workspace_->input.data : workspace_->activated.data;
+    const auto* quantized = GateUp ? workspace_->qi.data : workspace_->qm.data;
+    const auto* scales = GateUp ? workspace_->si.data : workspace_->sm.data;
+    const auto* tokens = GateUp ? workspace_->row_tokens.data : nullptr;
+    auto* activated = GateUp ? workspace_->activated.data : nullptr;
+    auto* down = GateUp ? nullptr : workspace_->down.data;
     const int splits = GateUp ? gate_splits_ : down_splits_;
     if constexpr (Rows <= 16) {
       if (prefill && prefill_n_ == 32) {
         auto n32 = [&]<sycl_xmx::PrefillLoad Load>() {
           if constexpr (GateUp) {
             if (fused)
-              return sycl_xmx::prefill_n32<Rows, true, true, Load>(tiles, nt, tokens, quantized, scales, first, second,
-                                                                   nullptr, nullptr, config.swiglu_limit,
-                                                                   config.swiglu_alpha, dep, qm_.data, sm_.data);
+              return sycl_xmx::prefill_n32<Rows, true, true, Load>(
+                  tiles, nt, tokens, quantized, scales, first, second, nullptr, nullptr, config.swiglu_limit,
+                  config.swiglu_alpha, dep, workspace_->qm.data, workspace_->sm.data);
           }
           return sycl_xmx::prefill_n32<Rows, GateUp, false, Load>(tiles, nt, tokens, quantized, scales, first, second,
                                                                   activated, down, config.swiglu_limit,
@@ -414,9 +469,9 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     if constexpr (Rows > 8) {
       if constexpr (GateUp) {
         if (fused)
-          return sycl_xmx::projection<Rows, true, true, true>(tiles, nt, tokens, input, quantized, scales, first,
-                                                              second, nullptr, nullptr, config.swiglu_limit,
-                                                              config.swiglu_alpha, dep, qm_.data, sm_.data);
+          return sycl_xmx::projection<Rows, true, true, true>(
+              tiles, nt, tokens, input, quantized, scales, first, second, nullptr, nullptr, config.swiglu_limit,
+              config.swiglu_alpha, dep, workspace_->qm.data, workspace_->sm.data);
       }
       return sycl_xmx::projection<Rows, true, GateUp>(tiles, nt, tokens, input, quantized, scales, first, second,
                                                       activated, down, config.swiglu_limit, config.swiglu_alpha, dep);
@@ -451,9 +506,9 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
       }
       if constexpr (GateUp) {
         if (fused)
-          return sycl_xmx::projection<Rows, true, true, true>(tiles, nt, tokens, input, quantized, scales, first,
-                                                              second, nullptr, nullptr, config.swiglu_limit,
-                                                              config.swiglu_alpha, dep, qm_.data, sm_.data);
+          return sycl_xmx::projection<Rows, true, true, true>(
+              tiles, nt, tokens, input, quantized, scales, first, second, nullptr, nullptr, config.swiglu_limit,
+              config.swiglu_alpha, dep, workspace_->qm.data, workspace_->sm.data);
       }
       return q8_ ? sycl_xmx::projection<Rows, true, GateUp>(tiles, nt, tokens, input, quantized, scales, first, second,
                                                             activated, down, config.swiglu_limit, config.swiglu_alpha,
@@ -464,7 +519,7 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     }
   }
   sycl::event submit_prefill_down(Kernel kernel, const sycl::event* dep) {
-    const auto* tiles = prefill_down_rows_ == prefill_rows_ ? tiles_.data : down_tiles_.data;
+    const auto* tiles = prefill_down_rows_ == prefill_rows_ ? workspace_->tiles.data : workspace_->down_tiles.data;
 #define KT_PREFILL_DOWN(R) submit_projection<R, false>(kernel, dep, down_tile_count_, false, true, tiles)
     switch (prefill_down_rows_) {
       case 1:
@@ -482,31 +537,62 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     }
 #undef KT_PREFILL_DOWN
   }
+  // Keep the paired BF16 producer and consumer in one path. Decode and
+  // nonstandard tile/merge overrides continue to use the FP32 scratch layout.
+  sycl::event submit_panther_prefill(int nt, int rows, int topk) {
+    using P = sycl_xmx::PipelineProfile;
+    using sycl_xmx::PrefillLoad;
+    auto& ws = *workspace_;
+    auto qi = sycl_xmx::quantize_128(ws.input.data, ws.qi.data, ws.si.data, rows, config.hidden_size);
+    remember(P::InputQuant, qi);
+    auto gu = sycl_xmx::prefill_n32<8, true, true, PrefillLoad::Gather, true>(
+        ws.tiles.data, nt, ws.row_tokens.data, ws.qi.data, ws.si.data, gate_, &up_, nullptr, nullptr,
+        config.swiglu_limit, config.swiglu_alpha, &qi, ws.qm.data, ws.sm.data);
+    remember(P::Gate, gu);
+    // Reuse the larger USM scratch; no FP32 access until this chain completes.
+    auto* down = reinterpret_cast<uint16_t*>(ws.down.data);
+    auto d = sycl_xmx::prefill_n32<16, false, false, PrefillLoad::Gather, true>(
+        ws.down_tiles.data, down_tile_count_, nullptr, ws.qm.data, ws.sm.data, down_weight_, nullptr, nullptr, down, 0,
+        0, &gu);
+    remember(P::Down, d);
+    auto result = sycl_xmx::merge_vector<256>(ws.slot_rows.data, ws.routing.data, down, ws.output.data, rows, topk,
+                                              config.hidden_size, d);
+    remember(P::Merge, result);
+    return result;
+  }
+
   template <int Rows>
   sycl::event submit(int nt, int rows, int topk, int routed) {
+    if constexpr (Rows == 8) {
+      if (rows > 1 && options_.panther_lake() && prefill_n_ == 32 && prefill_down_rows_ == 16 &&
+          prefill_load_ == sycl_xmx::PrefillLoad::Gather && fused_quant_ && vector_prefill_merge_)
+        return submit_panther_prefill(nt, rows, topk);
+    }
     const Kernel gate = rows == 1 ? decode_gate_ : gate_kernel_;
     const Kernel down = rows == 1 ? decode_down_ : down_kernel_;
     const bool device_quant = uses_q8(gate) && !(host_quant_ && rows == 1);
     const bool use_fused_quant = fused_quant_ && (rows > 1 || fused_decode_);
+    auto* const down_result = workspace_->down.data;
     sycl::event qi;
     if (device_quant)
-      qi =
-          sycl_xmx::quantize(input_.data, qi_.data, si_.data, rows, config.hidden_size, config.quant_config.group_size);
+      qi = sycl_xmx::quantize(workspace_->input.data, workspace_->qi.data, workspace_->si.data, rows,
+                              config.hidden_size, config.quant_config.group_size);
     if (device_quant) remember(sycl_xmx::PipelineProfile::InputQuant, qi);
     if constexpr (Rows == 1) {
       if (rows == 1 && fused_expert_) {
         sycl::event experts;
-#define KT_FUSED_EXPERT(S)                                                                                    \
-  sycl_xmx::fused_expert_decode<S>(tiles_.data, nt, qi_.data, si_.data, gate_, up_, down_weight_, down_.data, \
-                                   config.swiglu_limit, config.swiglu_alpha, device_quant ? &qi : nullptr)
+#define KT_FUSED_EXPERT(S)                                                                                           \
+  sycl_xmx::fused_expert_decode<S>(workspace_->tiles.data, nt, workspace_->qi.data, workspace_->si.data, gate_, up_, \
+                                   down_weight_, down_result, config.swiglu_limit, config.swiglu_alpha,              \
+                                   device_quant ? &qi : nullptr)
         if (gate == Kernel::XMX || gate_splits_ == 1)
           experts = KT_FUSED_EXPERT(1);
         else
           experts = KT_FUSED_EXPERT(2);
 #undef KT_FUSED_EXPERT
         remember(sycl_xmx::PipelineProfile::Gate, experts);  // includes quantization and down
-        auto result = sycl_xmx::merge(slot_rows_.data, routing_.data, down_.data, output_.data, rows, topk,
-                                      config.hidden_size, experts);
+        auto result = sycl_xmx::merge(workspace_->slot_rows.data, workspace_->routing.data, down_result,
+                                      workspace_->output.data, rows, topk, config.hidden_size, experts);
         remember(sycl_xmx::PipelineProfile::Merge, result);
         return result;
       }
@@ -515,19 +601,21 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     remember(sycl_xmx::PipelineProfile::Gate, gu);
     sycl::event middle = gu;
     if (uses_q8(down) && !use_fused_quant) {
-      middle = sycl_xmx::quantize(activated_.data, qm_.data, sm_.data, routed, config.intermediate_size,
-                                  config.quant_config.group_size, &gu);
+      middle = sycl_xmx::quantize(workspace_->activated.data, workspace_->qm.data, workspace_->sm.data, routed,
+                                  config.intermediate_size, config.quant_config.group_size, &gu);
       remember(sycl_xmx::PipelineProfile::MiddleQuant, middle);
     }
     if constexpr (Rows == 1) {
       if (rows == 1 && fused_merge_) {
         auto result =
             q8_ ? sycl_xmx::projection<1, true, false, false, 1, true>(
-                      tiles_.data, nt, nullptr, activated_.data, qm_.data, sm_.data, down_weight_, nullptr, nullptr,
-                      nullptr, 0, 0, &middle, nullptr, nullptr, slot_rows_.data, routing_.data, output_.data, topk)
+                      workspace_->tiles.data, nt, nullptr, workspace_->activated.data, workspace_->qm.data,
+                      workspace_->sm.data, down_weight_, nullptr, nullptr, nullptr, 0, 0, &middle, nullptr, nullptr,
+                      workspace_->slot_rows.data, workspace_->routing.data, workspace_->output.data, topk)
                 : sycl_xmx::projection<1, false, false, false, 1, true>(
-                      tiles_.data, nt, nullptr, activated_.data, qm_.data, sm_.data, down_weight_, nullptr, nullptr,
-                      nullptr, 0, 0, &middle, nullptr, nullptr, slot_rows_.data, routing_.data, output_.data, topk);
+                      workspace_->tiles.data, nt, nullptr, workspace_->activated.data, workspace_->qm.data,
+                      workspace_->sm.data, down_weight_, nullptr, nullptr, nullptr, 0, 0, &middle, nullptr, nullptr,
+                      workspace_->slot_rows.data, workspace_->routing.data, workspace_->output.data, topk);
         // Down includes expert merge; no separate Merge event is recorded.
         remember(sycl_xmx::PipelineProfile::Down, result);
         return result;
@@ -537,14 +625,14 @@ class SYCL_XMX_GPTQ_INT4_MOE_TP {
     remember(sycl_xmx::PipelineProfile::Down, d);
     sycl::event result;
     if (rows > 1 && vector_prefill_merge_ && config.hidden_size % 256 == 0)
-      result = sycl_xmx::merge_vector<256>(slot_rows_.data, routing_.data, down_.data, output_.data, rows, topk,
-                                           config.hidden_size, d);
+      result = sycl_xmx::merge_vector<256>(workspace_->slot_rows.data, workspace_->routing.data, down_result,
+                                           workspace_->output.data, rows, topk, config.hidden_size, d);
     else if (rows > 1 && vector_prefill_merge_ && config.hidden_size % 128 == 0)
-      result = sycl_xmx::merge_vector<128>(slot_rows_.data, routing_.data, down_.data, output_.data, rows, topk,
-                                           config.hidden_size, d);
+      result = sycl_xmx::merge_vector<128>(workspace_->slot_rows.data, workspace_->routing.data, down_result,
+                                           workspace_->output.data, rows, topk, config.hidden_size, d);
     else
-      result =
-          sycl_xmx::merge(slot_rows_.data, routing_.data, down_.data, output_.data, rows, topk, config.hidden_size, d);
+      result = sycl_xmx::merge(workspace_->slot_rows.data, workspace_->routing.data, down_result,
+                               workspace_->output.data, rows, topk, config.hidden_size, d);
     remember(sycl_xmx::PipelineProfile::Merge, result);
     return result;
   }
@@ -603,9 +691,18 @@ class TP_MOE<SYCL_XMX_GPTQ_INT4_MOE_TP> : public TP_MOE_Common<SYCL_XMX_GPTQ_INT
     use_numa_dispatch_ = numa && std::string(numa) == "1";
   }
   static int implementation_revision() { return 7; }
+#ifdef USE_INTEL_NPU
+  void enable_hot_npu_prefill() {
+    if (this->weights_loaded) throw std::invalid_argument("XMX NPU prefill must be enabled before loading weights");
+    npu_prefill_ = std::make_unique<kt::intel_npu::Prefill>(this->config, kt::intel_npu::Profile::Xmx);
+  }
+#endif
   void load_weights() override {
     this->weights_loaded = false;
     this->tps[0]->load_weights(this->config);
+#ifdef USE_INTEL_NPU
+    if (npu_prefill_) npu_prefill_->load_weights(this->config, [&](int id) { return this->tps[0]->expert_view(id); });
+#endif
     this->weights_loaded = true;
   }
   void forward(int rows, int topk, const int64_t* ids, const float* weights, const void* input, void* output,
@@ -614,23 +711,42 @@ class TP_MOE<SYCL_XMX_GPTQ_INT4_MOE_TP> : public TP_MOE_Common<SYCL_XMX_GPTQ_INT
     using P = sycl_xmx::PipelineProfile;
     auto& profile = this->tps[0]->pipeline_profile();
     const auto begin = profile.enabled ? P::Clock::now() : P::Time{};
-    if (use_numa_dispatch_) {
-      // Worker exceptions must be captured here: the generic NUMA distributor
-      // does not propagate exceptions from its worker threads.
-      std::exception_ptr failure;
-      this->config.pool->dispense_backend()->do_numa_job([&](int part) {
-        try {
-          this->tps[part]->forward(rows, topk, ids, weights, input, this->local_output_numa[part]);
-        } catch (...) {
-          failure = std::current_exception();
-        }
-      });
-      if (failure) std::rethrow_exception(failure);
-    } else {
-      this->tps[0]->forward(rows, topk, ids, weights, input, this->local_output_numa[0]);
-    }
+    // Single NUMA part: consume the SYCL output directly during prefill. Lock on
+    // the submitting thread, not the NUMA worker, so the shared buffer also
+    // survives NPU/CPU merge, local retry and final BF16 conversion.
+    auto& executor = *this->tps[0];
+    auto lock = executor.lock_workspace();
+    float* local = rows > 1 ? executor.workspace_->output.data : this->local_output_numa[0];
+    auto xmx = [&](const int64_t* routes) {
+      if (use_numa_dispatch_) {
+        // Worker exceptions must be captured here: the generic NUMA distributor
+        // does not propagate exceptions from its worker threads.
+        std::exception_ptr failure;
+        this->config.pool->dispense_backend()->do_numa_job([&](int) {
+          try {
+            executor.forward_locked(rows, topk, routes, weights, input, local);
+          } catch (...) {
+            failure = std::current_exception();
+          }
+        });
+        if (failure) std::rethrow_exception(failure);
+      } else {
+        executor.forward_locked(rows, topk, routes, weights, input, local);
+      }
+    };
+#ifdef USE_INTEL_NPU
+    auto parallel = [&](int count, const std::function<void(int)>& fn) {
+      this->config.pool->dispense_backend()->do_numa_job(
+          [&](int part) { this->config.pool->get_subpool(part)->do_work_stealing_job(count, nullptr, fn, nullptr); });
+    };
+    if (npu_prefill_ && !incremental && rows > 1 && topk == kt::intel_npu::Prefill::topk &&
+        npu_prefill_->run(ids, weights, static_cast<const uint16_t*>(input), local, static_cast<uint16_t*>(output),
+                          this->config.gpu_experts_mask, xmx, rows, parallel))
+      return;
+#endif
+    xmx(ids);
     const auto converted = profile.enabled ? P::Clock::now() : P::Time{};
-    merge_results(rows, output, incremental);
+    convert_output(local, rows, output, incremental);
     if (profile.enabled && rows > 0) {
       const auto end = P::Clock::now();
       profile.record_wrapper(rows, P::us(begin, end), P::us(converted, end));
@@ -647,8 +763,12 @@ class TP_MOE<SYCL_XMX_GPTQ_INT4_MOE_TP> : public TP_MOE_Common<SYCL_XMX_GPTQ_INT
   }
   void merge_results(int rows, void* output) override { merge_results(rows, output, false); }
   void merge_results(int rows, void* output, bool incremental) override {
+    convert_output(this->local_output_numa[0], rows, output, incremental);
+  }
+
+ private:
+  void convert_output(const float* src, int rows, void* output, bool incremental) {
     auto* dst = static_cast<ggml_bf16_t*>(output);
-    const float* src = this->local_output_numa[0];
     for (int j = 0; j < rows * this->config.hidden_size; j += 8) {
       __m256 value = _mm256_loadu_ps(src + j);
       if (incremental) value = _mm256_add_ps(value, avx2::load_bf16_to_fp32(dst + j));
@@ -656,7 +776,9 @@ class TP_MOE<SYCL_XMX_GPTQ_INT4_MOE_TP> : public TP_MOE_Common<SYCL_XMX_GPTQ_INT
     }
   }
 
- private:
+#ifdef USE_INTEL_NPU
+  std::unique_ptr<kt::intel_npu::Prefill> npu_prefill_;
+#endif
   bool use_numa_dispatch_ = false;
 };
 #endif

@@ -616,9 +616,43 @@ void bind_moe_sft_module(py::module_& moe_module, const char* name) {
       .def("reset_profile_stats", &MoeClass::reset_profile_stats)
       // Update base weight BF16 pointers for reload_base_weights (full mode training)
       // After calling this, call load_weights_task() to re-quantize BF16->AMX
-      .def("set_base_weight_pointers", [](MoeClass& self, intptr_t gate, intptr_t up, intptr_t down) {
-        self.set_base_weight_pointers((void*)gate, (void*)up, (void*)down);
-      });
+      .def("set_base_weight_pointers",
+           [](MoeClass& self, intptr_t gate, intptr_t up, intptr_t down) {
+             self.set_base_weight_pointers((void*)gate, (void*)up, (void*)down);
+           })
+      // Contiguous forward BufferB pool address & size; Python MUST keep a strong
+      // reference to the MOE object while any zero-copy buffer/tensor view is alive.
+      .def("forward_weight_pool", &MoeClass::forward_weight_pool, py::arg("proj"), py::arg("tp_part") = 0)
+      .def("forward_weight_expert_bytes", &MoeClass::forward_weight_expert_bytes, py::arg("proj"),
+           py::arg("tp_part") = 0)
+      .def(
+          "set_packed_grad_buffers",
+          [](MoeClass& self, intptr_t gate_ptr, intptr_t up_ptr, intptr_t down_ptr, int tp_part) {
+            self.set_packed_grad_buffers((void*)gate_ptr, (void*)up_ptr, (void*)down_ptr, tp_part);
+          },
+          py::arg("gate_ptr"), py::arg("up_ptr"), py::arg("down_ptr"), py::arg("tp_part") = 0)
+      .def("invalidate_weight_derived_caches", &MoeClass::invalidate_weight_derived_caches)
+      .def(
+          "unpack_forward_weights_to_full_bf16",
+          [](MoeClass& self, intptr_t gate_dst, intptr_t up_dst, intptr_t down_dst, int full_intermediate_size,
+             int intermediate_offset, int tp_part) {
+            self.unpack_forward_weights_to_full_bf16((void*)gate_dst, (void*)up_dst, (void*)down_dst,
+                                                     full_intermediate_size, intermediate_offset, tp_part);
+          },
+          py::arg("gate_dst"), py::arg("up_dst"), py::arg("down_dst"), py::arg("full_intermediate_size") = -1,
+          py::arg("intermediate_offset") = -1, py::arg("tp_part") = -1)
+      .def(
+          "unpack_pool_buffer",
+          [](MoeClass& self, intptr_t src_ptr, intptr_t dst_ptr, const std::string& proj, int tp_part) {
+            self.unpack_pool_buffer((const void*)src_ptr, (void*)dst_ptr, proj, tp_part);
+          },
+          py::arg("src_ptr"), py::arg("dst_ptr"), py::arg("proj"), py::arg("tp_part") = 0)
+      .def(
+          "pack_pool_buffer",
+          [](MoeClass& self, intptr_t src_ptr, intptr_t dst_ptr, const std::string& proj, int tp_part) {
+            self.pack_pool_buffer((const void*)src_ptr, (void*)dst_ptr, proj, tp_part);
+          },
+          py::arg("src_ptr"), py::arg("dst_ptr"), py::arg("proj"), py::arg("tp_part") = 0);
 }
 #endif  // SFT bindings
 
@@ -702,6 +736,10 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
                   instance.reset_profile();
                 }) {
     moe_cls.def("profile_snapshot", &MoeClass::profile_snapshot).def("reset_profile", &MoeClass::reset_profile);
+  }
+
+  if constexpr (requires(MoeClass& instance) { instance.enable_hot_npu_prefill(); }) {
+    moe_cls.def("enable_hot_npu_prefill", &MoeClass::enable_hot_npu_prefill);
   }
 
   if constexpr (requires { MoeClass::implementation_revision(); }) {
@@ -1220,6 +1258,7 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def_readwrite("load", &GeneralMOEConfig::load)
       .def_readwrite("share_backward_bb", &GeneralMOEConfig::share_backward_bb)
       .def_readwrite("share_cache_pool", &GeneralMOEConfig::share_cache_pool)
+      .def_readwrite("full_weight_packed", &GeneralMOEConfig::full_weight_packed)
       .def_readwrite("m_block", &GeneralMOEConfig::m_block)
       .def_readwrite("group_min_len", &GeneralMOEConfig::group_min_len)
       .def_readwrite("group_max_len", &GeneralMOEConfig::group_max_len)

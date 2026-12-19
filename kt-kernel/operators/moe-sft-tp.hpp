@@ -187,6 +187,7 @@ class TP_MOE_SFT : public TP_MOE<T> {
   std::vector<ggml_bf16_t*> partitioned_down_proj_;
 
  private:
+  static constexpr bool kSupportsPackedFullWeight = T::kSupportsDirectBf16Reload && !T::kSkipLoRA;
   static constexpr size_t kAmxAlignment = 64;
   static inline size_t round_up(size_t x, size_t align) { return (x + align - 1) / align * align; }
 
@@ -208,9 +209,47 @@ class TP_MOE_SFT : public TP_MOE<T> {
             "RAWINT4 SFT reads packed forward weights directly; share_backward_bb must be false");
       }
     }
+    if (full_config.full_weight_packed) {
+      if constexpr (!kSupportsPackedFullWeight) {
+        throw std::runtime_error("full_weight_packed requires GemmKernel224BF16 (non-SkipLoRA AMXBF16_SFT_MOE)");
+      }
+      if (!full_config.full_weight_grad || full_config.lora_rank != 0) {
+        throw std::runtime_error("full_weight_packed requires full_weight_grad=true and lora_rank==0");
+      }
+      bool has_gpu = (full_config.num_gpu_experts != 0);
+      if (!has_gpu && full_config.gpu_experts_mask != nullptr) {
+        for (int e = 0; e < full_config.expert_num; ++e) has_gpu = has_gpu || (full_config.gpu_experts_mask[e] != 0);
+      }
+      if (has_gpu) throw std::runtime_error("full_weight_packed requires num_gpu_experts==0");
+      if (full_config.hidden_size <= 0 || full_config.hidden_size % 32 != 0) {
+        throw std::runtime_error("full_weight_packed requires hidden_size % 32 == 0");
+      }
+      if (full_config.pool != nullptr) {
+        const int tp = full_config.pool->config.subpool_count;
+        if (tp <= 0 || full_config.intermediate_size <= 0 || full_config.intermediate_size % tp != 0 ||
+            (full_config.intermediate_size / tp) % 32 != 0) {
+          throw std::runtime_error("full_weight_packed requires intermediate_size_per_tp % 32 == 0");
+        }
+      }
+    }
     return [full_config](const GeneralMOEConfig& tp_config, int tp_index) -> std::unique_ptr<T> {
+      if (full_config.full_weight_packed &&
+          (tp_config.intermediate_size <= 0 || tp_config.intermediate_size % 32 != 0)) {
+        throw std::runtime_error("full_weight_packed requires intermediate_size_per_tp % 32 == 0");
+      }
       return std::make_unique<T>(make_tp_sft_config(full_config, tp_config), tp_index);
     };
+  }
+
+  static int parse_proj_name(const std::string& proj) {
+    if (proj == "gate" || proj == "gate_proj") return 0;
+    if (proj == "up" || proj == "up_proj") return 1;
+    if (proj == "down" || proj == "down_proj") return 2;
+    throw std::invalid_argument("invalid proj name: " + proj);
+  }
+
+  void validate_tp_part(int tp_part) const {
+    if (tp_part < 0 || tp_part >= tp_count) throw std::out_of_range("tp_part out of range");
   }
 
   template <typename Function>
@@ -659,6 +698,10 @@ class TP_MOE_SFT : public TP_MOE<T> {
   // window so a new window can lazily retire stale expert slices.
   std::vector<int> optimizer_grad_window_active_experts_;
   std::array<void*, 9> optimizer_grad_output_ptrs_{};
+  std::vector<void*> packed_grad_gate_ptrs_;
+  std::vector<void*> packed_grad_up_ptrs_;
+  std::vector<void*> packed_grad_down_ptrs_;
+  std::vector<void*> packed_grad_output_ptrs_;
   bool optimizer_grad_outputs_initialized_ = false;
 
  public:
@@ -692,6 +735,9 @@ class TP_MOE_SFT : public TP_MOE<T> {
     part_grad_weights_.assign(tp_count, nullptr);
     part_kernel_workspace_.assign(tp_count, nullptr);
     part_kernel_workspace_bytes_.assign(tp_count, 0);
+    packed_grad_gate_ptrs_.assign(tp_count, nullptr);
+    packed_grad_up_ptrs_.assign(tp_count, nullptr);
+    packed_grad_down_ptrs_.assign(tp_count, nullptr);
 
     if constexpr (!kSkipLoRA) {
       // Bug #16 fix: TP_MOE base class uses GeneralMOEConfig (object slicing) which loses
@@ -856,6 +902,7 @@ class TP_MOE_SFT : public TP_MOE<T> {
       }
     } else if (config.gate_proj != nullptr) {
       if constexpr (T::kSupportsDirectBf16Reload) {
+        wait_backward_repack();
         std::vector<int> intermediate_offsets(tp_count);
         int intermediate_offset = 0;
         for (int i = 0; i < tp_count; ++i) {
@@ -878,11 +925,24 @@ class TP_MOE_SFT : public TP_MOE<T> {
         });
         profiler_.record(SFTProfileStage::BaseWeightReloadDirectPack, reload_stage_start);
 
-        if (!config.share_backward_bb) {
+        if (config.share_backward_bb) {
+          for (int i = 0; i < tp_count; ++i) {
+            tps[i]->reset_shared_backward_bb_owner();
+            tps[i]->mark_backward_weights_unprepared();
+          }
+        } else {
           reload_stage_start = profiler_.start();
           pool->dispense_backend()->do_numa_job(
               [this](int numa_id) { tps[numa_id]->prepare_backward_weights_from_forward(); });
           profiler_.record(SFTProfileStage::BaseWeightReloadBackwardPack, reload_stage_start);
+        }
+        if (sft_config.full_weight_packed) {
+          config.gate_proj = nullptr;
+          config.up_proj = nullptr;
+          config.down_proj = nullptr;
+          for (int i = 0; i < tp_count; ++i) {
+            tps[i]->clear_weight_pointers();
+          }
         }
       } else {
         // printf("TP_MOE_SFT: From BF16 with partitioning\n");
@@ -1144,8 +1204,29 @@ class TP_MOE_SFT : public TP_MOE<T> {
 
     int k = sft_config.num_experts_per_tok;
     const bool need_grad_weights = (grad_weights != nullptr);
-    const bool need_base_weight_grad = sft_config.full_weight_grad && grad_gate_proj != nullptr &&
-                                       grad_up_proj != nullptr && grad_down_proj != nullptr;
+    bool need_base_weight_grad = false;
+    if (sft_config.full_weight_packed) {
+      int registered_parts = 0;
+      for (int i = 0; i < tp_count; ++i) {
+        const bool has_any = packed_grad_gate_ptrs_[i] != nullptr || packed_grad_up_ptrs_[i] != nullptr ||
+                             packed_grad_down_ptrs_[i] != nullptr;
+        const bool has_all = packed_grad_gate_ptrs_[i] != nullptr && packed_grad_up_ptrs_[i] != nullptr &&
+                             packed_grad_down_ptrs_[i] != nullptr;
+        if (has_any && !has_all) {
+          throw std::runtime_error("full_weight_packed: all three packed grad pointers must be non-null on tp_part=" +
+                                   std::to_string(i));
+        }
+        if (has_all) ++registered_parts;
+      }
+      if (registered_parts != tp_count) {
+        throw std::runtime_error(
+            "full_weight_packed requires set_packed_grad_buffers() to be called for all tp_parts before backward");
+      }
+      need_base_weight_grad = sft_config.full_weight_grad;
+    } else {
+      need_base_weight_grad = sft_config.full_weight_grad && grad_gate_proj != nullptr && grad_up_proj != nullptr &&
+                              grad_down_proj != nullptr;
+    }
     const bool need_lora_weight_grad = !kSkipLoRA && lora_rank > 0 && grad_gate_lora_a != nullptr &&
                                        grad_gate_lora_b != nullptr && grad_up_lora_a != nullptr &&
                                        grad_up_lora_b != nullptr && grad_down_lora_a != nullptr &&
@@ -1268,9 +1349,9 @@ class TP_MOE_SFT : public TP_MOE<T> {
     const bool has_authoritative_lora_grads = supports_authoritative_lora_grads && need_lora_weight_grad;
     const bool has_authoritative_optimizer_grads = has_authoritative_base_grads || has_authoritative_lora_grads;
     const std::array<void*, 9> current_optimizer_grad_ptrs = {
-        has_authoritative_base_grads ? grad_gate_proj : nullptr,
-        has_authoritative_base_grads ? grad_up_proj : nullptr,
-        has_authoritative_base_grads ? grad_down_proj : nullptr,
+        (has_authoritative_base_grads && !sft_config.full_weight_packed) ? grad_gate_proj : nullptr,
+        (has_authoritative_base_grads && !sft_config.full_weight_packed) ? grad_up_proj : nullptr,
+        (has_authoritative_base_grads && !sft_config.full_weight_packed) ? grad_down_proj : nullptr,
         has_authoritative_lora_grads ? grad_gate_lora_a : nullptr,
         has_authoritative_lora_grads ? grad_gate_lora_b : nullptr,
         has_authoritative_lora_grads ? grad_up_lora_a : nullptr,
@@ -1278,7 +1359,18 @@ class TP_MOE_SFT : public TP_MOE<T> {
         has_authoritative_lora_grads ? grad_down_lora_a : nullptr,
         has_authoritative_lora_grads ? grad_down_lora_b : nullptr,
     };
-    const bool optimizer_grad_pointers_unchanged = current_optimizer_grad_ptrs == optimizer_grad_output_ptrs_;
+    std::vector<void*> current_packed_grad_ptrs;
+    if (sft_config.full_weight_packed && has_authoritative_base_grads) {
+      current_packed_grad_ptrs.reserve(static_cast<size_t>(tp_count) * 3);
+      for (int i = 0; i < tp_count; ++i) {
+        current_packed_grad_ptrs.push_back(packed_grad_gate_ptrs_[i]);
+        current_packed_grad_ptrs.push_back(packed_grad_up_ptrs_[i]);
+        current_packed_grad_ptrs.push_back(packed_grad_down_ptrs_[i]);
+      }
+    }
+    const bool optimizer_grad_pointers_unchanged =
+        (current_optimizer_grad_ptrs == optimizer_grad_output_ptrs_) &&
+        (!sft_config.full_weight_packed || current_packed_grad_ptrs == packed_grad_output_ptrs_);
     const bool force_optimizer_grad_initialization =
         has_authoritative_optimizer_grads &&
         (!optimizer_grad_outputs_initialized_ || !optimizer_grad_pointers_unchanged);
@@ -1314,7 +1406,29 @@ class TP_MOE_SFT : public TP_MOE<T> {
     const size_t base_expert_bytes = (size_t)full_intermediate_size * hidden_size * sizeof(ggml_bf16_t);
     const size_t base_grad_bytes = (size_t)expert_num * base_expert_bytes;
     if (need_base_weight_grad) {
-      if (!supports_authoritative_base_grads || force_optimizer_grad_initialization) {
+      if (sft_config.full_weight_packed) {
+        if constexpr (T::kSupportsDirectBf16Reload && !T::kSkipLoRA) {
+          for (int tp_idx = 0; tp_idx < tp_count; ++tp_idx) {
+            const size_t gate_eb = tps[tp_idx]->forward_weight_expert_bytes_for(0);
+            const size_t up_eb = tps[tp_idx]->forward_weight_expert_bytes_for(1);
+            const size_t down_eb = tps[tp_idx]->forward_weight_expert_bytes_for(2);
+            if (!supports_authoritative_base_grads || force_optimizer_grad_initialization) {
+              append_clear_segments(packed_grad_gate_ptrs_[tp_idx], 0, static_cast<size_t>(expert_num) * gate_eb);
+              append_clear_segments(packed_grad_up_ptrs_[tp_idx], 0, static_cast<size_t>(expert_num) * up_eb);
+              append_clear_segments(packed_grad_down_ptrs_[tp_idx], 0, static_cast<size_t>(expert_num) * down_eb);
+            } else if (!effective_accumulate_optimizer_grads) {
+              for (int expert_idx : optimizer_grad_window_active_experts_) {
+                if (expert_idx < 0 || expert_idx >= expert_num || current_active_mask[expert_idx]) continue;
+                append_clear_segments(packed_grad_gate_ptrs_[tp_idx], static_cast<size_t>(expert_idx) * gate_eb,
+                                      gate_eb);
+                append_clear_segments(packed_grad_up_ptrs_[tp_idx], static_cast<size_t>(expert_idx) * up_eb, up_eb);
+                append_clear_segments(packed_grad_down_ptrs_[tp_idx], static_cast<size_t>(expert_idx) * down_eb,
+                                      down_eb);
+              }
+            }
+          }
+        }
+      } else if (!supports_authoritative_base_grads || force_optimizer_grad_initialization) {
         append_clear_segments(grad_gate_proj, 0, base_grad_bytes);
         append_clear_segments(grad_up_proj, 0, base_grad_bytes);
         append_clear_segments(grad_down_proj, 0, base_grad_bytes);
@@ -1405,9 +1519,15 @@ class TP_MOE_SFT : public TP_MOE<T> {
     int tp_offset = 0;
     for (int i = 0; i < tp_count; i++) {
       if (need_base_weight_grad) {
-        tp_grad_gate_proj[i] = static_cast<ggml_bf16_t*>(grad_gate_proj) + (size_t)tp_offset * hidden_size;
-        tp_grad_up_proj[i] = static_cast<ggml_bf16_t*>(grad_up_proj) + (size_t)tp_offset * hidden_size;
-        tp_grad_down_proj[i] = static_cast<ggml_bf16_t*>(grad_down_proj) + tp_offset;
+        if (sft_config.full_weight_packed) {
+          tp_grad_gate_proj[i] = static_cast<ggml_bf16_t*>(packed_grad_gate_ptrs_[i]);
+          tp_grad_up_proj[i] = static_cast<ggml_bf16_t*>(packed_grad_up_ptrs_[i]);
+          tp_grad_down_proj[i] = static_cast<ggml_bf16_t*>(packed_grad_down_ptrs_[i]);
+        } else {
+          tp_grad_gate_proj[i] = static_cast<ggml_bf16_t*>(grad_gate_proj) + (size_t)tp_offset * hidden_size;
+          tp_grad_up_proj[i] = static_cast<ggml_bf16_t*>(grad_up_proj) + (size_t)tp_offset * hidden_size;
+          tp_grad_down_proj[i] = static_cast<ggml_bf16_t*>(grad_down_proj) + tp_offset;
+        }
       }
       tp_offset += tp_configs[i].intermediate_size;
     }
@@ -1689,6 +1809,9 @@ class TP_MOE_SFT : public TP_MOE<T> {
             optimizer_grad_window_active_experts_.end());
       }
       optimizer_grad_output_ptrs_ = current_optimizer_grad_ptrs;
+      if (sft_config.full_weight_packed) {
+        packed_grad_output_ptrs_ = current_packed_grad_ptrs;
+      }
       optimizer_grad_outputs_initialized_ = true;
     }
   }
@@ -1957,6 +2080,114 @@ class TP_MOE_SFT : public TP_MOE<T> {
     config.down_proj = down;
     // Mark that weights need re-loading (partitioning + quantization)
     weights_loaded = false;
+  }
+
+  // Return (ptr, nbytes) for the contiguous forward BufferB pool of (proj, tp_part).
+  // Lifetime contract: Python callers MUST keep a strong reference to this MOE object
+  // while any zero-copy view (ctypes / torch.frombuffer) referencing ptr is alive.
+  std::pair<uintptr_t, size_t> forward_weight_pool(const std::string& proj, int tp_part = 0) const {
+    if constexpr (!kSupportsPackedFullWeight)
+      throw std::runtime_error("forward_weight_pool requires AMXBF16_SFT_MOE");
+    else {
+      validate_tp_part(tp_part);
+      auto [ptr, nbytes] = tps[tp_part]->forward_weight_pool_ptr(parse_proj_name(proj));
+      return {reinterpret_cast<uintptr_t>(ptr), nbytes};
+    }
+  }
+
+  size_t forward_weight_expert_bytes(const std::string& proj, int tp_part = 0) const {
+    if constexpr (!kSupportsPackedFullWeight)
+      throw std::runtime_error("forward_weight_expert_bytes requires AMXBF16_SFT_MOE");
+    else {
+      validate_tp_part(tp_part);
+      return tps[tp_part]->forward_weight_expert_bytes_for(parse_proj_name(proj));
+    }
+  }
+
+  void set_packed_grad_buffers(void* gate_ptr, void* up_ptr, void* down_ptr, int tp_part = 0) {
+    if constexpr (!kSupportsPackedFullWeight)
+      throw std::runtime_error("set_packed_grad_buffers requires AMXBF16_SFT_MOE");
+    else {
+      if (!sft_config.full_weight_packed)
+        throw std::runtime_error("set_packed_grad_buffers requires full_weight_packed=true");
+      validate_tp_part(tp_part);
+      if (packed_grad_gate_ptrs_[tp_part] != gate_ptr || packed_grad_up_ptrs_[tp_part] != up_ptr ||
+          packed_grad_down_ptrs_[tp_part] != down_ptr) {
+        optimizer_grad_outputs_initialized_ = false;
+      }
+      packed_grad_gate_ptrs_[tp_part] = gate_ptr;
+      packed_grad_up_ptrs_[tp_part] = up_ptr;
+      packed_grad_down_ptrs_[tp_part] = down_ptr;
+    }
+  }
+
+  void invalidate_weight_derived_caches() {
+    if constexpr (!kSupportsPackedFullWeight)
+      throw std::runtime_error("invalidate_weight_derived_caches requires AMXBF16_SFT_MOE");
+    else {
+      wait_backward_repack();
+      for (int i = 0; i < tp_count; ++i) {
+        if (tps[i]->cache_stack_depth() != 0) {
+          throw std::runtime_error("invalidate_weight_derived_caches: non-empty forward cache stack");
+        }
+      }
+      for (int i = 0; i < tp_count; ++i) {
+        tps[i]->reset_shared_backward_bb_owner();
+        tps[i]->mark_backward_weights_unprepared();
+      }
+      if (!config.share_backward_bb) {
+        run_numa_job_checked("invalidate backward repack",
+                             [this](int numa_id) { tps[numa_id]->prepare_backward_weights_from_forward(); });
+      }
+    }
+  }
+
+  void unpack_forward_weights_to_full_bf16(void* gate_dst, void* up_dst, void* down_dst,
+                                           int full_intermediate_size = -1, int intermediate_offset = -1,
+                                           int tp_part = -1) {
+    if constexpr (!kSupportsPackedFullWeight)
+      throw std::runtime_error("unpack_forward_weights_to_full_bf16 requires AMXBF16_SFT_MOE");
+    else {
+      const int full_i = (full_intermediate_size > 0) ? full_intermediate_size : config.intermediate_size;
+      std::vector<int> offsets(tp_count, 0);
+      int cur = 0;
+      for (int i = 0; i < tp_count; ++i) {
+        offsets[i] = cur;
+        cur += tp_configs[i].intermediate_size;
+        tps[i]->set_physical_to_logical_map(config.physical_to_logical_map);
+      }
+      if (tp_part >= 0) {
+        validate_tp_part(tp_part);
+        tps[tp_part]->unpack_forward_weights_to_full_bf16(
+            gate_dst, up_dst, down_dst, full_i, (intermediate_offset >= 0) ? intermediate_offset : offsets[tp_part]);
+        return;
+      }
+      if (intermediate_offset > 0) throw std::invalid_argument("non-zero intermediate_offset requires tp_part >= 0");
+      if (cur != full_i) throw std::runtime_error("TP intermediate slices do not cover full_intermediate_size");
+      run_numa_job_checked("unpack_forward_weights_to_full_bf16", [&](int numa_id) {
+        tps[numa_id]->unpack_forward_weights_to_full_bf16(gate_dst, up_dst, down_dst, full_i, offsets[numa_id]);
+      });
+    }
+  }
+
+  void unpack_pool_buffer(const void* src_ptr, void* dst_ptr, const std::string& proj, int tp_part = 0) {
+    if constexpr (!kSupportsPackedFullWeight)
+      throw std::runtime_error("unpack_pool_buffer requires AMXBF16_SFT_MOE");
+    else {
+      validate_tp_part(tp_part);
+      tps[tp_part]->set_physical_to_logical_map(config.physical_to_logical_map);
+      tps[tp_part]->transform_pool_buffer(src_ptr, dst_ptr, parse_proj_name(proj), false);
+    }
+  }
+
+  void pack_pool_buffer(const void* src_ptr, void* dst_ptr, const std::string& proj, int tp_part = 0) {
+    if constexpr (!kSupportsPackedFullWeight)
+      throw std::runtime_error("pack_pool_buffer requires AMXBF16_SFT_MOE");
+    else {
+      validate_tp_part(tp_part);
+      tps[tp_part]->set_physical_to_logical_map(config.physical_to_logical_map);
+      tps[tp_part]->transform_pool_buffer(src_ptr, dst_ptr, parse_proj_name(proj), true);
+    }
   }
 };
 

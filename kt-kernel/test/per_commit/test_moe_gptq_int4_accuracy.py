@@ -3,6 +3,7 @@
 """GPTQ INT4 MoE accuracy tests for KT-Kernel backends."""
 
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -480,6 +481,171 @@ def test_gptq_int4_backend_selection_rejects_forced_packed_with_bad_group_size(m
         amx_utils._select_gptq_int4_backend(4096)
     with pytest.raises(RuntimeError, match="group_size=100 is unsupported"):
         amx_utils._select_gptq_int4_backend(100)
+
+
+@pytest.mark.parametrize("setting,mode", [("1", None), ("1", "late28"), ("yes", "hot")])
+def test_xmx_vnni_requires_hot_prefill(monkeypatch, setting, mode):
+    amx_utils = load_amx_utils()
+    monkeypatch.setenv("KT_SYCL_XMX_VNNI_PREFILL", setting)
+    if mode is None:
+        monkeypatch.delenv("KT_SYCL_NPU_PREFILL", raising=False)
+    else:
+        monkeypatch.setenv("KT_SYCL_NPU_PREFILL", mode)
+    with pytest.raises(ValueError, match="KT_SYCL_XMX_VNNI_PREFILL"):
+        amx_utils._xmx_npu_requested("/unused", (), None)
+
+
+def test_xmx_npu_prefill_requires_profile_shape_and_build(monkeypatch, tmp_path):
+    monkeypatch.delenv("KT_SYCL_XMX_VNNI_PREFILL", raising=False)
+    amx_utils = load_amx_utils()
+    shape = (256, 8, 2048, 512, 2048, 1)
+    config = dict(
+        model_type="qwen3_5_moe",
+        text_config=dict(num_hidden_layers=40),
+        quantization_config=dict(quant_method="gptq", bits=4, group_size=128, sym=True, desc_act=False),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    class Xmx:
+        pass
+
+    monkeypatch.delitem(sys.modules, "sglang.srt.server_args", raising=False)
+    monkeypatch.setattr(amx_utils, "_select_sycl_int4_backend", lambda: Xmx)
+    monkeypatch.delenv("KT_SYCL_NPU_PREFILL", raising=False)
+    monkeypatch.delenv("KT_SYCL_XMX_PROFILE", raising=False)
+    assert amx_utils._xmx_npu_requested(tmp_path, shape, None) is None
+    monkeypatch.setenv("KT_SYCL_NPU_PREFILL", "hot")
+    with pytest.raises(ValueError, match="panther-lake"):
+        amx_utils._xmx_npu_requested(tmp_path, shape, None)
+    monkeypatch.setenv("KT_SYCL_XMX_PROFILE", "panther-lake")
+    monkeypatch.setenv("KT_SYCL_XMX_GRAPH", "1")
+    with pytest.raises(ValueError, match="graph disabled"):
+        amx_utils._xmx_npu_requested(tmp_path, shape, None)
+    monkeypatch.setenv("KT_SYCL_XMX_GRAPH", "0")
+    with pytest.raises(RuntimeError, match="CPUINFER_USE_INTEL_NPU=1"):
+        amx_utils._xmx_npu_requested(tmp_path, shape, None)
+    monkeypatch.setattr(Xmx, "enable_hot_npu_prefill", lambda self: None, raising=False)
+    assert amx_utils._xmx_npu_requested(tmp_path, shape, None) == "hot"
+    assert amx_utils._xmx_npu_requested(tmp_path, (*shape[:4], 1024, 1), None) == "hot"
+    with pytest.raises(ValueError, match="chunk 1024/2048"):
+        amx_utils._xmx_npu_requested(tmp_path, (*shape[:4], 512, 1), None)
+    monkeypatch.setenv("KT_SYCL_NPU_PREFILL", "late28")
+    with pytest.raises(ValueError, match="must be hot or unset"):
+        amx_utils._xmx_npu_requested(tmp_path, shape, None)
+
+
+def test_only_xmx_hot_allows_single_token_cuda_graph(monkeypatch, tmp_path):
+    monkeypatch.delenv("KT_SYCL_XMX_VNNI_PREFILL", raising=False)
+    amx_utils = load_amx_utils()
+    shape = (256, 8, 2048, 512, 2048, 1)
+    config = dict(
+        model_type="qwen3_5_moe",
+        text_config=dict(num_hidden_layers=40),
+        quantization_config=dict(quant_method="gptq", bits=4, group_size=128, sym=True, desc_act=False),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    args = types.SimpleNamespace(
+        max_running_requests=1,
+        kt_num_gpu_experts=8,
+        tp_size=1,
+        pp_size=1,
+        dp_size=1,
+        speculative_algorithm=None,
+        disable_cuda_graph=False,
+        cuda_graph_bs=[1],
+        cuda_graph_max_bs=1,
+        enable_piecewise_cuda_graph=False,
+        enable_eplb=False,
+    )
+    monkeypatch.setitem(
+        sys.modules, "sglang.srt.server_args", types.SimpleNamespace(get_global_server_args=lambda: args)
+    )
+    xmx = types.SimpleNamespace(enable_hot_npu_prefill=True)
+    monkeypatch.setattr(amx_utils, "_select_sycl_int4_backend", lambda: xmx)
+    monkeypatch.setenv("KT_SYCL_XMX_PROFILE", "panther-lake")
+    monkeypatch.setenv("KT_SYCL_XMX_GRAPH", "0")
+    monkeypatch.setenv("KT_SYCL_NPU_PREFILL", "hot")
+    assert amx_utils._xmx_npu_requested(tmp_path, shape, None) == "hot"
+    for key, value in [
+        ("cuda_graph_bs", [1, 2]),
+        ("cuda_graph_bs", None),
+        ("cuda_graph_max_bs", 2),
+        ("enable_piecewise_cuda_graph", True),
+        ("speculative_algorithm", "NEXTN"),
+        ("max_running_requests", 2),
+        ("enable_eplb", True),
+        ("kt_num_gpu_experts", 7),
+        ("kt_gpu_experts_ratio", 0.1),
+        ("kt_enable_dynamic_expert_update", True),
+        ("kt_expert_placement_strategy", "frequency"),
+    ]:
+        with monkeypatch.context() as patch:
+            patch.setattr(args, key, value, raising=False)
+            with pytest.raises(ValueError, match="XMX NPU prefill"):
+                amx_utils._xmx_npu_requested(tmp_path, shape, None)
+    with pytest.raises(ValueError, match="chunk 2048"):
+        amx_utils._xmx_npu_requested(tmp_path, (*shape[:4], 1024, 1), None)
+    monkeypatch.setenv("KT_VNNI_NPU_PREFILL", "hot")
+    with pytest.raises(ValueError, match="disable-cuda-graph"):
+        amx_utils._vnni_npu_requested(tmp_path, shape, None)
+    args.disable_cuda_graph = True
+    assert amx_utils._xmx_npu_requested(tmp_path, shape, None) == "hot"
+
+
+def test_vnni_npu_prefill_is_opt_in(monkeypatch):
+    amx_utils = load_amx_utils()
+    monkeypatch.delenv("KT_VNNI_NPU_PREFILL", raising=False)
+    assert not amx_utils._vnni_npu_requested("/does-not-exist", (), None)
+    monkeypatch.setenv("KT_VNNI_NPU_PREFILL", "auto")
+    with pytest.raises(ValueError, match="must be hot or unset"):
+        amx_utils._vnni_npu_requested("/does-not-exist", (), None)
+
+
+def test_vnni_npu_prefill_checks_checkpoint_and_packed_build(monkeypatch, tmp_path):
+    amx_utils = load_amx_utils()
+    shape = (256, 8, 2048, 512, 2048, 1)
+    config = dict(
+        model_type="qwen3_5_moe",
+        text_config=dict(num_hidden_layers=40),
+        quantization_config=dict(quant_method="gptq", bits=4, group_size=128, sym=True, desc_act=False),
+    )
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config))
+
+    class PackedWithNpu:
+        pass
+
+    monkeypatch.setenv("KT_VNNI_NPU_PREFILL", "1")
+    monkeypatch.delitem(sys.modules, "sglang.srt.server_args", raising=False)
+    monkeypatch.setattr(amx_utils, "AVXVNNI256GPTQInt4Packed_MOE", PackedWithNpu)
+    monkeypatch.setattr(amx_utils, "_select_gptq_int4_backend", lambda _: PackedWithNpu)
+    with pytest.raises(ValueError, match="must be hot or unset"):
+        amx_utils._vnni_npu_requested(tmp_path, shape, None)
+    monkeypatch.setenv("KT_VNNI_NPU_PREFILL", "hot")
+    with pytest.raises(RuntimeError, match="CPUINFER_USE_INTEL_NPU=1"):
+        amx_utils._vnni_npu_requested(tmp_path, shape, None)
+    monkeypatch.setattr(PackedWithNpu, "enable_hot_npu_prefill", lambda self: None, raising=False)
+    for chunk in (512, 1024, 2048):
+        assert amx_utils._vnni_npu_requested(tmp_path, (*shape[:4], chunk, 1), None) == "hot"
+    with pytest.raises(ValueError, match="chunk"):
+        amx_utils._vnni_npu_requested(tmp_path, (*shape[:4], 1536, 1), None)
+    with pytest.raises(ValueError, match="one NUMA pool"):
+        amx_utils._vnni_npu_requested(tmp_path, (*shape[:-1], 2), None)
+    with pytest.raises(ValueError, match="no deferred experts"):
+        amx_utils._vnni_npu_requested(tmp_path, shape, 1)
+
+    monkeypatch.setattr(amx_utils, "_select_gptq_int4_backend", lambda _: object())
+    with pytest.raises(ValueError, match="KT_GPTQ_INT4_BACKEND=packed"):
+        amx_utils._vnni_npu_requested(tmp_path, shape, None)
+    monkeypatch.setattr(amx_utils, "AVXVNNI256GPTQInt4Packed_MOE", object)
+    monkeypatch.setattr(amx_utils, "_select_gptq_int4_backend", lambda _: object)
+    with pytest.raises(RuntimeError, match="CPUINFER_USE_INTEL_NPU=1"):
+        amx_utils._vnni_npu_requested(tmp_path, shape, None)
+
+    config["quantization_config"]["desc_act"] = True
+    path.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match="symmetric GPTQ"):
+        amx_utils._vnni_npu_requested(tmp_path, shape, None)
 
 
 def test_gptq_int4_packed_backend_large_hidden_heap_staging(monkeypatch):

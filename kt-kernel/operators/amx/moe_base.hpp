@@ -24,10 +24,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -78,6 +80,18 @@ class AMX_MOE_BASE {
   void* down_ba_pool_ = nullptr;
   void* down_bc_pool_ = nullptr;
 
+  // Contiguous 64B-aligned forward BufferB pools (one per proj per tp_part).
+  // Owned by AMX_MOE_BASE and freed in ~AMX_MOE_BASE().
+  void* gate_bb_pool_ = nullptr;
+  void* up_bb_pool_ = nullptr;
+  void* down_bb_pool_ = nullptr;
+  size_t gate_bb_expert_bytes_ = 0;
+  size_t up_bb_expert_bytes_ = 0;
+  size_t down_bb_expert_bytes_ = 0;
+  size_t gate_bb_pool_bytes_ = 0;
+  size_t up_bb_pool_bytes_ = 0;
+  size_t down_bb_pool_bytes_ = 0;
+
   GeneralMOEConfig config_;
   using input_t = ggml_bf16_t;
   using output_t = float;
@@ -100,6 +114,13 @@ class AMX_MOE_BASE {
 
   void clear_staged_weight_pointers() {
     set_staged_weight_pointers(nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+  }
+
+  void free_forward_bb_pools() noexcept {
+    std::free(gate_bb_pool_);
+    std::free(up_bb_pool_);
+    std::free(down_bb_pool_);
+    gate_bb_pool_ = up_bb_pool_ = down_bb_pool_ = nullptr;
   }
 
   void init() {
@@ -130,6 +151,30 @@ class AMX_MOE_BASE {
     m_local_up_output_ptr_.resize(config_.expert_num);
     m_local_down_output_ptr_.resize(config_.expert_num);
 
+    auto alloc_bb_pool = [](size_t expert_num, size_t raw_bytes, size_t& stride, size_t& total) -> void* {
+      // 64B-align per-expert stride; for BF16 with n,k multiples of 32, raw_bytes is a multiple of 2048B (zero
+      // padding).
+      stride = (raw_bytes + 63) & ~static_cast<size_t>(63);
+      total = expert_num * stride;
+      if (total == 0) return nullptr;
+      void* ptr = nullptr;
+      if (posix_memalign(&ptr, 64, total) != 0 || ptr == nullptr) {
+        throw std::runtime_error("AMX_MOE_BASE: posix_memalign failed (" + std::to_string(total) + " bytes)");
+      }
+      return ptr;
+    };
+
+    try {
+      const size_t gu_bytes = buffer_b_required_size(config_.intermediate_size, config_.hidden_size);
+      const size_t dn_bytes = buffer_b_required_size(config_.hidden_size, config_.intermediate_size);
+      gate_bb_pool_ = alloc_bb_pool(config_.expert_num, gu_bytes, gate_bb_expert_bytes_, gate_bb_pool_bytes_);
+      up_bb_pool_ = alloc_bb_pool(config_.expert_num, gu_bytes, up_bb_expert_bytes_, up_bb_pool_bytes_);
+      down_bb_pool_ = alloc_bb_pool(config_.expert_num, dn_bytes, down_bb_expert_bytes_, down_bb_pool_bytes_);
+    } catch (...) {
+      free_forward_bb_pools();
+      throw;
+    }
+
     for (size_t i = 0; i < config_.expert_num; i++) {
       gate_up_ba_.push_back(make_buffer_a(config_.max_len, config_.hidden_size, nullptr));
       gate_bc_.push_back(make_buffer_c(config_.max_len, config_.intermediate_size, nullptr));
@@ -137,16 +182,12 @@ class AMX_MOE_BASE {
       down_ba_.push_back(make_buffer_a(config_.max_len, config_.intermediate_size, nullptr));
       down_bc_.push_back(make_buffer_c(config_.max_len, config_.hidden_size, nullptr));
 
-      void* gate_bb_ptr =
-          std::aligned_alloc(64, buffer_b_required_size(config_.intermediate_size, config_.hidden_size));
-      gate_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, gate_bb_ptr));
-
-      void* up_bb_ptr = std::aligned_alloc(64, buffer_b_required_size(config_.intermediate_size, config_.hidden_size));
-      up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, up_bb_ptr));
-
-      void* down_bb_ptr =
-          std::aligned_alloc(64, buffer_b_required_size(config_.hidden_size, config_.intermediate_size));
-      down_bb_.push_back(make_buffer_b(config_.hidden_size, config_.intermediate_size, down_bb_ptr));
+      auto* g_ptr = gate_bb_pool_ ? static_cast<uint8_t*>(gate_bb_pool_) + i * gate_bb_expert_bytes_ : nullptr;
+      auto* u_ptr = up_bb_pool_ ? static_cast<uint8_t*>(up_bb_pool_) + i * up_bb_expert_bytes_ : nullptr;
+      auto* d_ptr = down_bb_pool_ ? static_cast<uint8_t*>(down_bb_pool_) + i * down_bb_expert_bytes_ : nullptr;
+      gate_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, g_ptr));
+      up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, u_ptr));
+      down_bb_.push_back(make_buffer_b(config_.hidden_size, config_.intermediate_size, d_ptr));
     }
     // TODO: need update to all *.hpp
     // (config_.expert_num * T::M_STEP) in pool_count_ is to ensure padding for each experts.
@@ -169,7 +210,24 @@ class AMX_MOE_BASE {
     shared_mem_buffer_numa.alloc(tp_part_idx, this, mem_requests);
   }
 
-  ~AMX_MOE_BASE() { shared_mem_buffer_numa.dealloc(tp_part_idx, this); }
+  ~AMX_MOE_BASE() {
+    shared_mem_buffer_numa.dealloc(tp_part_idx, this);
+    free_forward_bb_pools();
+  }
+
+  std::pair<void*, size_t> forward_weight_pool_ptr(int proj) const {
+    if (proj == 0) return {gate_bb_pool_, gate_bb_pool_bytes_};
+    if (proj == 1) return {up_bb_pool_, up_bb_pool_bytes_};
+    if (proj == 2) return {down_bb_pool_, down_bb_pool_bytes_};
+    throw std::invalid_argument("invalid proj index");
+  }
+
+  size_t forward_weight_expert_bytes_for(int proj) const {
+    if (proj == 0) return gate_bb_expert_bytes_;
+    if (proj == 1) return up_bb_expert_bytes_;
+    if (proj == 2) return down_bb_expert_bytes_;
+    throw std::invalid_argument("invalid proj index");
+  }
 
   void warm_up() {
     int qlen = config_.max_len;

@@ -99,6 +99,8 @@ pip install .
 
 👉 **[Full Documentation →](./kt-kernel/README.md)**
 
+[Intel hybrid inference (experimental, in Chinese)](./doc/zh/Intel-Hybrid-Inference_zh.md): build and verify MoE prefill with VNNI, XMX and Intel NPU alongside an NVIDIA GPU.
+
 ---
 
 ### 🎓 [SFT](./doc/en/SFT/KTransformers-Fine-Tuning_Cookbook.md) - Fine-Tuning with LlamaFactory
@@ -164,12 +166,12 @@ If you use KTransformers in your research, please cite the relevant paper.
 ```bibtex
 @misc{li2026ktft,
       title={KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning},
-      author={Peilin Li and Xingxing Hao and Hongtao Chen and Weiyu Xie and Yaowei Zheng and Bowen Wu and Yujie Yang and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Dongdong Kuang and Zhangchi Feng and Jiaheng Dai and Qianrui Yang and Jianwei Dong and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
+      author={Peilin Li and Xingxing Hao and Hongbo Kang and Hongtao Chen and Weiyu Xie and Yujie Yang and Bowen Wu and Yaowei Zheng and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Jianwei Dong and Jiaheng Dai and Dongdong Kuang and Zhangchi Feng and Qianrui Yang and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
       year={2026},
-      eprint={2612.13730},
+      eprint={2612.13730v2},
       archivePrefix={arXiv},
       primaryClass={cs.DC},
-      url={https://arxiv.org/abs/2612.13730},
+      url={https://arxiv.org/abs/2612.13730v2},
 }
 ```
 

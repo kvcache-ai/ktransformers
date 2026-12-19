@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #ifndef KT_SYCL_GPTQ_INT4_XMX_PREFILL_HPP
 #define KT_SYCL_GPTQ_INT4_XMX_PREFILL_HPP
+#include <type_traits>
+
 #include "gptq_int4_xmx-kernels.hpp"
 
 namespace sycl_xmx {
@@ -19,16 +21,18 @@ ESIMD_INLINE es::simd<int8_t, Rows * 32> prefill_gather(const int8_t* input, es:
 
 // Prefill-only N32 tile: two N16 DPAS blocks share activation loads. No
 // resident weight conversion; precision/group boundaries match the N16 path.
-template <int Rows, bool GateUp, bool FusedQuant = false, PrefillLoad Load = PrefillLoad::Block>
+template <int Rows, bool GateUp, bool FusedQuant = false, PrefillLoad Load = PrefillLoad::Block, bool Tuned = false>
 inline sycl::event prefill_n32(const Tile* tiles, int tile_count, const int* row_tokens, const int8_t* input,
                                const float* input_scales, const Weight& first, const Weight* second,
-                               uint16_t* activated, float* down, float limit, float alpha,
-                               const sycl::event* dep = nullptr, int8_t* qoutput = nullptr,
+                               uint16_t* activated, std::conditional_t<Tuned, uint16_t, float>* down, float limit,
+                               float alpha, const sycl::event* dep = nullptr, int8_t* qoutput = nullptr,
                                float* output_scales = nullptr) {
+  // The Panther Lake path uses 128-element groups and stores rounded Down values as BF16.
+  static_assert(!Tuned || (Load == PrefillLoad::Gather && (GateUp ? Rows == 8 && FusedQuant : Rows == 16)));
   static_assert(!FusedQuant || GateUp);
   static_assert(Rows == 1 || Rows == 2 || Rows == 4 || Rows == 8 || Rows == 16);
   constexpr int D = Rows > 8 ? 8 : Rows;
-  const int n = first.n, k = first.k, gs = first.gs, groups = k / gs;
+  const int n = first.n, k = first.k, gs = Tuned ? 128 : first.gs, groups = k / gs;
   const auto* w0 = first.packed.data;
   const auto* s0 = first.scales.data;
   const auto* w1 = second ? second->packed.data : nullptr;
@@ -48,7 +52,20 @@ inline sycl::event prefill_n32(const Tile* tiles, int tile_count, const int* row
       }
       es::simd<uint32_t, Rows * 8> input_offsets = 0;
       es::simd_mask<Rows * 8> input_mask = 0;
-      if constexpr (Load == PrefillLoad::Gather) {
+      es::simd<uint32_t, Rows> scale_offsets = 0;
+      if constexpr (Tuned) {
+        es::simd<uint32_t, Rows> indices(0, 1);
+        // Unused tail lanes read the first valid row, and are discarded before stores.
+        indices.merge(0, indices >= static_cast<uint32_t>(tile.rows));
+        indices += tile.begin;
+        if constexpr (GateUp)
+          indices = es::gather<int, Rows>(row_tokens, es::simd<uint32_t, Rows>(indices * sizeof(int)));
+        scale_offsets = indices * (groups * sizeof(float));
+#pragma unroll
+        for (int r = 0; r < Rows; ++r)
+          input_offsets.template select<8, 1>(r * 8) = es::simd<uint32_t, 8>(indices[r] * k, 4);
+        input_mask = 1;
+      } else if constexpr (Load == PrefillLoad::Gather) {
 #pragma unroll
         for (int r = 0; r < Rows; ++r) {
           if (r < tile.rows) {
@@ -108,6 +125,10 @@ inline sycl::event prefill_n32(const Tile* tiles, int tile_count, const int* row
             }
           }
         }
+        // Each activation scale is shared by both N16 blocks (and Gate/Up).
+        es::simd<float, Rows> scales;
+        if constexpr (Tuned)
+          scales = es::gather<float, Rows>(input_scales, es::simd<uint32_t, Rows>(scale_offsets + g * sizeof(float)));
 #pragma unroll
         for (int block = 0; block < 2; ++block) {
           const size_t si = (static_cast<size_t>(tile.expert) * (n / 16) + nb + block) * groups * 16;
@@ -116,9 +137,14 @@ inline sycl::event prefill_n32(const Tile* tiles, int tile_count, const int* row
           if constexpr (GateUp) su.copy_from(s1 + si + g * 16);
 #pragma unroll
           for (int r = 0; r < Rows; ++r) {
-            if (r < tile.rows) {
-              const int row = GateUp ? row_tokens[tile.begin + r] : tile.begin + r;
-              const float sa = input_scales[row * groups + g];
+            if (Tuned || r < tile.rows) {
+              float sa;
+              if constexpr (Tuned) {
+                sa = scales[r];
+              } else {
+                const int row = GateUp ? row_tokens[tile.begin + r] : tile.begin + r;
+                sa = input_scales[row * groups + g];
+              }
               acc[block].template select<16, 1>(r * 16) +=
                   es::convert<float>(c[block].template select<16, 1>(r * 16).read()) * (sc * sa);
               if constexpr (GateUp)
@@ -155,7 +181,11 @@ inline sycl::event prefill_n32(const Tile* tiles, int tile_count, const int* row
             es::convert<uint16_t>(bits >> 16)
                 .copy_to(activated + static_cast<size_t>(tile.begin + r) * n + (nb + block) * 16);
           } else {
-            rounded.copy_to(down + static_cast<size_t>(tile.begin + r) * n + (nb + block) * 16);
+            if constexpr (Tuned)
+              es::convert<uint16_t>(bits >> 16)
+                  .copy_to(down + static_cast<size_t>(tile.begin + r) * n + (nb + block) * 16);
+            else
+              rounded.copy_to(down + static_cast<size_t>(tile.begin + r) * n + (nb + block) * 16);
           }
         }
         if constexpr (FusedQuant)

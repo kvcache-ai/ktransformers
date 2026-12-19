@@ -11,11 +11,14 @@ Provides:
 
 from __future__ import annotations
 
+import ctypes
 from dataclasses import dataclass
 from enum import Enum
 import math
+import weakref
+import numpy as np
 import torch
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 from abc import ABC, abstractmethod
 
 from ..experts_base import (
@@ -25,6 +28,7 @@ from ..experts_base import (
     _sync_path_capture_graph,
     _xpu_native_bridge_available,
 )
+from .config import normalize_full_weight_storage, validate_packed_full_weight_storage
 from .expert_runtime import synchronize_device
 from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
@@ -34,6 +38,27 @@ _ARM_SFT = is_arm_sft_build()
 
 def _non_blocking_copy(device):
     return not _ARM_SFT or torch.device(device).type != "npu"
+
+
+_FULL_WEIGHT_PROJS = (("gate_proj", "gate"), ("up_proj", "up"), ("down_proj", "down"))
+
+
+class _OwnedPoolBytes(np.ndarray):
+    """Writable byte view carrying a strong reference to the owning C++ MOE instance."""
+
+
+def _wrap_pool_as_bf16_param(moe_obj: Any, ptr: int, nbytes: int) -> torch.nn.Parameter:
+    if ptr == 0 or nbytes <= 0 or nbytes % 2 != 0 or ptr % 64 != 0:
+        raise RuntimeError(f"Invalid packed forward weight pool: ptr={hex(ptr)}, nbytes={nbytes}")
+    raw_arr = (ctypes.c_uint8 * nbytes).from_address(ptr)
+    owned = np.frombuffer(raw_arr, dtype=np.uint8, count=nbytes).view(_OwnedPoolBytes)
+    owned._kt_moe_owner = moe_obj
+    tensor = torch.frombuffer(owned, dtype=torch.uint8, count=nbytes).view(torch.bfloat16)
+    if int(tensor.data_ptr()) != ptr or int(tensor.numel()) * 2 != nbytes:
+        raise RuntimeError("Packed weight pool zero-copy wrap produced mismatched pointer or length")
+    param = torch.nn.Parameter(tensor, requires_grad=True)
+    param._kt_moe_owner = moe_obj
+    return param
 
 
 def _supports_authoritative_optimizer_grads(
@@ -249,6 +274,7 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         lora_dropout: float = 0.0,
         max_cache_depth: int = 1,
         full_weight_grad: bool = False,
+        full_weight_storage: str = "legacy",
     ):
         self.cpu_infer = self._get_cpu_infer(cpuinfer_threads, threadpool_count)
 
@@ -283,6 +309,11 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         self.max_cache_depth = max_cache_depth
 
         self._full_weight_grad = full_weight_grad
+        self.kt_full_weight_storage: str = normalize_full_weight_storage(full_weight_storage)
+        self._packed_proj_params: dict[str, tuple[torch.nn.Parameter, ...]] = {}
+        self._packed_proj_grads: dict[str, tuple[torch.Tensor, ...]] = {}
+        self._pending_resume_checkpoint_meta: Optional[dict[str, Any]] = None
+        self._validated_optimizers: weakref.WeakSet[Any] = weakref.WeakSet()
 
         self.gate_lora_a: Optional[torch.Tensor] = None
         self.gate_lora_b: Optional[torch.Tensor] = None
@@ -486,8 +517,88 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
 
     # ========== Full weight grad methods ==========
 
+    @property
+    def is_packed_full_weight(self) -> bool:
+        return normalize_full_weight_storage(getattr(self, "kt_full_weight_storage", "legacy")) == "packed"
+
+    def iter_full_weight_named_params(self) -> list[tuple[str, torch.nn.Parameter]]:
+        """Return (relative_name, Parameter) pairs for full-weight base projections."""
+        if self.is_packed_full_weight:
+            items: list[tuple[str, torch.nn.Parameter]] = []
+            for proj, _ in _FULL_WEIGHT_PROJS:
+                parts = self._packed_proj_params.get(proj, ())
+                if len(parts) == 1:
+                    items.append((proj, parts[0]))
+                else:
+                    for tp_idx, param in enumerate(parts):
+                        items.append((f"{proj}.tp{tp_idx}", param))
+            return items
+        return [
+            (proj, param)
+            for proj, _ in _FULL_WEIGHT_PROJS
+            if isinstance((param := getattr(self, f"{proj}_buf", None)), torch.nn.Parameter)
+        ]
+
+    def _init_packed_full_weight_grad_buffers(self) -> None:
+        validate_packed_full_weight_storage(
+            storage=self.kt_full_weight_storage,
+            backend=getattr(self, "method", None),
+            full_weight_grad=self._full_weight_grad,
+            lora_rank=self.lora_rank,
+            train_mode="full",
+            num_gpu_experts=self.num_gpu_experts,
+        )
+        if self.moe is None:
+            raise RuntimeError("C++ MOE instance must be initialized before binding packed weight pools")
+        if self._packed_proj_params:
+            raise RuntimeError("Packed full-weight parameters are already initialized and must not be recreated")
+        if not self._uses_authoritative_optimizer_grads:
+            raise RuntimeError("kt_full_weight_storage='packed' requires authoritative optimizer gradients")
+
+        params_by_proj: dict[str, list[torch.nn.Parameter]] = {proj: [] for proj, _ in _FULL_WEIGHT_PROJS}
+        grads_by_proj: dict[str, list[torch.Tensor]] = {proj: [] for proj, _ in _FULL_WEIGHT_PROJS}
+        for tp_part in range(self.threadpool_count):
+            tp_grads: list[torch.Tensor] = []
+            for proj, short_proj in _FULL_WEIGHT_PROJS:
+                ptr, nbytes = self.moe.forward_weight_pool(short_proj, tp_part)
+                param = _wrap_pool_as_bf16_param(self.moe, int(ptr), int(nbytes))
+                # C++ clears these authoritative gradient buffers before first use.
+                grad = torch.empty((int(nbytes) // 2,), dtype=torch.bfloat16, device="cpu")
+                params_by_proj[proj].append(param)
+                grads_by_proj[proj].append(grad)
+                tp_grads.append(grad)
+            self.moe.set_packed_grad_buffers(
+                tp_grads[0].data_ptr(), tp_grads[1].data_ptr(), tp_grads[2].data_ptr(), tp_part
+            )
+
+        self._packed_proj_params = {proj: tuple(vals) for proj, vals in params_by_proj.items()}
+        self._packed_proj_grads = {proj: tuple(vals) for proj, vals in grads_by_proj.items()}
+        self.gate_proj_buf = self._packed_proj_params["gate_proj"][0]
+        self.up_proj_buf = self._packed_proj_params["up_proj"][0]
+        self.down_proj_buf = self._packed_proj_params["down_proj"][0]
+        self.grad_gate_proj_buf = self._packed_proj_grads["gate_proj"][0]
+        self.grad_up_proj_buf = self._packed_proj_grads["up_proj"][0]
+        self.grad_down_proj_buf = self._packed_proj_grads["down_proj"][0]
+        if getattr(self, "gate_proj", None) is not None:
+            self.gate_proj = None
+            self.up_proj = None
+            self.down_proj = None
+
+        for proj, _ in _FULL_WEIGHT_PROJS:
+            parts = self._packed_proj_params[proj]
+            gparts = self._packed_proj_grads[proj]
+            for tp_idx, (param, grad) in enumerate(zip(parts, gparts)):
+                suffix = "" if len(parts) == 1 else f".tp{tp_idx}"
+                self.register_authoritative_optimizer_grad(f"base.{proj}{suffix}", param, grad)
+        from .checkpoint import register_full_weight_backend_for_layout_check
+
+        register_full_weight_backend_for_layout_check(self)
+
     def init_full_weight_grad_buffers(
-        self, gate_proj: torch.Tensor, up_proj: torch.Tensor, down_proj: torch.Tensor
+        self,
+        gate_proj: Optional[torch.Tensor] = None,
+        up_proj: Optional[torch.Tensor] = None,
+        down_proj: Optional[torch.Tensor] = None,
     ) -> None:
         """Initialize base weight nn.Parameter buffers and gradient buffers for full fine-tuning.
 
@@ -496,6 +607,9 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             up_proj: [num_experts, intermediate_size, hidden_size] BF16 CPU tensor
             down_proj: [num_experts, hidden_size, intermediate_size] BF16 CPU tensor
         """
+        if self.is_packed_full_weight:
+            self._init_packed_full_weight_grad_buffers()
+            return
         import torch.nn as nn
 
         dtype = torch.bfloat16
@@ -545,6 +659,9 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
             self.register_authoritative_optimizer_grad("base.gate_proj", self.gate_proj_buf, self.grad_gate_proj_buf)
             self.register_authoritative_optimizer_grad("base.up_proj", self.up_proj_buf, self.grad_up_proj_buf)
             self.register_authoritative_optimizer_grad("base.down_proj", self.down_proj_buf, self.grad_down_proj_buf)
+        from .checkpoint import register_full_weight_backend_for_layout_check
+
+        register_full_weight_backend_for_layout_check(self)
         # Legacy backends leave .grad unset here and return these buffers from
         # KTMoEFunction.backward(), preserving their existing AccumulateGrad path.
 

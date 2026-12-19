@@ -83,6 +83,8 @@ pip install .
 
 👉 **[完整文档 →](./kt-kernel/README.md)**
 
+[Intel 混合推理入门（实验性）](./doc/zh/Intel-Hybrid-Inference_zh.md)：在配有 NVIDIA 独显的主机上，从源码安装、启动并验证 VNNI、XMX 和 NPU 协同加速 MoE 预填充。
+
 ---
 
 ### 🎓 [SFT](./doc/zh/KTransformers-Fine-Tuning_Cookbook_zh.md) - LlamaFactory 微调
@@ -148,12 +150,12 @@ CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch \
 ```bibtex
 @misc{li2026ktft,
       title={KTransformers-FineTune: Beyond Offload with Layout-Aware and Schedule-Optimized Heterogeneous MoE Fine-Tuning},
-      author={Peilin Li and Xingxing Hao and Hongtao Chen and Weiyu Xie and Yaowei Zheng and Bowen Wu and Yujie Yang and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Dongdong Kuang and Zhangchi Feng and Jiaheng Dai and Qianrui Yang and Jianwei Dong and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
+      author={Peilin Li and Xingxing Hao and Hongbo Kang and Hongtao Chen and Weiyu Xie and Yujie Yang and Bowen Wu and Yaowei Zheng and Huanming Shen and Qingliang Ou and Boxin Zhang and Jingqi Tang and Ziwei Yuan and Jianwei Dong and Jiaheng Dai and Dongdong Kuang and Zhangchi Feng and Qianrui Yang and Shaoyuan Chen and Jiahao Wang and Yaochen Han and Yuening Zhu and Jiaqi Liao and Xianglin Chen and Zhiyuan Ai and Yongwei Wu and Mingxing Zhang},
       year={2026},
-      eprint={2612.13730},
+      eprint={2612.13730v2},
       archivePrefix={arXiv},
       primaryClass={cs.DC},
-      url={https://arxiv.org/abs/2612.13730},
+      url={https://arxiv.org/abs/2612.13730v2},
 }
 ```
 
