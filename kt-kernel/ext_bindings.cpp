@@ -578,6 +578,10 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
     moe_cls.def("profile_snapshot", &MoeClass::profile_snapshot).def("reset_profile", &MoeClass::reset_profile);
   }
 
+  if constexpr (requires(MoeClass& instance) { instance.enable_hot_npu_prefill(); }) {
+    moe_cls.def("enable_hot_npu_prefill", &MoeClass::enable_hot_npu_prefill);
+  }
+
   if constexpr (requires { MoeClass::implementation_revision(); }) {
     moe_cls.def_static("implementation_revision", &MoeClass::implementation_revision);
   }

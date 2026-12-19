@@ -5,8 +5,12 @@
 #include <cstring>
 #include <sycl/ext/intel/esimd.hpp>
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
+#include <type_traits>
 
 #include "gptq_int4_sycl-runtime.hpp"
+#ifdef USE_INTEL_NPU
+#include "gptq_int4_xmx-host-vmm.hpp"
+#endif
 
 namespace sycl_xmx {
 namespace es = sycl::ext::intel::esimd;
@@ -37,9 +41,15 @@ class USM {
   }
 };
 
+#ifndef USE_INTEL_NPU
+template <typename T>
+using WeightUSM = USM<T>;
+inline bool low_memory_enabled() { return false; }
+#endif
+
 struct Weight {
-  USM<uint32_t> packed;  // [expert, N/16, K/8, 16], original GPTQ nibbles
-  USM<float> scales;     // [expert, N/16, K/group_size, 16]
+  WeightUSM<uint32_t> packed;  // [expert, N/16, K/8, 16], original GPTQ nibbles
+  WeightUSM<float> scales;     // [expert, N/16, K/group_size, 16]
   int k = 0, n = 0, gs = 0;
   void init(int experts, int n_, int k_, int gs_) {
     n = n_;
@@ -85,6 +95,22 @@ ESIMD_INLINE es::simd<sycl::half, 256> dequant_f16(const uint32_t* p, es::simd<f
     b.template bit_cast_view<uint32_t>().template select<16, 1>(pair * 16) = word;
   }
   return b;
+}
+
+// One ESIMD work-item owns the entire group: load once, reduce in registers.
+inline sycl::event quantize_128(const uint16_t* src, int8_t* dst, float* scales, int rows, int k) {
+  return sycl_int4::queue().submit([&](sycl::handler& h) {
+    h.parallel_for(sycl::range<1>(static_cast<size_t>(rows) * (k / 128)), [=](sycl::id<1> id) SYCL_ESIMD_KERNEL {
+      es::simd<uint16_t, 128> raw;
+      raw.copy_from(src + id[0] * 128);
+      es::simd<uint32_t, 128> bits = es::convert<uint32_t>(raw) << 16;
+      es::simd<float, 128> value = bits.template bit_cast_view<float>();
+      float scale = es::hmax<float>(es::abs(value)) / 127.0f;
+      scales[id[0]] = scale;
+      value = es::rnde<float>(value / (scale > 0 ? scale : 1.0f));
+      es::convert<int8_t>(es::min(es::max(value, -127.0f), 127.0f)).copy_to(dst + id[0] * 128);
+    });
+  });
 }
 
 inline sycl::event quantize(const uint16_t* src, int8_t* dst, float* scales, int rows, int k, int gs,
@@ -328,8 +354,8 @@ inline sycl::event projection(const Tile* tiles, int tile_count, const int* row_
 
 // Preserve the original slot summation order and FP32 precision. A work-item
 // handles a contiguous output vector, amortizing route lookup and loads.
-template <int Width>
-inline sycl::event merge_vector(const int* slot_rows, const float* weights, const float* down, float* output, int rows,
+template <int Width, typename Down = float>
+inline sycl::event merge_vector(const int* slot_rows, const float* weights, const Down* down, float* output, int rows,
                                 int topk, int hidden, const sycl::event& dep) {
   return sycl_int4::queue().submit([&](sycl::handler& h) {
     h.depends_on(dep);
@@ -341,7 +367,13 @@ inline sycl::event merge_vector(const int* slot_rows, const float* weights, cons
         const int row = slot_rows[token * topk + slot];
         if (row >= 0) {
           es::simd<float, Width> values;
-          values.copy_from(down + static_cast<size_t>(row) * hidden + col);
+          if constexpr (std::is_same_v<Down, uint16_t>) {
+            es::simd<uint16_t, Width> packed;
+            packed.copy_from(down + static_cast<size_t>(row) * hidden + col);
+            es::simd<uint32_t, Width> bits = es::convert<uint32_t>(packed) << 16;
+            values = bits.template bit_cast_view<float>();
+          } else
+            values.copy_from(down + static_cast<size_t>(row) * hidden + col);
           sum += values * weights[token * topk + slot];
         }
       }

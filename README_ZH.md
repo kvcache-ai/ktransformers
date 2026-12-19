@@ -83,6 +83,8 @@ pip install .
 
 👉 **[完整文档 →](./kt-kernel/README.md)**
 
+[Intel 混合推理入门（实验性）](./doc/zh/Intel-Hybrid-Inference_zh.md)：在配有 NVIDIA 独显的主机上，从源码安装、启动并验证 VNNI、XMX 和 NPU 协同加速 MoE 预填充。
+
 ---
 
 ### 🎓 [SFT](./doc/zh/KTransformers-Fine-Tuning_Cookbook_zh.md) - LlamaFactory 微调

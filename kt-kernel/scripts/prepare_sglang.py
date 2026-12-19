@@ -2,9 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepare pinned SGLang source without modifying its submodule checkout.
 
-Install the returned directory with ``python -m pip install --no-deps DIR/python``
-inside an already configured KT/SGLang environment. The exported dependency
-metadata follows this checkout's kt-kernel version; runtime source is unchanged.
+Used by ./install.sh --sycl. Align the exported KT package pins with the
+release used by this checkout; runtime source is unchanged.
 """
 
 import argparse
@@ -17,8 +16,16 @@ import subprocess
 import tarfile
 import tempfile
 
-PINNED_SGLANG = "541ddc37cbc92c60dc748db5ff1a2aad0b069a80"
+PINNED_SGLANG = "2c4085a01cf75cde927d35a259b4adaa7b07b3ab"
 REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# The pinned SGLang snapshot references unpublished nightly wheels. Match
+# this checkout's setup.py [sft] pair, not arbitrary "latest" packages.
+# Exact input strings keep any other dependency or future release untouched.
+RELEASE_PINS = {
+    "accelerate-kt==1.14.0.post4.dev20260928": "accelerate-kt==1.14.0.post3",
+    "transformers-kt==5.6.0.post6.dev20260928": "transformers-kt==5.6.0.post5",
+}
 
 
 def prepare(source: Path, output: Path) -> Path:
@@ -40,9 +47,7 @@ def prepare(source: Path, output: Path) -> Path:
         staging.mkdir()
         with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
             tar.extractall(staging, filter="data")
-        # The pinned submodule can still depend on an older released kernel.
-        # Keep the exact source pin while aligning only that package constraint
-        # to the kernel built from this checkout. Do not relax Torch/other pins.
+        # Only modify the exported package metadata, never the submodule.
         kernel_version = runpy.run_path(str(REPO_ROOT / "version.py"))["__version__"]
         project = staging / "python/pyproject.toml"
         text = project.read_text()
@@ -50,7 +55,13 @@ def prepare(source: Path, output: Path) -> Path:
         kernel_requirements = [r for r in requirements if r.startswith("kt-kernel==")]
         if len(kernel_requirements) != 1 or text.count('"' + kernel_requirements[0] + '"') != 1:
             raise ValueError("Expected exactly one pinned kt-kernel dependency")
-        project.write_text(text.replace('"' + kernel_requirements[0] + '"', '"kt-kernel==' + kernel_version + '"'))
+        replacements = {kernel_requirements[0]: f"kt-kernel=={kernel_version}"}
+        replacements.update({old: new for old, new in RELEASE_PINS.items() if old in requirements})
+        for old, new in replacements.items():
+            if text.count(f'"{old}"') != 1:
+                raise ValueError(f"Expected exactly one pinned dependency: {old}")
+            text = text.replace(f'"{old}"', f'"{new}"')
+        project.write_text(text)
         manifest = {
             "source_commit": revision,
             "kernel_version": kernel_version,

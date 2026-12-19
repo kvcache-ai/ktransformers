@@ -50,6 +50,9 @@
 
 #include "avx2_bf16_utils.hpp"
 #include "moe_base.hpp"
+#ifdef USE_INTEL_NPU
+#include "../intel_npu/prefill.hpp"
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define KT_AVXVNNI256_PACKED_TARGET __attribute__((target("avx2,avxvnni,fma,f16c")))
@@ -632,6 +635,50 @@ class TP_MOE<AVXVNNI256_GPTQ_INT4_PACKED_MOE_TP<K>>
   using Base = TP_MOE<AVX2_MOE_BASE<K, AVXVNNI256_GPTQ_INT4_PACKED_MOE_TP<K>>>;
   using Base::Base;
 
+#ifdef USE_INTEL_NPU
+  void enable_hot_npu_prefill() {
+    if (this->weights_loaded || this->tp_count != 1)
+      throw std::invalid_argument("VNNI NPU prefill must be enabled before loading weights with one NUMA pool");
+    npu_prefill_ = std::make_unique<kt::intel_npu::Prefill>(this->config, kt::intel_npu::Profile::Vnni);
+  }
+
+  using Base::forward;
+  void forward(int rows, int topk, const int64_t* ids, const float* weights, const void* input, void* output,
+               bool incremental = false) override {
+    if (npu_prefill_ && this->weights_loaded && !incremental && rows > 1 && topk == kt::intel_npu::Prefill::topk) {
+      auto local_forward = [&](const int64_t* routes) {
+        std::exception_ptr error;
+        this->config.pool->dispense_backend()->do_numa_job([&](int part) {
+          try {
+            this->tps[part]->forward(rows, topk, routes, weights, input, this->local_output_numa[part]);
+          } catch (...) {
+            error = std::current_exception();
+          }
+        });
+        if (error) std::rethrow_exception(error);
+      };
+      auto parallel = [&](int count, const std::function<void(int)>& fn) {
+        this->config.pool->dispense_backend()->do_numa_job(
+            [&](int part) { this->config.pool->get_subpool(part)->do_work_stealing_job(count, nullptr, fn, nullptr); });
+      };
+      if (npu_prefill_->run(ids, weights, static_cast<const uint16_t*>(input), this->local_output_numa[0],
+                            static_cast<uint16_t*>(output), this->config.gpu_experts_mask, local_forward, rows,
+                            parallel))
+        return;
+    }
+    Base::forward(rows, topk, ids, weights, input, output, incremental);
+  }
+
+  // CPUInfer invokes this binding directly, including CUDA-stream tasks.
+  void forward_binding(intptr_t rows, int topk, intptr_t ids, intptr_t weights, intptr_t input, intptr_t output,
+                       bool incremental) {
+    if (!rows) throw std::invalid_argument("VNNI qlen pointer is null");
+    forward(*reinterpret_cast<const int*>(rows), topk, reinterpret_cast<const int64_t*>(ids),
+            reinterpret_cast<const float*>(weights), reinterpret_cast<const void*>(input),
+            reinterpret_cast<void*>(output), incremental);
+  }
+#endif
+
   void load_weights() override {
     auto& config = this->config;
     auto& tps = this->tps;
@@ -760,6 +807,18 @@ class TP_MOE<AVXVNNI256_GPTQ_INT4_PACKED_MOE_TP<K>>
       delete[] (float*)tpc.down_scale;
     });
 
+#ifdef USE_INTEL_NPU
+    if (npu_prefill_) {
+      npu_prefill_->load_weights(config, [&](int expert) {
+        const AVX2_MOE_BASE<K, AVXVNNI256_GPTQ_INT4_PACKED_MOE_TP<K>>& tp = *tps[0];
+        auto view = [expert](const auto& buffers) {
+          const auto& b = *buffers.at(expert);
+          return kt::intel_npu::PackedProjection{b.qweight, b.scales};
+        };
+        return kt::intel_npu::PackedExpert{view(tp.gate_bb_), view(tp.up_bb_), view(tp.down_bb_)};
+      });
+    }
+#endif
     this->weights_loaded = true;
   }
 
@@ -775,6 +834,11 @@ class TP_MOE<AVXVNNI256_GPTQ_INT4_PACKED_MOE_TP<K>>
     (void)w2_scale_ptrs;
     throw std::runtime_error("AVX-VNNI-256 packed GPTQ INT4 write_weight_scale_to_buffer not yet implemented");
   }
+
+ private:
+#ifdef USE_INTEL_NPU
+  std::unique_ptr<kt::intel_npu::Prefill> npu_prefill_;
+#endif
 };
 
 #undef KT_AVXVNNI256_PACKED_TARGET

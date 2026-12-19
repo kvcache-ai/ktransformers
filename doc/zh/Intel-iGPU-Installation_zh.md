@@ -1,5 +1,7 @@
 # Intel iGPU XMX 源码安装
 
+首次配置 Intel NPU？请从[混合推理入门：安装、启动与分流验证](Intel-Hybrid-Inference_zh.md)开始。
+
 本页仅介绍源码安装。支持范围、完整启动命令和精度边界见 [使用文档](Intel-iGPU_zh.md)。
 本方案需要 NVIDIA GPU 执行 Attention 等算子，同时需要 Intel GPU 的 Level Zero 驱动和 SYCL 运行时。
 
@@ -43,6 +45,13 @@ groups
 
 ## 通过官方安装入口从源码安装
 
+请在同一个 Python 3.11 环境完成构建和启动。执行 `python3 -V`、`python3 -m pip -V`
+确认解释器及安装路径；本机 Python 3.14 无法解析固定的 `torchcodec==0.8.0`。
+SGLang 源码构建不含发布 wheel 中的原生 `sgl_kernel` 载荷。如果环境中还没有
+`sgl_kernel` 模块，本机 Linux x86-64 + CUDA 12.8 的 PyTorch 环境使用
+`python3 -m pip install sgl-kernel==0.3.21` 补齐此依赖。不要与提供同名模块的
+`sgl-kernel-kt` 重复安装。
+
 激活 Python 环境后，在源码目录运行根目录的 `install.sh`：
 
 ```bash
@@ -59,6 +68,11 @@ cd ktransformers
 3. 使用已验证的构建设置：关闭 AMX/AVX512、MLA、LTO 和 crash tracing，编译并行度默认为2。
 4. 在构建目录副本中应用已有 llama.cpp 补丁，保留原子模块 checkout。
 5. 构建并安装本仓库的 kt-kernel，再从固定公开 SGLang 源码安装推理服务。
+   仅在导出的构建副本中将 kt-kernel 对齐到本仓库版本，并将两个未发布的
+   KT 开发版依赖对齐到根目录 `setup.py` 中的发布版，不改动子模块。
+
+若仅 SGLang 安装失败，且同一环境中已安装本次构建的 kt-kernel，可执行
+`./install.sh sglang --sycl` 重新导出并安装，无需手工编辑 `build/` 下的临时文件。
 
 Linux 源码构建会将所选 oneAPI 编译器的运行库目录写入扩展的运行时搜索路径，包括
 Intel OpenMP 和 SYCL 库。因此，完成安装后新终端中的普通 `import kt_kernel` 不应依赖

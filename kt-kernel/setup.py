@@ -40,6 +40,7 @@ Environment knobs (export before running pip install .):
 GPU/NPU backends:
   CPUINFER_USE_CUDA=0/1           -DKTRANSFORMERS_USE_CUDA
   CPUINFER_USE_SYCL=0/1           -DKTRANSFORMERS_USE_SYCL (GPTQ INT4 MoE)
+  CPUINFER_USE_INTEL_NPU=0/1      -DKTRANSFORMERS_USE_INTEL_NPU (requires OpenVINO)
   CPUINFER_USE_ROCM=0/1           -DKTRANSFORMERS_USE_ROCM
   CPUINFER_USE_MUSA=0/1           -DKTRANSFORMERS_USE_MUSA
   CPUINFER_USE_MACA=0/1           -DKTRANSFORMERS_USE_MACA
@@ -734,6 +735,9 @@ class CMakeBuild(build_ext):
 
         # CUDA static runtime toggle
         _forward_bool_env(cmake_args, "CPUINFER_CUDA_STATIC_RUNTIME", "KTRANSFORMERS_CUDA_STATIC_RUNTIME")
+
+        _forward_bool_env(cmake_args, "CPUINFER_USE_INTEL_NPU", "KTRANSFORMERS_USE_INTEL_NPU")
+        _forward_str_env(cmake_args, "OpenVINO_DIR", "OpenVINO_DIR")
 
         # GPU backends (mutually exclusive expected)
         if _env_get_bool("CPUINFER_USE_SYCL", False):

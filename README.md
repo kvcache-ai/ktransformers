@@ -99,6 +99,8 @@ pip install .
 
 👉 **[Full Documentation →](./kt-kernel/README.md)**
 
+[Intel hybrid inference (experimental, in Chinese)](./doc/zh/Intel-Hybrid-Inference_zh.md): build and verify MoE prefill with VNNI, XMX and Intel NPU alongside an NVIDIA GPU.
+
 ---
 
 ### 🎓 [SFT](./doc/en/SFT/KTransformers-Fine-Tuning_Cookbook.md) - Fine-Tuning with LlamaFactory
