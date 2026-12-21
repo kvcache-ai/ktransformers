@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import hashlib
 import importlib.util
 import os
 import sys
@@ -52,9 +53,13 @@ def _moe_config(expert_num=2, intermediate_size=3):
 
 
 def _fused_tensors():
-    gate = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4).to(torch.bfloat16)
+    gate = (
+        torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4).to(torch.bfloat16)
+    )
     up = gate + 100
-    down = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3).to(torch.bfloat16)
+    down = (
+        torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3).to(torch.bfloat16)
+    )
     return gate, up, torch.cat([gate, up], dim=1), down
 
 
@@ -110,9 +115,13 @@ def test_sharded_fused_checkpoint_still_loads_with_weight_map(tmp_path):
 
 def test_unsharded_per_expert_checkpoint_still_loads(tmp_path):
     prefix = "model.layers.0.mlp.experts"
-    gate = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4).to(torch.bfloat16)
+    gate = (
+        torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4).to(torch.bfloat16)
+    )
     up = gate + 100
-    down = torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3).to(torch.bfloat16)
+    down = (
+        torch.arange(2 * 4 * 3, dtype=torch.float32).reshape(2, 4, 3).to(torch.bfloat16)
+    )
     tensors = {}
     for expert_idx in range(2):
         tensors[f"{prefix}.{expert_idx}.gate_proj.weight"] = gate[expert_idx]
@@ -132,3 +141,57 @@ def test_unsharded_per_expert_checkpoint_still_loads(tmp_path):
     torch.testing.assert_close(loaded_gate, gate)
     torch.testing.assert_close(loaded_up, up)
     torch.testing.assert_close(loaded_down, down)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("reversed_files", [False, True])
+def test_real_multifile_order_and_index(tmp_path, fused, indexed, reversed_files):
+    gate, up, gate_up, down = _fused_tensors()
+    prefix = "model.layers.0.mlp.experts"
+    first, second = {}, {}
+    if fused:
+        first[f"{prefix}.gate_up_proj"] = gate_up
+        second[f"{prefix}.down_proj"] = down
+    else:
+        for i in range(2):
+            first[f"{prefix}.{i}.gate_proj.weight"] = gate[i]
+            first[f"{prefix}.{i}.up_proj.weight"] = up[i]
+            second[f"{prefix}.{i}.down_proj.weight"] = down[i]
+    files = [tmp_path / "first.safetensors", tmp_path / "second.safetensors"]
+    safetensors_torch.save_file(first, str(files[0]))
+    safetensors_torch.save_file(second, str(files[1]))
+    digests = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+    metadata = (
+        {
+            "weight_map": {
+                **{k: files[0].name for k in first},
+                **{k: files[1].name for k in second},
+            }
+        }
+        if indexed
+        else None
+    )
+    if reversed_files:
+        files.reverse()
+    actual = weights.load_experts_from_checkpoint_files(
+        [str(p) for p in files], metadata, "model.layers", _moe_config(), layer_idx=0
+    )
+    for got, expected in zip(actual, [gate, up, down], strict=True):
+        assert got.dtype == torch.bfloat16 and got.is_contiguous()
+        torch.testing.assert_close(got, expected, rtol=0, atol=0)
+    assert digests == {
+        p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in files
+    }
+
+
+def test_missing_down_remains_an_explicit_failure(tmp_path):
+    _, _, gate_up, _ = _fused_tensors()
+    path = tmp_path / "model.safetensors"
+    safetensors_torch.save_file(
+        {"model.layers.0.mlp.experts.gate_up_proj": gate_up}, str(path)
+    )
+    with pytest.raises(FileNotFoundError):
+        weights.load_experts_from_checkpoint_files(
+            [str(path)], None, "model.layers", _moe_config(), layer_idx=0
+        )
