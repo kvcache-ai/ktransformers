@@ -1,6 +1,7 @@
 """CPU-only coverage for shared Safetensors checkpoint indexes."""
 
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -33,6 +34,76 @@ class TestSharedSafeTensorCheckpoint(unittest.TestCase):
         root.mkdir()
         save_file({"weight": torch.tensor([value])}, str(root / "weights.safetensors"))
         return root
+
+    def test_index_excludes_nested_checkpoint(self):
+        save_file({"weight": torch.tensor([9]), "extra": torch.tensor([3])}, str(self.root / "model.safetensors"))
+        (self.root / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"weight": "model.safetensors"}})
+        )
+        with patch.object(loader, "safe_open", wraps=loader.safe_open) as opened:
+            checkpoint = loader.SafeTensorLoader.for_checkpoint(self.root)
+            self.assertIs(checkpoint, loader.SafeTensorLoader.for_checkpoint(self.root))
+            opened.assert_not_called()
+            self.assertFalse(checkpoint.has_tensor("extra"))
+            self.assertEqual(checkpoint.load_tensor("weight").item(), 9)
+            checkpoint.close_all_handles()
+            self.assertEqual(checkpoint.load_tensor("weight").item(), 9)
+            self.assertEqual(opened.call_count, 2)
+
+    def test_index_selects_nested_shards_with_same_basename(self):
+        weight_map = {"weight": "first/weights.safetensors", "other": "second/weights.safetensors"}
+        save_file({"weight": torch.tensor([2]), "other": torch.tensor([3])}, str(self.second / "weights.safetensors"))
+        (self.root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+        checkpoint = loader.SafeTensorLoader(self.root)
+        self.assertEqual(checkpoint.load_tensor("weight").item(), 1)
+        self.assertEqual(checkpoint.load_tensor("other").item(), 3)
+
+    def test_format_detection_with_experts_last_in_index(self):
+        # The index can list non-expert tensors first regardless of shard order.
+        other = {f"vision.{i}.weight": torch.ones(1) for i in range(2000)}
+        # A dense layer can use a different FP8 scale suffix from routed experts.
+        other["model.layers.0.mlp.w1.weight_scale_inv"] = torch.ones(1)
+        save_file(other, str(self.root / "02.safetensors"))
+        packed = {
+            "model.layers.0.mlp.experts.gate_up_proj": torch.ones(1, 2, 1, dtype=torch.bfloat16),
+            "model.layers.0.mlp.experts.down_proj": torch.ones(1, 1, 1, dtype=torch.bfloat16),
+        }
+
+        def mixtral(*suffixes):
+            return {
+                f"model.layers.0.block_sparse_moe.experts.0.{proj}.{suffix}": torch.ones(1)
+                for proj in ("w1", "w2", "w3")
+                for suffix in suffixes
+            }
+
+        for cls, experts in (
+            (loader.BF16SafeTensorLoader, packed),
+            (loader.FP8SafeTensorLoader, mixtral("weight", "weight_scale")),
+            (loader.GPTQSafeTensorLoader, mixtral("qweight", "scales")),
+        ):
+            with self.subTest(loader=cls.__name__):
+                save_file(experts, str(self.root / "01.safetensors"))
+                weight_map = dict.fromkeys(other, "02.safetensors")
+                weight_map.update(dict.fromkeys(experts, "01.safetensors"))
+                (self.root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+                self.assertEqual(cls(self.root).load_experts("model.layers.0")["gate"][0].item(), 1)
+
+    def test_unindexed_nested_shards_with_same_basename(self):
+        save_file({"other": torch.tensor([3])}, str(self.second / "weights.safetensors"))
+        checkpoint = loader.SafeTensorLoader(self.root)
+        self.assertEqual(checkpoint.load_tensor("weight").item(), 1)
+        self.assertEqual(checkpoint.load_tensor("other").item(), 3)
+
+    def test_invalid_index_does_not_fall_back_to_scanning(self):
+        index = self.root / "model.safetensors.index.json"
+        for weight_map in ({}, {"weight": None}, {"weight": "../weights.safetensors"}):
+            with self.subTest(weight_map=weight_map):
+                index.write_text(json.dumps({"weight_map": weight_map}))
+                with self.assertRaises(ValueError):
+                    loader.SafeTensorLoader(self.root)
+        index.write_text(json.dumps({"weight_map": {"weight": "missing.safetensors"}}))
+        with self.assertRaises(FileNotFoundError):
+            loader.SafeTensorLoader(self.root)
 
     def test_isolates_distinct_checkpoints_and_reuses_resolved_alias(self):
         path = self.root / "selected"

@@ -9,6 +9,7 @@ not validate native quantized computation or model inference.
 import ctypes
 import gc
 import importlib
+import json
 import sys
 import tempfile
 import unittest
@@ -19,6 +20,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -184,6 +186,21 @@ class _OwnershipChecks:
         self.assert_loaded(second, 37)
         first.safetensor_loader.close_all_handles()
         self.assert_loaded(first, 11)
+
+    def write_index(self, root, name):
+        with safe_open(str(root / name), framework="pt") as shard:
+            weight_map = dict.fromkeys(shard.keys(), name)
+        index = root / "model.safetensors.index.json"
+        index.write_text(json.dumps({"weight_map": weight_map}))
+
+    def test_root_index_selects_nested_weights(self):
+        self.write_index(self.root, "first/weights.safetensors")
+        self.assert_loaded(self.wrapper(self.root), 11)
+
+    def test_root_index_excludes_nested_checkpoint(self):
+        self.second.rename(self.first / "other")
+        self.write_index(self.first, "weights.safetensors")
+        self.assert_loaded(self.wrapper(self.first), 11)
 
     def test_loader_lives_until_last_wrapper_is_released(self):
         first = self.wrapper(self.first)

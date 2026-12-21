@@ -8,10 +8,13 @@ This module provides loaders for:
 
 from __future__ import annotations
 
+import glob
+import json
 import os
 import numpy as np
 import torch
 from enum import IntEnum
+from pathlib import Path
 from threading import Lock
 from weakref import WeakValueDictionary
 from safetensors import safe_open
@@ -150,6 +153,11 @@ class SafeTensorLoader:
     tensor_device_map: dict
     _shared_loaders = WeakValueDictionary()
     _shared_loaders_lock = Lock()
+    _INDEX_NAME = "model.safetensors.index.json"
+
+    @classmethod
+    def has_checkpoint(cls, folder):
+        return (Path(folder) / cls._INDEX_NAME).is_file() or bool(glob.glob(os.path.join(folder, "*.safetensors")))
 
     def __init__(self, file_path: str):
         self.__load_tensor_file_map(file_path)
@@ -178,6 +186,30 @@ class SafeTensorLoader:
         self.tensor_file_map = {}
         self.tensor_type_map = {}
         self.tensor_device_map = {}
+
+        # An indexed checkpoint may share its directory with other model versions.
+        index_path = Path(folder_path) / self._INDEX_NAME
+        if index_path.is_file():
+            with index_path.open(encoding="utf-8") as f:
+                index = json.load(f)
+            weight_map = index.get("weight_map") if isinstance(index, dict) else None
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError(f"Invalid weight_map in {index_path}")
+            shards = {}
+            for key, name in weight_map.items():
+                if not isinstance(name, str):
+                    raise ValueError(f"Invalid shard name in {index_path}")
+                if name not in shards:
+                    shard = Path(name)
+                    if shard.anchor or ".." in shard.parts or shard.suffix != ".safetensors":
+                        raise ValueError(f"Invalid shard path in {index_path}: {name}")
+                    path = index_path.parent / shard
+                    if not path.is_file():
+                        raise FileNotFoundError(f"Missing shard referenced by {index_path}: {name}")
+                    shards[name] = str(path)
+                weight_map[key] = shards[name]
+            self.tensor_file_map = weight_map
+            return
 
         found_safetensor = False
         for root, _, files in os.walk(folder_path):
@@ -389,13 +421,10 @@ class FP8SafeTensorLoader(SafeTensorLoader):
 
     def _detect_format(self):
         """Auto-detect the MoE naming format and scale format by checking tensor keys."""
-        # Sample some tensor names to detect format
-        sample_keys = list(self.tensor_file_map.keys())[:1000]
-
         for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
             # Check if any key matches this format pattern
             # Look for pattern like: model.layers.0.{experts_path}.0.{gate_name}.weight
-            for key in sample_keys:
+            for key in self.tensor_file_map:
                 if ".experts." in key and f".{gate}.weight" in key:
                     # Verify the path template matches
                     if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
@@ -422,7 +451,9 @@ class FP8SafeTensorLoader(SafeTensorLoader):
         if self._scale_suffix is None:
             _, gate, _, _ = self.MOE_FORMATS[self._detected_format]
             # Check for per-channel scale (weight_scale) vs block-wise (weight_scale_inv)
-            for key in sample_keys:
+            for key in self.tensor_file_map:
+                if ".experts." not in key:
+                    continue
                 if f".{gate}.weight_scale_inv" in key:
                     self._scale_suffix = "weight_scale_inv"
                     self._is_per_channel = False
@@ -575,17 +606,15 @@ class BF16SafeTensorLoader(SafeTensorLoader):
 
     def _detect_format(self):
         """Auto-detect the MoE naming format by checking tensor keys."""
-        sample_keys = list(self.tensor_file_map.keys())[:1000]
-
         # Check for packed format first (Qwen3.5 MoE style: all experts in one 3D tensor)
-        for key in sample_keys:
+        for key in self.tensor_file_map:
             if key.endswith(".mlp.experts.gate_up_proj"):
                 self._detected_format = "packed"
                 print("[BF16SafeTensorLoader] Detected format: packed (Qwen3.5 MoE style)")
                 return
 
         for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
-            for key in sample_keys:
+            for key in self.tensor_file_map:
                 if ".experts." in key and f".{gate}.weight" in key:
                     if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
                         self._detected_format = fmt_name
@@ -1087,10 +1116,8 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
 
     def _detect_format(self):
         """Override FP8 format detection to look for .qweight instead of .weight."""
-        sample_keys = list(self.tensor_file_map.keys())[:2000]
-
         for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
-            for key in sample_keys:
+            for key in self.tensor_file_map:
                 if ".experts." in key and f".{gate}.qweight" in key:
                     if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
                         self._detected_format = fmt_name
@@ -1115,9 +1142,6 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
 
     def _verify_gptq_config(self, file_path):
         """Check that the model uses sym=true, desc_act=false."""
-        import json
-        import os
-
         config_path = os.path.join(os.path.dirname(file_path), "config.json")
         if not os.path.exists(config_path):
             # Try parent directory
