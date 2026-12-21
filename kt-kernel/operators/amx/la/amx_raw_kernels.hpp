@@ -2,6 +2,7 @@
 #define AMX_RAW_KERNELS_HPP
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -42,6 +43,12 @@ struct GemmKernel224BF16 {
   static void config() {
 #ifdef HAVE_AMX
     enable_amx();
+    configure_tiles();
+#endif
+  }
+
+  static void configure_tiles() {
+#ifdef HAVE_AMX
     TileConfig tile_config;
 
     // size is 16 x 32
@@ -371,7 +378,20 @@ struct GemmKernel224FP8 {
     return {n_start, n_end};
   }
 
+  // Defer tile setup until the worker has a full block of rows for this expert.
   static void config() {}
+
+  // Reload the tile configuration after other kernels have used the same worker.
+  static bool try_config_amx() {
+#if defined(__AMX_TILE__) && defined(__AMX_BF16__)
+    static thread_local const bool permitted = enable_amx();
+    if (!permitted) return false;
+    GemmKernel224BF16::configure_tiles();
+    return true;
+#else
+    return false;
+#endif
+  }
 
   // FP8->BF16 conversion lookup tables (public for reuse by GemmKernel224FP8PerChannel)
   alignas(64) static constexpr uint8_t bf16_hi_0_val[64] = {
@@ -418,6 +438,32 @@ struct GemmKernel224FP8 {
     __m512i bbf16_1 = _mm512_unpackhi_epi8(b_lo, b_hi);
     return {bbf16_0, bbf16_1};
   }
+
+  // Accumulate one complete scale group. Only the current 32 x 32 weight tile expands to BF16.
+  static void amx_kernel(int m, int n, int k, int m_begin, int n_begin, int k_group_begin, float* c, BufferA* ba,
+                         BufferB* bb, int k_group_size) {
+    using BF = GemmKernel224BF16;
+    static_assert(M_STEP == BF::M_STEP && N_STEP == BF::N_STEP && K_STEP == BF::K_STEP);
+    alignas(64) ggml_bf16_t packed[2][K_STEP / VNNI_BLK][N_STEP];
+    BF::clean_c();
+    for (int kb = k_group_begin; kb < std::min(k, k_group_begin + k_group_size); kb += K_STEP) {
+      BF::load_a(ba->get_submat(m, k, m_begin, kb), K_STEP * sizeof(ggml_bf16_t));
+      const uint8_t* src = bb->get_submat(n, k, n_begin, kb);
+      // Each vector holds one K pair for both 16-column VNNI panels.
+      for (int pair = 0; pair < K_STEP / VNNI_BLK; ++pair) {
+        auto [lo, hi] = fp8x64_to_bf16x64(_mm512_load_si512(src + pair * N_STEP * VNNI_BLK));
+        _mm512_store_si512(packed[0][pair], lo);
+        _mm512_store_si512(packed[1][pair], hi);
+      }
+      // GCC's _tile_loadd asm takes a pointer. Keep the scratch stores ordered around the tile loads.
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      BF::load_b(packed[0][0], sizeof(packed[0][0]));
+      std::atomic_signal_fence(std::memory_order_seq_cst);
+      BF::run_tile();
+    }
+    BF::store_c(c, N_STEP * sizeof(float));
+  }
+
   // Optimized AVX kernel: process entire k_group_size
   // Load all data first, then convert all, then compute all
   // This gives compiler more freedom to schedule instructions
@@ -637,13 +683,9 @@ void float_mat_vec_kgroup(int m, int n, int k, int k_group_size, typename K::Buf
           }
         }
 
-        // avx_kernel_4 now processes entire k_group_size internally (like INT8's avx_kernel)
-        if constexpr (amx_or_avx && AMX_AVAILABLE) {
-          for (int k_begin = k_group_begin; k_begin < std::min(k, k_group_begin + k_group_size); k_begin += K::K_STEP) {
-            K::amx_kernel(m, n, k, m_begin, n_begin, k_begin, reduce_c, ba, bb, k_group_size);
-          }
+        if (amx_or_avx && AMX_AVAILABLE && m - m_begin >= K::M_STEP) {
+          K::amx_kernel(m, n, k, m_begin, n_begin, k_group_begin, reduce_c, ba, bb, k_group_size);
         } else {
-          // Single call processes entire k_group
           K::avx_kernel(m, n, k, m_begin, n_begin, k_group_begin, reduce_c, ba, bb, k_group_size);
         }
         K::apply_scale_kgroup(m, n, m_begin, n_begin, k_group_begin, c, reduce_c, ba, bb, k, k_group_size);
@@ -701,7 +743,12 @@ inline void vec_mul_kgroup(int m, int n, int k, int k_group_size, std::shared_pt
 inline void mat_mul_kgroup(int m, int n, int k, int k_group_size, std::shared_ptr<GemmKernel224FP8::BufferA> ba,
                            std::shared_ptr<GemmKernel224FP8::BufferB> bb, std::shared_ptr<GemmKernel224FP8::BufferC> bc,
                            int ith, int nth) {
-  float_mat_vec_kgroup<GemmKernel224FP8, false>(m, n, k, k_group_size, ba.get(), bb.get(), bc.get(), ith, nth);
+  using K = GemmKernel224FP8;
+  if (m >= K::M_STEP && K::try_config_amx()) {
+    float_mat_vec_kgroup<K, true>(m, n, k, k_group_size, ba.get(), bb.get(), bc.get(), ith, nth);
+  } else {
+    float_mat_vec_kgroup<K, false>(m, n, k, k_group_size, ba.get(), bb.get(), bc.get(), ith, nth);
+  }
 }
 
 // ============================================================================
