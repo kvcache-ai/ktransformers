@@ -1,11 +1,7 @@
-name: Release Fake Tag
+name: Tag a published release
 
+# A version bump can merge before the distribution is available on PyPI.
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - "version.py"
   workflow_dispatch:
 
 permissions:
@@ -13,7 +9,7 @@ permissions:
 
 jobs:
   publish:
-    if: github.repository == 'kvcache-ai/ktransformers'
+    if: github.repository == 'kvcache-ai/ktransformers' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: 'prod'
     steps:
