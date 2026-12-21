@@ -16,15 +16,15 @@ import subprocess
 import tarfile
 import tempfile
 
-PINNED_SGLANG = "2c4085a01cf75cde927d35a259b4adaa7b07b3ab"
+PINNED_SGLANG = "0480d1aff5552706dbc9402f3b347f562c100b31"
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # The pinned SGLang snapshot references unpublished nightly wheels. Match
 # this checkout's setup.py [sft] pair, not arbitrary "latest" packages.
 # Exact input strings keep any other dependency or future release untouched.
 RELEASE_PINS = {
-    "accelerate-kt==1.14.0.post4.dev20260928": "accelerate-kt==1.14.0.post3",
-    "transformers-kt==5.6.0.post6.dev20260928": "transformers-kt==5.6.0.post5",
+    "accelerate-kt==1.14.0.post4.dev20260928": "accelerate-kt==1.14.0.post5",
+    "transformers-kt==5.6.0.post6.dev20260928": "transformers-kt==5.6.0.post6",
 }
 
 

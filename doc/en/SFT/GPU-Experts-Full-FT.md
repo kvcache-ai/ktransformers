@@ -19,7 +19,7 @@ The examples use `zai-org/GLM-4.5-Air` in BF16 on a single server with **8 GPUs,
 
 Before starting, ensure you have:
 
-1. **A Linux x86-64 server** with glibc 2.35+, Python 3.11, a C++20-capable compiler, and eight NVIDIA GPUs supporting BF16. The scheduler was benchmarked on RTX 5090 and RTX 4090 servers with AVX512 or AMX CPUs.
+1. **A Linux x86-64 server** with glibc 2.35+, Python 3.11 or 3.12, an AVX-512 BF16 or AMX BF16 CPU, and eight NVIDIA GPUs supporting BF16. The scheduler was benchmarked on RTX 5090 and RTX 4090 servers with AVX512 or AMX CPUs.
 2. **Sufficient host RAM and shared memory.** GLM-4.5-Air needs approximately **400 GB of shared memory for expert weights and gradients**, plus buffers and activations. The 5090 reference server has approximately 1.5 TiB RAM. A `/dev/shm` limit of 512 GiB is a starting point, provided enough physical RAM is available.
 3. **Persistent storage** for the original model, environment, and training output. Allow roughly 500 GiB for the BF16 model, one weight-only output, and working space; additional checkpoints need more.
 
@@ -49,33 +49,11 @@ export PYTHONNOUSERSITE=1
 python -m pip install --upgrade pip
 python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
   torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1
-python -m pip install 'ktransformers[sft]==0.7.2'
-python -m pip install 'setuptools>=77' wheel 'cmake>=3.16,<4' pybind11 ninja
-```
-
-The SFT package installs the matching LLaMA-Factory, Transformers, Accelerate, PEFT, and TRL variants. Keep these versions together.
-
-**Install the current kernel from source.** The published `0.7.2` wheel predates on-demand GPU experts.
-
-On Debian/Ubuntu, install the build prerequisites if needed:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y build-essential git pkg-config libhwloc-dev libnuma-dev
-```
-
-```bash
-git clone https://github.com/kvcache-ai/ktransformers.git
-git -C ktransformers submodule update --init --recursive \
-  third_party/llama.cpp third_party/pybind11
-
-CPUINFER_CPU_INSTRUCT=NATIVE CPUINFER_USE_CUDA=0 CPUINFER_PARALLEL=8 \
-  python -m pip install --no-deps --no-build-isolation --force-reinstall \
-  ./ktransformers/kt-kernel
+python -m pip install 'ktransformers[sft]==0.7.3'
 python -m pip check
 ```
 
-Build on the training server so `NATIVE` selects its CPU instructions. `CPUINFER_USE_CUDA=0` disables the extension's CUDA inference kernels; GPU expert training uses CUDA PyTorch. Install the `kt-kernel` subdirectory as shown to preserve the companion packages.
+The SFT extra installs the matching KT kernel, LLaMA-Factory, Transformers, Accelerate, PEFT, and TRL packages. Keep these versions together.
 
 Verify that the new modules and CUDA are available:
 
@@ -307,7 +285,7 @@ The default scheduler coefficients were calibrated on the RTX 5090 reference ser
 
 **The GPU expert modules cannot be imported**
 
-Reinstall `./ktransformers/kt-kernel` in the active environment and repeat the import check. A source build can report the same version as the installed wheel.
+Use `python -m pip show kt-kernel` to confirm that the active environment has version 0.7.3. Check for a local checkout on `PYTHONPATH` before repeating the import check.
 
 **No GPU expert activity appears**
 

@@ -1,6 +1,6 @@
 [build-system]
 # Minimum versions: setuptools for setup.py declarative usage, wheel for bdist_wheel
-requires = ["setuptools>=61", "wheel", "cmake>=3.16", "pybind11"]
+requires = ["setuptools>=77.0.3", "wheel", "cmake>=3.16", "pybind11"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -12,6 +12,7 @@ readme = "README.md"
 authors = [{ name = "kvcache-ai" }]
 # Use SPDX string form (table form deprecated in newer setuptools)
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: C++",
@@ -41,7 +42,7 @@ dependencies = [
 
 [project.optional-dependencies]
 sglang = [
-  "sglang-kt",
+  "sglang-kt==0.7.3",
 ]
 convert = [
   # compressed-tensors 0.16.0 moved its offload stack onto torch.accelerator

@@ -1,8 +1,14 @@
 # Qwen4-35B-A3B text inference with KT and SGLang
 
-Use a CUDA build of `kt-kernel` that includes `kt_kernel.qwen4_moe` and a
-[matching sglang-kt checkout](https://github.com/kvcache-ai/sglang)
-that includes `sglang.srt.models.qwen4_moe`. Install the tokenizer files with
+Install the matching KT and SGLang wheels in a fresh Linux x86-64 environment
+with Python 3.11 or 3.12 and glibc 2.35 or later.
+
+```bash
+python -m pip install 'ktransformers[sglang]==0.7.3'
+python -m pip check
+```
+
+Install the tokenizer files with
 the checkpoint. The official tokenizer requires `tiktoken` and trusted remote
 code. Use a checkpoint revision you trust.
 

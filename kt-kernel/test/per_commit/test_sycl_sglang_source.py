@@ -20,6 +20,15 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
 
+def test_pin_matches_sglang_submodule():
+    if not (module.REPO_ROOT / ".git").exists():
+        pytest.skip("A Git checkout is required to read the submodule pin")
+    pin = subprocess.check_output(
+        ["git", "-C", str(module.REPO_ROOT), "rev-parse", ":third_party/sglang"], text=True
+    ).strip()
+    assert module.PINNED_SGLANG == pin
+
+
 @pytest.fixture
 def source(tmp_path, monkeypatch):
     root = tmp_path / "source with spaces"
@@ -71,8 +80,8 @@ def test_exports_pin_preserves_runtime_and_dirty_source(source, tmp_path):
     assert project["project"]["dependencies"] == [
         f"kt-kernel=={version}",
         "torch==2.9.1",
-        "accelerate-kt==1.14.0.post3",
-        "transformers-kt==5.6.0.post5",
+        "accelerate-kt==1.14.0.post5",
+        "transformers-kt==5.6.0.post6",
         "other==1.0.dev20260928",
     ]
     assert (source / "python/pyproject.toml").read_text().count(".dev20260928") == 3
