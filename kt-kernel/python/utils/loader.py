@@ -211,6 +211,7 @@ class SafeTensorLoader:
             self.tensor_file_map = weight_map
             return
 
+        root_model = os.path.join(folder_path, "model.safetensors")
         found_safetensor = False
         for root, _, files in os.walk(folder_path):
             files = sorted(files)
@@ -231,7 +232,9 @@ class SafeTensorLoader:
                         continue
                     try:
                         for key in f.keys():
-                            self.tensor_file_map[key] = file_path
+                            # Keep the final model's weights when scanning older checkpoints.
+                            if self.tensor_file_map.get(key) != root_model:
+                                self.tensor_file_map[key] = file_path
                     except Exception as e:
                         print(f"Error reading Safetensor file {file_path}: {e}")
 
@@ -421,10 +424,8 @@ class FP8SafeTensorLoader(SafeTensorLoader):
 
     def _detect_format(self):
         """Auto-detect the MoE naming format and scale format by checking tensor keys."""
-        for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
-            # Check if any key matches this format pattern
-            # Look for pattern like: model.layers.0.{experts_path}.0.{gate_name}.weight
-            for key in self.tensor_file_map:
+        for key in self.tensor_file_map:
+            for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
                 if ".experts." in key and f".{gate}.weight" in key:
                     # Verify the path template matches
                     if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
@@ -606,15 +607,14 @@ class BF16SafeTensorLoader(SafeTensorLoader):
 
     def _detect_format(self):
         """Auto-detect the MoE naming format by checking tensor keys."""
-        # Check for packed format first (Qwen3.5 MoE style: all experts in one 3D tensor)
+        # Check layouts in file order so a nested checkpoint cannot override the root format.
         for key in self.tensor_file_map:
             if key.endswith(".mlp.experts.gate_up_proj"):
                 self._detected_format = "packed"
                 print("[BF16SafeTensorLoader] Detected format: packed (Qwen3.5 MoE style)")
                 return
 
-        for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
-            for key in self.tensor_file_map:
+            for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
                 if ".experts." in key and f".{gate}.weight" in key:
                     if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
                         self._detected_format = fmt_name
@@ -1116,8 +1116,8 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
 
     def _detect_format(self):
         """Override FP8 format detection to look for .qweight instead of .weight."""
-        for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
-            for key in self.tensor_file_map:
+        for key in self.tensor_file_map:
+            for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
                 if ".experts." in key and f".{gate}.qweight" in key:
                     if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
                         self._detected_format = fmt_name

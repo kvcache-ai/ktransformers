@@ -35,6 +35,39 @@ class TestSharedSafeTensorCheckpoint(unittest.TestCase):
         save_file({"weight": torch.tensor([value])}, str(root / "weights.safetensors"))
         return root
 
+    def test_single_file_keeps_its_weights_and_allows_nested_shards(self):
+        save_file({"weight": torch.tensor([9])}, str(self.root / "model.safetensors"))
+        nested = self.root / "checkpoint-500" / "model"
+        nested.mkdir(parents=True)
+        save_file({"weight": torch.tensor([5])}, str(nested / "model.safetensors"))
+        save_file({"other": torch.tensor([3])}, str(self.second / "weights.safetensors"))
+
+        checkpoint = loader.SafeTensorLoader.for_checkpoint(self.root)
+        self.assertEqual(checkpoint.load_tensor("weight").item(), 9)
+        self.assertEqual(checkpoint.load_tensor("other").item(), 3)
+        checkpoint.close_all_handles()
+        self.assertEqual(checkpoint.load_tensor("weight").item(), 9)
+
+    def test_nested_model_does_not_change_expert_format(self):
+        prefix = "model.layers.0.mlp.experts"
+        weights = {f"{prefix}.0.{proj}_proj.weight": torch.ones(1, 1) for proj in ("gate", "up", "down")}
+        save_file(weights, str(self.root / "model.safetensors"))
+        nested = self.root / "backup"
+        nested.mkdir()
+        packed = {f"{prefix}.gate_up_proj": torch.zeros(1, 2, 1), f"{prefix}.down_proj": torch.zeros(1, 1, 1)}
+        save_file(packed, str(nested / "model.safetensors"))
+
+        checkpoint = loader.BF16SafeTensorLoader.for_checkpoint(self.root)
+        self.assertEqual(checkpoint.load_experts("model.layers.0")["gate"][0].item(), 1)
+
+    def test_packed_experts_can_span_root_and_nested_shards(self):
+        prefix = "model.layers.0.mlp.experts"
+        save_file({f"{prefix}.down_proj": torch.ones(1, 1, 1)}, str(self.root / "model.safetensors"))
+        save_file({f"{prefix}.gate_up_proj": torch.ones(1, 2, 1)}, str(self.first / "weights.safetensors"))
+        experts = loader.BF16SafeTensorLoader(self.root).load_experts("model.layers.0")
+        self.assertEqual(experts["gate"][0].item(), 1)
+        self.assertEqual(experts["down"][0].item(), 1)
+
     def test_index_excludes_nested_checkpoint(self):
         save_file({"weight": torch.tensor([9]), "extra": torch.tensor([3])}, str(self.root / "model.safetensors"))
         (self.root / "model.safetensors.index.json").write_text(
@@ -51,6 +84,7 @@ class TestSharedSafeTensorCheckpoint(unittest.TestCase):
             self.assertEqual(opened.call_count, 2)
 
     def test_index_selects_nested_shards_with_same_basename(self):
+        save_file({"weight": torch.tensor([9])}, str(self.root / "model.safetensors"))
         weight_map = {"weight": "first/weights.safetensors", "other": "second/weights.safetensors"}
         save_file({"weight": torch.tensor([2]), "other": torch.tensor([3])}, str(self.second / "weights.safetensors"))
         (self.root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
