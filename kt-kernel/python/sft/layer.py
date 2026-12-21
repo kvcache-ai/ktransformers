@@ -460,16 +460,13 @@ class KTMoELayerWrapper(nn.Module):
             )
         cache_checkpoint_forward = checkpoint_action == "cache_first_forward"
         reuse_cached_forward = checkpoint_action == "reuse_recompute"
-        save_for_backward_submit = use_autograd_path
-        if checkpoint_mode == "first_forward" and not cache_checkpoint_forward:
-            save_for_backward_submit = False
 
         with torch.profiler.record_function("kt.sft.submit_and_gpu_experts"):
             gpu_output, all_qlens = self._submit_and_compute_gpu(
                 hidden_states,
                 topk_ids,
                 topk_weights,
-                save_for_backward_submit,
+                use_autograd_path,
                 checkpoint_mode,
                 checkpoint_action,
             )
@@ -762,7 +759,7 @@ class KTMoELayerWrapper(nn.Module):
         hidden_states: torch.Tensor,
         topk_ids: torch.Tensor,
         topk_weights: torch.Tensor,
-        save_for_backward: bool,
+        training: bool,
         checkpoint_phase: str = "none",
         checkpoint_action: str = "normal",
     ) -> tuple[torch.Tensor | None, list[int] | None]:
@@ -778,6 +775,11 @@ class KTMoELayerWrapper(nn.Module):
 
         qlen = batch_size * seq_len
         reuse_cached_forward = checkpoint_action == "reuse_recompute"
+        # Both checkpoint passes need the same placement. Only the CPU backend
+        # skips saving activations on the first pass when it will recompute.
+        save_for_backward = training and (
+            checkpoint_phase != "first_forward" or checkpoint_action == "cache_first_forward"
+        )
 
         if dist_on:
             ownership_error = None
@@ -835,9 +837,7 @@ class KTMoELayerWrapper(nn.Module):
                     refresh_error = exc
 
             if reuse_cached_forward and shm_hub_enabled():
-                offload = self._kt_gpu_offload(
-                    get_hub_io(), original_device, world_size, save_for_backward, checkpoint_action
-                )
+                offload = self._kt_gpu_offload(get_hub_io(), original_device, world_size, training, checkpoint_phase)
                 if offload is not None:
                     # GPU experts recompute in backward from all ranks' replayed rows.
                     hub_io = get_hub_io()
@@ -879,9 +879,7 @@ class KTMoELayerWrapper(nn.Module):
                 weights = topk_weights.view(qlen, self.moe_config.num_experts_per_tok).detach()
                 hub_io = get_hub_io()
                 offset = _qlen_offsets(all_qlens)[rank]
-                offload = self._kt_gpu_offload(
-                    hub_io, original_device, world_size, save_for_backward, checkpoint_action
-                )
+                offload = self._kt_gpu_offload(hub_io, original_device, world_size, training, checkpoint_phase)
                 write_error = None
                 try:
                     hub_io.ensure_io(self.wrapper, total_qlen)
@@ -899,7 +897,12 @@ class KTMoELayerWrapper(nn.Module):
                     try:
                         if offload is not None:
                             with torch.profiler.record_function("kt.sft.gpu_experts_plan"):
-                                cpu_ids = offload.make_plan(self.layer_idx, total_qlen, self.moe_config.expert_num)
+                                cpu_ids = offload.make_plan(
+                                    self.layer_idx,
+                                    total_qlen,
+                                    self.moe_config.expert_num,
+                                    accumulating=self.wrapper.validate_authoritative_optimizer_grad_state() == "open",
+                                )
                         else:
                             cpu_ids = hub_io.io("expert_ids")[:total_qlen]
                         self.wrapper.submit_forward(
@@ -1068,13 +1071,17 @@ class KTMoELayerWrapper(nn.Module):
 
             return gpu_output, None
 
-    def _kt_gpu_offload(self, hub_io, device, world_size, save_for_backward, checkpoint_action):
-        """GPU expert worker when KT_GPU_EXPERTS=1 (hub mode, checkpoint CPU-retain only)."""
-        if not gpu_experts_enabled() or not save_for_backward:
+    def _kt_gpu_offload(self, hub_io, device, world_size, training, checkpoint_phase):
+        """GPU expert worker for checkpointed full training in hub mode."""
+        if not gpu_experts_enabled() or not training:
             # Inference / no-grad forwards stay on the CPU path (no partial combine there).
             return None
-        if checkpoint_action not in ("cache_first_forward", "reuse_recompute"):
-            raise RuntimeError("KT_GPU_EXPERTS requires gradient checkpointing with the CPU-retain activation policy")
+        if (
+            not self._full_weight_grad
+            or getattr(self, "_lora_rank", 0)
+            or checkpoint_phase not in ("first_forward", "recompute")
+        ):
+            raise RuntimeError("KT_GPU_EXPERTS requires full fine-tuning with gradient checkpointing")
         return get_gpu_offload(hub_io, device, world_size)
 
     def update_lora_pointers(self):

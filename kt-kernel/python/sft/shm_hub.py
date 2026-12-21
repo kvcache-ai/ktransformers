@@ -22,12 +22,25 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import torch
 
 from .expert_runtime import register_host_memory
 
-__all__ = ["ShmHub", "ShmSignal", "ShmRemoteError", "get_shm_hub", "shm_hub_enabled"]
+if TYPE_CHECKING:
+    from .arch import MOEArchConfig
+    from .config import KTConfig
+
+__all__ = [
+    "ShmHub",
+    "ShmSignal",
+    "ShmRemoteError",
+    "get_shm_hub",
+    "shm_hub_enabled",
+    "configure_gpu_experts",
+    "gpu_experts_enabled",
+]
 
 _SHM_ROOT = Path(os.environ.get("KT_SHM_ROOT", "/dev/shm"))
 _ERROR_TEXT_BYTES = 4096
@@ -40,8 +53,59 @@ _DTYPES = {
 }
 
 
+# The hub and its expert worker are process-wide. Resolve their common default
+# once at model wrapping, before rank 0 allocates any full-weight buffers.
+_auto_gpu_experts = False
+
+
+def configure_gpu_experts(
+    cfg: KTConfig, *, world_size: int, num_layers: int, moe: MOEArchConfig, hidden_size: int, rows: int
+) -> None:
+    """Select the implicit hub and placement policy. Explicit flags keep their original meaning."""
+    global _auto_gpu_experts
+    _auto_gpu_experts = False
+    if "KT_SHM_HUB" in os.environ or "KT_GPU_EXPERTS" in os.environ:
+        return
+    if (
+        cfg.kt_train_mode != "full"
+        or not cfg.kt_full_weight_grad
+        or cfg.kt_expert_weight_format != "bf16"
+        or cfg.kt_full_weight_storage != "legacy"
+        or cfg.kt_num_gpu_experts
+        or cfg.kt_use_lora_experts
+        or cfg.kt_activation_policy.gpu != "recompute"
+    ):
+        return
+    if not num_layers or world_size < 2 or os.getenv("LOCAL_WORLD_SIZE") != str(world_size):
+        return
+    if os.getenv("ACCELERATE_GRADIENT_ACCUMULATION_STEPS", "1") != "1":
+        return
+    # Without an initialized group we cannot agree on available shared memory.
+    dist = torch.distributed
+    if not dist.is_initialized() or not torch.cuda.is_available():
+        return
+    # BF16 weights and gradients for three projections, checkpoint outputs,
+    # shared I/O, route IDs and one set of output/dx/da partials per rank.
+    weights = 12 * num_layers * moe.expert_num * moe.intermediate_size * hidden_size
+    outputs = 2 * num_layers * rows * hidden_size if cfg.kt_activation_policy.cpu == "retain" else 0
+    io = rows * ((8 + 4 * world_size) * hidden_size + (24 + 4 * world_size) * moe.num_experts_per_tok)
+    ready = False
+    if torch.cuda.is_bf16_supported(including_emulation=False) and os.access(_SHM_ROOT, os.W_OK | os.X_OK):
+        with suppress(OSError):
+            # Allow for per-layer plans, signal slots, manifests and page rounding.
+            ready = shutil.disk_usage(_SHM_ROOT).free >= weights + outputs + io + (16 << 20)
+    # A single rank falling back independently would leave the others waiting in the hub.
+    peers = [False] * world_size
+    dist.all_gather_object(peers, ready)
+    _auto_gpu_experts = all(peers)
+
+
 def shm_hub_enabled() -> bool:
-    return os.environ.get("KT_SHM_HUB", "0") == "1"
+    return _auto_gpu_experts or os.getenv("KT_SHM_HUB") == "1"
+
+
+def gpu_experts_enabled() -> bool:
+    return _auto_gpu_experts or os.getenv("KT_GPU_EXPERTS") == "1"
 
 
 def _default_tag() -> str:

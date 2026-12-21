@@ -2,7 +2,7 @@
 
 The GPU naming in the placement plan and configuration covers both devices.
 
-Enabled with ``KT_SHM_HUB=1 KT_GPU_EXPERTS=1`` (multi-rank only).  Per layer and
+Enabled by default for eligible full fine-tuning jobs. Per layer and
 micro-batch, rank 0 derives a placement ``plan[e] in {-1 (CPU), g (GPU rank)}``
 from the global routed-row counts, masks GPU routes out of the CPU backend
 (sentinel id ``E``), and publishes the plan in shared memory.  Each GPU then
@@ -15,7 +15,7 @@ Backward recomputes each GPU expert (replay + VJP).  Its dx / routing-weight
 partials are published like the forward output; dW stays on the GPU until rank
 0's CPU backward of the layer finished (so C++ lazy gradient clearing cannot
 race with it) and is then copied into the authoritative gradient (overwrite:
-first micro-batch of the optimizer window; GAS > 1 is rejected for now).
+first micro-batch of the optimizer window). Later micro-batches stay on CPU.
 
 Ownership is unchanged: parameters, gradients and optimizer state stay on the
 CPU; GPUs only hold transient weight slots, activations and per-layer dW.
@@ -31,10 +31,7 @@ from .expert_runtime import synchronize_stream
 from .gpu_experts import ExpertWeights, ExpertWeightSupply, expert_backward, expert_forward
 from .hub_io import HubIO
 from .placement import CPU, CostModel, plan_layer
-
-
-def gpu_experts_enabled() -> bool:
-    return os.environ.get("KT_GPU_EXPERTS", "0") == "1"
+from .shm_hub import gpu_experts_enabled as gpu_experts_enabled
 
 
 def _fixed_topk(layer_idx: int) -> int | None:
@@ -106,7 +103,9 @@ class GpuOffload:
                 return st["rows"] - st["gpu_rows"]
         return None
 
-    def make_plan(self, layer_idx: int, total_qlen: int, num_experts: int) -> torch.Tensor:
+    def make_plan(
+        self, layer_idx: int, total_qlen: int, num_experts: int, *, accumulating: bool = False
+    ) -> torch.Tensor:
         """Rank 0: compute + publish the plan; return masked expert ids for the CPU."""
         ids = self.route_ids()[:total_qlen]
         valid = (ids >= 0) & (ids < num_experts)
@@ -114,7 +113,9 @@ class GpuOffload:
         if self.model is None:
             gate = self.hub.get(f"L{layer_idx}.gate_proj")
             self.model = CostModel.from_env(hidden=int(gate.shape[2]), intermediate=int(gate.shape[1]))
-        plan = plan_layer(counts, self.num_gpus, model=self.model, fixed_topk=_fixed_topk(layer_idx))
+        # The GPU flush overwrites dW. Only the CPU can add to an open gradient window.
+        topk = 0 if accumulating else _fixed_topk(layer_idx)
+        plan = plan_layer(counts, self.num_gpus, model=self.model, fixed_topk=topk)
         self.plan(layer_idx, num_experts).copy_(plan)
         self.partial("out", 0)  # publish all partial slabs before peers need them
         on_gpu = torch.zeros(num_experts + 1, dtype=torch.bool)

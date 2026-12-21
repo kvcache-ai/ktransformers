@@ -24,6 +24,7 @@ from .arch import (
 )
 from .layer import KTMoELayerWrapper, KTRoutedExpertsWrapper
 from .lora import LoRAExperts
+from .shm_hub import configure_gpu_experts, gpu_experts_enabled, shm_hub_enabled
 from .base import _supports_authoritative_optimizer_grads
 from .backend import (
     FP8_BACKEND,
@@ -769,6 +770,25 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
         for layer_idx, layer in enumerate(layers)
         if get_moe_module(layer, moe_config) is not None
     ]
+    chunked_prefill_size = getattr(cfg, "kt_model_max_length", None)
+    if chunked_prefill_size is None:
+        chunked_prefill_size = getattr(model.config, "max_position_embeddings", 4096)
+    # Rank 0 receives the concatenation of every rank's local rows.  Model
+    # configs are homogeneous across ranks, so the sum of local maxima is
+    # the per-rank capacity multiplied by world size.
+    rank0_chunked_prefill_size = int(chunked_prefill_size) * distributed_world_size
+
+    configure_gpu_experts(
+        cfg,
+        world_size=distributed_world_size,
+        num_layers=len(expert_layer_indices),
+        moe=moe_config,
+        hidden_size=hidden_size,
+        rows=rank0_chunked_prefill_size,
+    )
+    if is_rank_0 and full_weight_grad:
+        logger.info("KT on-demand GPU experts: %s", shm_hub_enabled() and gpu_experts_enabled())
+
     ephemeral_store = None
     ephemeral_requested = (
         getattr(cfg, "kt_weight_lifecycle", "persistent") == "ephemeral"
@@ -950,14 +970,6 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
             rank=distributed_rank,
             world_size=distributed_world_size,
         )
-
-        chunked_prefill_size = getattr(cfg, "kt_model_max_length", None)
-        if chunked_prefill_size is None:
-            chunked_prefill_size = getattr(model.config, "max_position_embeddings", 4096)
-        # Rank 0 receives the concatenation of every rank's local rows.  Model
-        # configs are homogeneous across ranks, so the sum of local maxima is
-        # the per-rank capacity multiplied by world size.
-        rank0_chunked_prefill_size = int(chunked_prefill_size) * distributed_world_size
 
         # Only rank 0 creates KTMoEWrapper and loads weights
         construct_error = None

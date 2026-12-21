@@ -484,7 +484,9 @@ class KTMoEFunction(torch.autograd.Function):
                             ctx.wrapper.sync_backward()
                         if gpu_error is not None:
                             raise gpu_error
-                        offload.clear_stale_gpu_grads(ctx.layer_idx, num_experts)
+                        # Earlier GPU gradients remain live until the next optimizer window.
+                        if not getattr(ctx.wrapper, "_last_accumulate_optimizer_grads", False):
+                            offload.clear_stale_gpu_grads(ctx.layer_idx, num_experts)
                     _record_cpu(ctx.layer_idx, "cpu_bwd", total_qlen, ctx.wrapper)
                     authoritative_grad_published = ctx.authoritative_optimizer_grads
                 except Exception as exc:
