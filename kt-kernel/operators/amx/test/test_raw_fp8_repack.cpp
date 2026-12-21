@@ -175,14 +175,17 @@ bool run_pool_alignment_case() {
   return aligned && scale_offsets;
 }
 
-bool run_backward_gemm_case() {
-  constexpr int source_n = 128;
-  constexpr int source_k = 256;
-  constexpr int m = 32;
+bool run_backward_gemm_case(int m) {
+  constexpr int source_n = 256;
+  constexpr int source_k = 384;
+  const int max_m = div_up(m, Kernel::M_STEP) * Kernel::M_STEP;
   constexpr int n = source_k;
   constexpr int k = source_n;
-  std::vector<uint8_t> source((size_t)source_n * source_k, 0x38);  // E4M3 1.0
-  std::vector<float> source_scales((size_t)(source_n / kGroupSize) * (source_k / kGroupSize), 1.0f);
+  // Exactly representable sums let us compare the vector and tile paths bit for bit.
+  std::vector<uint8_t> source((size_t)source_n * source_k);
+  std::vector<float> source_scales((size_t)(source_n / kGroupSize) * (source_k / kGroupSize));
+  for (size_t i = 0; i < source.size(); ++i) source[i] = 0x30 + (i * 7 + i / source_k) % 23;
+  for (size_t i = 0; i < source_scales.size(); ++i) source_scales[i] = (i + 1) * 0.25f;
   std::vector<uint8_t> transposed(source.size());
   std::vector<float> transposed_scales(source_scales.size());
   transpose_raw(source, transposed, source_n, source_k);
@@ -199,29 +202,30 @@ bool run_backward_gemm_case() {
   const int transpose_nth = Kernel::recommended_nth(n);
   for (int ith = 0; ith < transpose_nth; ++ith) direct->from_bb_transposed(packed_source, ith, transpose_nth);
 
-  std::vector<ggml_bf16_t> input((size_t)m * k, GGML_FP32_TO_BF16(1.0f));
+  std::vector<ggml_bf16_t> input((size_t)m * k);
+  for (int i = 0; i < m * k; ++i) input[i] = GGML_FP32_TO_BF16(float(i % 7 - 3));
   std::vector<ggml_bf16_t> expected_output((size_t)m * n);
   std::vector<ggml_bf16_t> direct_output((size_t)m * n);
-  void* a_memory = alloc_buffer(BufferA::required_size(m, k));
-  void* expected_c_memory = alloc_buffer(BufferC::required_size(m, n));
-  void* direct_c_memory = alloc_buffer(BufferC::required_size(m, n));
-  auto a = std::make_shared<BufferA>(m, k, a_memory);
-  auto expected_c = std::make_shared<BufferC>(m, n, expected_c_memory);
-  auto direct_c = std::make_shared<BufferC>(m, n, direct_c_memory);
+  void* a_memory = alloc_buffer(BufferA::required_size(max_m, k));
+  void* expected_c_memory = alloc_buffer(BufferC::required_size(max_m, n));
+  void* direct_c_memory = alloc_buffer(BufferC::required_size(max_m, n));
+  auto a = std::make_shared<BufferA>(max_m, k, a_memory);
+  auto expected_c = std::make_shared<BufferC>(max_m, n, expected_c_memory);
+  auto direct_c = std::make_shared<BufferC>(max_m, n, direct_c_memory);
   a->from_mat(m, input.data(), 0, 1);
   const int gemm_nth = Kernel::recommended_nth(n);
   for (int ith = 0; ith < gemm_nth; ++ith) {
-    amx::mat_mul_kgroup(m, n, k, kGroupSize, a, expected, expected_c, ith, gemm_nth);
+    amx::vec_mul_kgroup(m, n, k, kGroupSize, a, expected, expected_c, ith, gemm_nth);
     amx::mat_mul_kgroup(m, n, k, kGroupSize, a, direct, direct_c, ith, gemm_nth);
     expected_c->to_mat(m, expected_output.data(), ith, gemm_nth);
     direct_c->to_mat(m, direct_output.data(), ith, gemm_nth);
   }
 
-  const bool equal = std::memcmp(expected_output.data(), direct_output.data(),
-                                 expected_output.size() * sizeof(ggml_bf16_t)) == 0;
+  const bool equal =
+      std::memcmp(expected_output.data(), direct_output.data(), expected_output.size() * sizeof(ggml_bf16_t)) == 0;
   bool nonzero = false;
   for (const auto value : direct_output) nonzero = nonzero || value.bits != 0;
-  std::printf("raw FP8 backward mat_mul_kgroup: equal=%s nonzero=%s\n", equal ? "PASS" : "FAIL",
+  std::printf("raw FP8 backward mat_mul_kgroup m=%d equal=%s nonzero=%s\n", m, equal ? "PASS" : "FAIL",
               nonzero ? "PASS" : "FAIL");
 
   std::free(source_memory);
@@ -244,6 +248,6 @@ int main() {
   passed = run_alignment_rejection() && passed;
   passed = run_group_rejection() && passed;
   passed = run_pool_alignment_case() && passed;
-  passed = run_backward_gemm_case() && passed;
+  for (int m : {1, Kernel::M_STEP, Kernel::M_STEP + 1}) passed = run_backward_gemm_case(m) && passed;
   return passed ? 0 : 1;
 }

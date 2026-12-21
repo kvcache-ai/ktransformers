@@ -58,11 +58,15 @@ class AMX_FP8_MOE_TP : public AMX_MOE_BASE<T, AMX_FP8_MOE_TP<T>> {
     if (quant_config.group_size == 0 || quant_config.zero_point) {
       throw std::runtime_error("KT-Kernel fp8 MoE only support block-wise FP8");
     }
-    // Backend reflects the compile-time GEMM path: AMX tiles when __AMXBF16__ etc. are
-    // defined, otherwise the AVX512-BF16 fallback in amx_raw_kernels.hpp::float_mat_vec_kgroup.
-    constexpr const char* backend = amx::AMX_AVAILABLE ? "AMX" : "AVX512-BF16";
-    printf("Created FP8_MOE_TP %d at numa %d (backend=%s)\n", tp_part_idx,
-           numa_node_of_cpu(sched_getcpu()), backend);
+    // Report the dispatch policy. The expert row count and tile permission are known at execution.
+#if defined(__AMX_TILE__) && defined(__AMX_BF16__)
+    constexpr const char* backend = "AMX-BF16 eligible for full tiles, AVX512 fallback";
+#elif defined(__AVX512BF16__)
+    constexpr const char* backend = "AVX512-BF16";
+#else
+    constexpr const char* backend = "AVX512-FMA (BF16 emulation)";
+#endif
+    printf("Created FP8_MOE_TP %d at numa %d (backend=%s)\n", tp_part_idx, numa_node_of_cpu(sched_getcpu()), backend);
   }
 
   ~AMX_FP8_MOE_TP() = default;
@@ -97,13 +101,13 @@ class AMX_FP8_MOE_TP : public AMX_MOE_BASE<T, AMX_FP8_MOE_TP<T>> {
     auto& bb = do_up ? up_bb_[expert_idx] : gate_bb_[expert_idx];
     auto& bc = do_up ? up_bc_[expert_idx] : gate_bc_[expert_idx];
 
-    amx::vec_mul_kgroup(m, config_.intermediate_size, config_.hidden_size, group_size, ba, bb, bc, ith, nth);
+    amx::mat_mul_kgroup(m, config_.intermediate_size, config_.hidden_size, group_size, ba, bb, bc, ith, nth);
   }
   void do_down_gemm(int expert_idx, int ith, int nth, int qlen) {
     auto& group_size = config_.quant_config.group_size;
     int m = m_local_num_[expert_idx];
 
-    amx::vec_mul_kgroup(m, config_.hidden_size, config_.intermediate_size, group_size, down_ba_[expert_idx],
+    amx::mat_mul_kgroup(m, config_.hidden_size, config_.intermediate_size, group_size, down_ba_[expert_idx],
                         down_bb_[expert_idx], down_bc_[expert_idx], ith, nth);
   }
 
