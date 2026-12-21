@@ -2,7 +2,7 @@
 
 This tutorial demonstrates how to fine-tune GLM-4.5-Air using LLaMA-Factory and KTransformers with on-demand GPU experts. During training, KT assigns busy routed experts to GPUs while keeping their parameters and optimizer state in CPU memory. This can improve throughput when CPU expert computation becomes the bottleneck.
 
-The examples use `zai-org/GLM-4.5-Air` in BF16 on a single server with **8 GPUs, 64 CPU worker threads, and 2 CPU thread pools**. Adjust the CPU settings for your hardware. This feature supports **full-parameter training with gradient accumulation set to 1**.
+The examples use `zai-org/GLM-4.5-Air` in BF16 on a single server with **8 GPUs, 64 CPU worker threads, and 2 CPU thread pools**. Adjust the CPU settings for your hardware. Use **full-parameter training with gradient accumulation set to 1** for GPU placement on every microbatch.
 
 ## Table of Contents
 
@@ -19,7 +19,7 @@ The examples use `zai-org/GLM-4.5-Air` in BF16 on a single server with **8 GPUs,
 
 Before starting, ensure you have:
 
-1. **A Linux x86-64 server** with glibc 2.35+, Python 3.11, a C++20-capable compiler, and eight NVIDIA GPUs supporting BF16. The PR was benchmarked on RTX 5090 and RTX 4090 servers with AVX512 or AMX CPUs.
+1. **A Linux x86-64 server** with glibc 2.35+, Python 3.11, a C++20-capable compiler, and eight NVIDIA GPUs supporting BF16. The scheduler was benchmarked on RTX 5090 and RTX 4090 servers with AVX512 or AMX CPUs.
 2. **Sufficient host RAM and shared memory.** GLM-4.5-Air needs approximately **400 GB of shared memory for expert weights and gradients**, plus buffers and activations. The 5090 reference server has approximately 1.5 TiB RAM. A `/dev/shm` limit of 512 GiB is a starting point, provided enough physical RAM is available.
 3. **Persistent storage** for the original model, environment, and training output. Allow roughly 500 GiB for the BF16 model, one weight-only output, and working space; additional checkpoints need more.
 
@@ -55,7 +55,7 @@ python -m pip install 'setuptools>=77' wheel 'cmake>=3.16,<4' pybind11 ninja
 
 The SFT package installs the matching LLaMA-Factory, Transformers, Accelerate, PEFT, and TRL variants. Keep these versions together.
 
-**Install the PR kernel:** the published `0.7.2` wheel does not include on-demand GPU experts. The commands below install the implementation from [PR #2297](https://github.com/kvcache-ai/ktransformers/pull/2297), pinned to commit `273a6a3`.
+**Install the current kernel from source.** The published `0.7.2` wheel predates on-demand GPU experts.
 
 On Debian/Ubuntu, install the build prerequisites if needed:
 
@@ -65,15 +65,13 @@ sudo apt-get install -y build-essential git pkg-config libhwloc-dev libnuma-dev
 ```
 
 ```bash
-git clone https://github.com/kvcache-ai/ktransformers.git ktransformers-pr2297
-git -C ktransformers-pr2297 fetch origin refs/pull/2297/head
-git -C ktransformers-pr2297 checkout --detach 273a6a396a139f9ec4e22ee8db4f5b6850755ebf
-git -C ktransformers-pr2297 submodule update --init --recursive \
+git clone https://github.com/kvcache-ai/ktransformers.git
+git -C ktransformers submodule update --init --recursive \
   third_party/llama.cpp third_party/pybind11
 
 CPUINFER_CPU_INSTRUCT=NATIVE CPUINFER_USE_CUDA=0 CPUINFER_PARALLEL=8 \
   python -m pip install --no-deps --no-build-isolation --force-reinstall \
-  ./ktransformers-pr2297/kt-kernel
+  ./ktransformers/kt-kernel
 python -m pip check
 ```
 
@@ -198,7 +196,7 @@ kt_config:
 
 Keep `kt_cpu_activation: retain` and gradient checkpointing enabled. Set `kt_num_threads` to your CPU worker budget and `kt_threadpool_count` to the number of NUMA nodes on your server.
 
-**Important:** `kt_num_gpu_experts: 0` is intentional. It controls the existing static placement setting; this PR's dynamic GPU experts are enabled separately in Step 4.
+**Important:** `kt_num_gpu_experts: 0` is intentional. It controls static placement. KT schedules on-demand experts separately.
 
 ### Multi-GPU configuration
 
@@ -228,12 +226,16 @@ Keep all KT settings in the training YAML. Accelerate handles GPU process launch
 
 ## Step 4: Start Training
 
-Enable the shared-memory hub and GPU experts, then launch training on GPUs 0–7:
+KT enables on-demand GPU experts by default for BF16 Full training with legacy weights and non-reentrant GPU gradient checkpointing. Both CPU activation policies work. The job needs an initialized single-node process group with multiple CUDA ranks (`LOCAL_WORLD_SIZE=WORLD_SIZE`) and enough free shared memory for the weights, gradients and buffers. Other configurations keep their existing defaults, including LoRA and Hybrid.
+
+Leave both flags unset for automatic selection. Set `KT_GPU_EXPERTS=0` before launch to opt out. Setting either flag explicitly preserves manual control, including hub-only mode with `KT_SHM_HUB=1`. Use the same settings on every rank.
+
+Launch training on GPUs 0–7:
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export USE_KT=1
-export KT_SHM_HUB=1 KT_GPU_EXPERTS=1
+unset KT_SHM_HUB KT_GPU_EXPERTS
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 unset KT_GPU_EXPERTS_TOPK KT_GPU_EXPERTS_LAYERS
 unset FORCE_TORCHRUN USE_MCA USE_MEGATRON_BRIDGE USE_V1
@@ -290,9 +292,9 @@ After training, the result is saved in `$KT_RUN_DIR`. Keep the ordinary model/co
 
 | Parameter | Recommended setting | Usage |
 | --- | --- | --- |
-| `KT_SHM_HUB` / `KT_GPU_EXPERTS` | Both `1` | Enable shared-memory communication and on-demand GPU experts. Both default to `0`. |
-| `gradient_accumulation_steps` | `1` | Required by this PR. |
-| `kt_cpu_activation` | `retain` | Required with the checkpointed GPU expert path. |
+| `KT_SHM_HUB` / `KT_GPU_EXPERTS` | Unset | Select automatically. Set both to `1` only to force the existing manual path. |
+| `gradient_accumulation_steps` | `1` | An explicit `ACCELERATE_GRADIENT_ACCUMULATION_STEPS` other than `1` disables automatic selection. If gradients are already accumulated at runtime, subsequent microbatches use CPU experts until gradients are reset. |
+| `kt_cpu_activation` | `retain` | Retain CPU activations to avoid a second expert forward. Omit this option to recompute with less host memory. |
 | `disable_gradient_checkpointing` / `use_reentrant_gc` | Both `false` | Use KT's non-reentrant checkpoint path. |
 | `cutoff_len` | `4096`; reduce for a first run or OOM | Longer actual sequences can benefit more from GPU expert computation. |
 | `kt_num_threads` / `kt_threadpool_count` | `64` / `2` in this example | Adjust for available CPU cores and NUMA nodes. |
@@ -305,11 +307,11 @@ The default scheduler coefficients were calibrated on the RTX 5090 reference ser
 
 **The GPU expert modules cannot be imported**
 
-Reinstall `./ktransformers-pr2297/kt-kernel` in the active environment and repeat the import check. The PR kernel still reports version `0.7.2`, so checking the version alone is insufficient.
+Reinstall `./ktransformers/kt-kernel` in the active environment and repeat the import check. A source build can report the same version as the installed wheel.
 
 **No GPU expert activity appears**
 
-Check that both feature flags are `1` and multiple GPU processes are running. For short inputs, try `export KT_GPU_EXPERTS_TOPK=8` after the `unset` commands and before launching a new run. This assigns up to eight active experts per layer across all GPUs. Run `unset KT_GPU_EXPERTS_TOPK` afterward to restore automatic scheduling.
+Check the `KT on-demand GPU experts` startup log, shared memory and launcher settings. The scheduler may choose CPU for every expert. For short inputs, try `export KT_GPU_EXPERTS_TOPK=8` after the `unset` commands and before launching a new run. This assigns up to eight active experts per layer across all GPUs. Run `unset KT_GPU_EXPERTS_TOPK` afterward to restore automatic scheduling.
 
 **Shared-memory allocation or `cudaHostRegister` fails**
 

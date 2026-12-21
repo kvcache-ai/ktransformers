@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise shared expert transfers and the two-slot pipeline on CPU and available NPUs."""
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,8 +19,59 @@ register_cpu_ci(est_time=5, suite="default")
 
 from kt_kernel.sft import expert_runtime, shm_hub
 from kt_kernel.sft.base import BaseSFTMoEWrapper, KExpertsSFTBuffer
+from kt_kernel.sft.config import KTConfig
 from kt_kernel.sft.gpu_offload import GpuOffload
 from kt_kernel.sft.hub_io import HubIO
+
+
+def test_on_demand_default(monkeypatch, tmp_path):
+    for name in ("KT_SHM_HUB", "KT_GPU_EXPERTS", "ACCELERATE_GRADIENT_ACCUMULATION_STEPS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    monkeypatch.setattr(shm_hub, "_auto_gpu_experts", False)
+    monkeypatch.setattr(shm_hub, "_SHM_ROOT", tmp_path)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda **kwargs: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    peer_ready = True
+
+    def gather(peers, ready):
+        peers[:] = [ready, peer_ready]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    disk = SimpleNamespace(free=1 << 30)
+    monkeypatch.setattr(shm_hub.shutil, "disk_usage", lambda root: disk)
+    moe = SimpleNamespace(expert_num=8, intermediate_size=256, num_experts_per_tok=2)
+
+    def configure(world_size=2, **overrides):
+        args = dict(kt_backend="AMXBF16", kt_train_mode="full", kt_lora_rank=0)
+        cfg = KTConfig(**(args | overrides))
+        shm_hub.configure_gpu_experts(cfg, world_size=world_size, num_layers=4, moe=moe, hidden_size=1024, rows=128)
+        return shm_hub.shm_hub_enabled(), shm_hub.gpu_experts_enabled()
+
+    assert configure() == (True, True)
+    peer_ready = False
+    assert configure() == (False, False)
+    peer_ready = True
+    assert "KT_SHM_HUB" not in os.environ and "KT_GPU_EXPERTS" not in os.environ
+    assert configure(kt_activation_policy=dict(cpu="retain", gpu="recompute")) == (True, True)
+    assert configure(kt_activation_policy=dict(cpu="retain", gpu="retain")) == (False, False)
+    assert configure(kt_train_mode="lora", kt_lora_rank=8) == (False, False)
+    assert configure(kt_train_mode="hybrid", kt_lora_rank=8) == (False, False)
+    assert configure(kt_full_weight_storage="packed") == (False, False)
+    assert configure(kt_num_gpu_experts=1) == (False, False)
+    assert configure(world_size=1) == (False, False)
+    assert configure(world_size=4) == (False, False)
+    for name, value in (("KT_GPU_EXPERTS", "0"), ("KT_SHM_HUB", "0"), ("ACCELERATE_GRADIENT_ACCUMULATION_STEPS", "2")):
+        monkeypatch.setenv(name, value)
+        assert configure() == (False, False)
+        monkeypatch.delenv(name)
+    disk.free = 64 << 20
+    assert configure() == (False, False)
+    monkeypatch.setenv("KT_SHM_HUB", "1")
+    assert configure() == (True, False)
+    monkeypatch.setenv("KT_GPU_EXPERTS", "1")
+    assert configure() == (True, True)
 
 
 def test_cpu_sync_is_noop(monkeypatch):
@@ -125,6 +177,10 @@ def test_offload_forward_backward_and_flush(device, tmp_path, monkeypatch):
             torch.testing.assert_close(actual, ref, rtol=0.01, atol=0)
         assert all(torch.count_nonzero(t) == 0 for t in worker.grads(0))
         worker.flush_dw(0)
+        # A second microbatch must keep all routes on CPU, even with a fixed GPU quota.
+        cpu_ids = worker.make_plan(0, 3, 3, accumulating=True)
+        torch.testing.assert_close(cpu_ids, ids[:, None])
+        assert worker.gpus_with_work(0, 3) == []
         for grad, weight in zip(worker.grads(0), (gate, up, down)):
             torch.testing.assert_close(grad.flatten().float(), 0.5 * weight.grad, rtol=0.01, atol=0)
     finally:
