@@ -800,6 +800,8 @@ class NativeMoEWrapper(BaseMoEWrapper):
             )
 
         weight_path = os.path.abspath(weight_path)
+        # NPU validation runs before the base constructor initializes CPUInfer.
+        chunked_prefill_size = self._normalize_chunked_prefill_size(chunked_prefill_size)
         npu_shape = (
             num_experts,
             num_experts_per_tok,

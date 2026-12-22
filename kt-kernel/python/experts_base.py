@@ -386,6 +386,18 @@ class BaseMoEWrapper(_MoEBase, ABC):
 
     _layer_has_pending_deferred: Dict[int, bool] = {}
 
+    @classmethod
+    def _normalize_chunked_prefill_size(cls, chunked_prefill_size: int) -> int:
+        # SGLang uses -1 to disable chunking, but the C++ buffers and qlen guard still need a positive limit.
+        size = int(chunked_prefill_size)
+        if size <= 0:
+            size = 2048
+            print(
+                f"[{cls.__name__}] chunked_prefill_size={chunked_prefill_size} "
+                f"<= 0 is unsafe for KT MoE C++ buffer sizing; falling back to {size}."
+            )
+        return size
+
     def __init__(
         self,
         layer_idx: int,
@@ -449,7 +461,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
         # This will be lazily initialized when needed
         self._gpu_experts_mask_gpu: Optional[torch.Tensor] = None
         self.weight_path = weight_path
-        self.chunked_prefill_size = chunked_prefill_size
+        self.chunked_prefill_size = self._normalize_chunked_prefill_size(chunked_prefill_size)
         self.cpu_save = cpu_save
         self.max_deferred_experts_per_token = (
             int(max_deferred_experts_per_token) if max_deferred_experts_per_token is not None else 0
