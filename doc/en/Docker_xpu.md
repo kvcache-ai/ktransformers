@@ -26,7 +26,7 @@
           --build-arg http_proxy=$HTTP_PROXY \
           --build-arg https_proxy=$HTTPS_PROXY \
           -t kt_xpu:0.3.1 \
-          -f Dockerfile.xpu \
+          -f archive/Dockerfile.xpu \
           .
    ```
 

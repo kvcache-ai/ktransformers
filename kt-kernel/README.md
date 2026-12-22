@@ -385,7 +385,7 @@ NUMA node(s):                            2
 - `--kt-threadpool-count 2`: 2 NUMA nodes detected (dual-socket system)
 - `--kt-num-gpu-experts 32`: With 24GB GPU memory, we can fit ~32 experts on GPU for this model (varies by model architecture and actual memory usage)
 - `--kt-max-deferred-experts-per-token 2`: Enable pipelined execution; allows CPU to process next batch while GPU completes current batch
-- `--kt-gpu-prefill-token-threshold 2048`: Use layerwise prefill strategy when token count exceeds 2048 (for native backends only)
+- `--kt-gpu-prefill-token-threshold 2048` enables layerwise GPU prefill for batches of at least 2,048 tokens on supported backends.
 
 ---
 
@@ -562,14 +562,12 @@ python -m sglang.launch_server \
   - `1-4`: Deferred execution (recommended range; good latency/quality balance, requires tuning)
   - `5-7`: Highest latency reduction but may introduce noticeable accuracy loss; use with care
 
-- **`kt-gpu-prefill-token-threshold`** (FP8 and RAWINT4 only): Controls prefill strategy for native FP8 and INT4 inference:
-  - **≤ threshold**: Uses hybrid CPU+GPU prefill. No extra VRAM needed, but performance degrades slowly as token count increases.
-  - **> threshold**: Uses layerwise GPU prefill. Performance scales better with longer sequences, but requires one MoE layer extra VRAM (e.g., ~9GB+ for Kimi-K2-Thinking and ~3.6GB for MiniMax-M2.1).
-  - Only applicable when `--kt-method RAWINT4` or `--kt-method FP8` is used.
+- **`kt-gpu-prefill-token-threshold`** controls layerwise GPU prefill on supported backends, including FP8 and RAWINT4. Set it to `0` to disable this path.
+  - **Below a positive threshold**, prefill uses both the CPU and GPU.
+  - **At or above a positive threshold**, the GPU processes one full MoE layer at a time. This requires extra VRAM for one layer (about 9 GB for Kimi-K2-Thinking and 3.6 GB for MiniMax-M2.1).
 
 - **`kt-enable-dynamic-expert-update`**: Enables dynamic expert placement updates during inference.
-  - During layerwise prefill, the system collects actual routing statistics and redistributes GPU experts accordingly.
-  - Requires `--kt-gpu-prefill-token-threshold` to be set, and prefill length must be ≥ the threshold value.
+  - Each eligible layerwise prefill updates GPU expert placement using that batch's routing counts. The MXFP4 prefill path skips this update.
   - Particularly effective at lower GPU expert ratios (10%-70%), where it can significantly outperform static strategies.
   - See [Expert Scheduling Tutorial](../doc/en/kt-kernel/experts-sched-Tutorial.md) for benchmarks and details.
 
@@ -585,6 +583,7 @@ python -m sglang.launch_server \
 You can call KT-Kernel's MoE layer operator directly from Python without SGLang. The caller supplies the layer weights, hidden states, and top-k routing IDs and weights. The wrapper does not load or run a complete language model.
 
 ```python
+import torch
 from kt_kernel import KTMoEWrapper
 
 # Initialize the MoE wrapper
@@ -594,13 +593,16 @@ wrapper = KTMoEWrapper(
     num_experts_per_tok=2,
     hidden_size=4096,
     moe_intermediate_size=14336,
-    num_gpu_experts=2,
+    gpu_experts_mask=None,  # Run all eight experts on the CPU.
     cpuinfer_threads=32,
     threadpool_count=2,
     weight_path="/path/to/weights",
     chunked_prefill_size=512,
     method="AMXINT4"  # Options: "AMXINT4", "AMXINT8", "LLAMAFILE"
 )
+
+# Use an identity mapping when physical and logical expert IDs match.
+physical_to_logical_map = torch.arange(8, dtype=torch.int64, device="cpu")
 
 # Load existing quantized weights from weight_path.
 wrapper.load_weights(physical_to_logical_map)
@@ -632,7 +634,7 @@ wrapper = KTMoEWrapper(
     num_experts_per_tok=2,
     hidden_size=4096,
     moe_intermediate_size=14336,
-    num_gpu_experts=2,
+    gpu_experts_mask=None,
     cpuinfer_threads=32,
     threadpool_count=2,
     weight_path="/path/to/weights",
