@@ -127,16 +127,17 @@ KTransformers × LlamaFactory integration for ultra-large MoE model fine-tuning.
 | Qwen3-30B-A3B | ~24GB total | 8+ it/s | 1x RTX 4090 |
 
 **Quick Start:**
+
+In a fresh Linux x86-64 environment with Python 3.11 or 3.12, choose the command for your workload.
+
 ```bash
-cd /path/to/LLaMA-Factory
-python -m pip install -e .
-python -m pip install "ktransformers[sft]==0.7.0"
-python -m pip install "sglang-kt==0.7.0"
-CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch \
-  --config_file examples/ktransformers/accelerate/fsdp2_kt_int8.yaml \
-  src/train.py \
-  examples/ktransformers/train_lora/qwen3_5moe_lora_sft_kt.yaml
+# Fine-tuning
+python -m pip install "ktransformers[sft]==0.7.3"
+# Qwen4 inference
+python -m pip install "ktransformers[sglang]==0.7.3"
 ```
+
+[Full fine-tuning with on-demand experts](./doc/en/SFT/GPU-Experts-Full-FT.md) · [Single-GPU Qwen4 inference](./doc/en/Qwen4-35B-A3B.md)
 
 👉 **[Easy-to-Use Fine-Tuning Cookbook →](./doc/en/SFT/KTransformers-Fine-Tuning_Cookbook.md)**
 👉 **[Quick Start →](./doc/en/SFT/KTransformers-Fine-Tuning_Quick-Start.md)**
