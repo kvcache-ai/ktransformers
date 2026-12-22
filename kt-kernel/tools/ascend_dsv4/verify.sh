@@ -113,8 +113,10 @@ fi
 
 if [ "${DSV4_PREFILL_STREAM:-0}" = "1" ]; then
   sec "5. Streaming prefill actually engaged"
-  _inline="$(grep -c 'inline resident' "${LOG}" 2>/dev/null || echo 0)"
-  _fallback="$(grep -cE 'streaming failed|hybrid fallback' "${LOG}" 2>/dev/null || echo 0)"
+  _inline="$(grep -c 'inline resident' "${LOG}" 2>/dev/null || true)"
+  _fallback="$(grep -cE 'streaming failed|hybrid fallback' "${LOG}" 2>/dev/null || true)"
+  _inline="${_inline:-0}"
+  _fallback="${_fallback:-0}"
   if [ "${_inline}" -gt 0 ] && [ "${_fallback}" -eq 0 ]; then
     ok "inline resident=${_inline}, hybrid fallback=${_fallback}"
   else
