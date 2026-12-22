@@ -11,6 +11,10 @@ import torch
 
 from kt_kernel.sft.base import BaseSFTMoEWrapper, KExpertsCPUBuffer
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 @pytest.fixture
 def runtime(monkeypatch):

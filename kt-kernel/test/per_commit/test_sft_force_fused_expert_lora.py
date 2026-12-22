@@ -19,6 +19,10 @@ from kt_kernel.sft.lora import (
 )
 from kt_kernel.sft.wrapper import wrap_moe_layers_with_kt_wrapper
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 _FUSED_LORA_NAMES = (
     "gate_lora_a",
     "gate_lora_b",

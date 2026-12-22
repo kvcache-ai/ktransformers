@@ -7,6 +7,10 @@ import types
 from pathlib import Path
 from unittest.mock import patch
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 PACKAGE_PATH = Path(__file__).resolve().parents[2] / "python" / "sft"
 PACKAGE_NAME = "kt_sft_config_under_test"
 package = types.ModuleType(PACKAGE_NAME)

@@ -2,6 +2,10 @@ from types import SimpleNamespace
 
 from kt_kernel.sft.profiler import collect_kt_sft_profile, format_kt_sft_profile, reset_kt_sft_profile
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 class _FakeMoe:
     def __init__(self):
