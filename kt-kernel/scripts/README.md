@@ -199,9 +199,11 @@ python scripts/convert_cpu_weights.py \
   --input-type bf16 \
   --output /path/to/output \
   --quant-method int4 \
-  --no-merge-safetensor
+  --no-merge-safetensor \
   --resume-layer 12
 ```
+
+`--resume-layer` also works without `--no-merge-safetensor`. Use the same `--output` directory as the interrupted run, so that the layers it already converted are kept.
 
 ## Examples
 
