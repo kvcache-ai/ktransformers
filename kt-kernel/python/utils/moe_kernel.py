@@ -1,4 +1,3 @@
-import os
 import torch
 import ctypes
 from typing import List, Optional
@@ -100,11 +99,7 @@ class GeneralMoEWrapper(BaseMoEWrapper):
         )
 
         # moe-specific: Check if we should load merged safetensor weights
-        self.load_merged_weight = False
-        import glob
-
-        if glob.glob(os.path.join(weight_path, "*.safetensors")):
-            self.load_merged_weight = True
+        self.load_merged_weight = SafeTensorLoader.has_checkpoint(weight_path)
 
         if self.load_merged_weight:
             self.safetensor_loader = SafeTensorLoader.for_checkpoint(weight_path)
