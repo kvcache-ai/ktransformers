@@ -227,13 +227,15 @@ def chat(
 
             # Handle special commands
             if user_input.startswith("/"):
-                if _handle_command(user_input, messages, temperature, max_tokens):
-                    continue
-                else:
+                if not _handle_command(user_input, messages, temperature, max_tokens):
                     break  # Exit command
-
-            # Add user message to history
-            messages.append({"role": "user", "content": user_input})
+                # /retry drops the last assistant reply; regenerate it from the
+                # user message that is now at the end of the history.
+                if not (_is_retry_command(user_input) and messages and messages[-1]["role"] == "user"):
+                    continue
+            else:
+                # Add user message to history
+                messages.append({"role": "user", "content": user_input})
 
             # Generate response
             console.print()
@@ -467,6 +469,10 @@ def _generate_response(
         raise Exception(f"Generation error: {e}")
 
 
+def _is_retry_command(command: str) -> bool:
+    return command.lower().strip() in ("/retry", "/r")
+
+
 def _handle_command(command: str, messages: list, temperature: float, max_tokens: int) -> bool:
     """Handle special commands. Returns True to continue chat, False to exit."""
     cmd = command.lower().strip()
@@ -522,7 +528,7 @@ def _handle_command(command: str, messages: list, temperature: float, max_tokens
         console.print()
         return True
 
-    elif cmd in ["/retry", "/r"]:
+    elif _is_retry_command(cmd):
         if len(messages) >= 2 and messages[-1]["role"] == "assistant":
             # Remove last assistant response
             messages.pop()
