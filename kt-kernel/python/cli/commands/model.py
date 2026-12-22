@@ -1017,39 +1017,51 @@ def list_models(
 
 @app.command(name="clear-cache")
 def clear_cache() -> None:
-    """Clear MoE analysis cache."""
+    """Clear the MoE analysis cache."""
     from pathlib import Path
     import json
 
-    cache_file = Path.home() / ".ktransformers" / "cache" / "moe_analysis.json"
+    from kt_kernel.cli.utils.analyze_moe_model import _get_cache_file
 
-    if not cache_file.exists():
+    # The analyzer writes the versioned cache file; older releases used
+    # moe_analysis.json. Clear both so the command never reports success while
+    # leaving the file that is actually read behind.
+    cache_files = [
+        _get_cache_file(),
+        Path.home() / ".ktransformers" / "cache" / "moe_analysis.json",
+    ]
+    existing_files = [path for path in cache_files if path.exists()]
+
+    if not existing_files:
         console.print()
         console.print("[dim]No MoE cache found.[/dim]")
         console.print()
         return
 
-    # Read cache to count entries
-    try:
-        with open(cache_file, "r") as f:
-            cache_data = json.load(f)
-        cache_count = len(cache_data)
-    except Exception:
-        cache_count = 0
-
-    if cache_count == 0:
-        console.print()
-        console.print("[dim]MoE cache is empty.[/dim]")
-        console.print()
-        return
+    # Read the caches to count entries
+    cache_count = 0
+    for cache_file in existing_files:
+        try:
+            with open(cache_file, "r") as f:
+                cache_data = json.load(f)
+            if isinstance(cache_data, dict):
+                cache_count += len(cache_data)
+        except Exception:
+            continue
 
     console.print()
     console.print(f"[yellow]Found {cache_count} cached model(s) in:[/yellow]")
-    console.print(f"  {cache_file}")
+    for cache_file in existing_files:
+        console.print(f"  {cache_file}")
     console.print()
 
     if confirm("Clear all MoE analysis cache?", default=False):
-        cache_file.unlink()
+        for cache_file in existing_files:
+            try:
+                cache_file.unlink()
+            except OSError as error:
+                print_error(f"Failed to remove {cache_file}: {error}")
+                raise typer.Exit(1)
         console.print(f"[green]✓ Cleared cache for {cache_count} model(s)[/green]")
     else:
         console.print("[dim]Cache clear cancelled.[/dim]")
