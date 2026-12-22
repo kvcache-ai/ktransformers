@@ -340,6 +340,7 @@ class LLAMA_MOE_TP {
   using output_t = float;
 
   LLAMA_MOE_TP(GeneralMOEConfig config, int tp_part_idx) : config_(config), tp_part_idx(tp_part_idx) {
+    config_.require_llamafile_types();
     MemoryRequest mem_requests;
     mem_requests.append_pointer(&s_input_fp32_, sizeof(float) * config_.hidden_size);
     mem_requests.append_pointer(
