@@ -484,8 +484,22 @@ class ConverterBase:
         shard_idx = 0
 
         # Process and write each layer immediately
+        missing_layers = []
         for i, (layer_idx, expert_ids) in enumerate(sorted(expert_layers.items())):
+            # Number shards by layer position so a resumed run does not reuse the names of finished shards
+            shard_idx = i + 1
+            shard_name = f"model-{shard_idx:05d}-of-PLACEHOLDER.safetensors"
+            shard_path = os.path.join(self.output_path, shard_name)
+
             if layer_idx < resume_layer:
+                if self.merge_to_safetensor:
+                    if os.path.exists(shard_path):
+                        # Written by the interrupted run: keep it and add it to the index
+                        with safe_open(shard_path, framework="pt") as f:
+                            for key in f.keys():
+                                weight_map[key] = shard_name
+                    else:
+                        missing_layers.append(layer_idx)
                 continue
             print(f"Processing layer {layer_idx} ({i+1}/{len(expert_layers)})...")
 
@@ -493,9 +507,6 @@ class ConverterBase:
 
             if self.merge_to_safetensor and layer_tensors:
                 # Write this layer's tensors to its own shard immediately
-                shard_idx += 1
-                shard_name = f"model-{shard_idx:05d}-of-PLACEHOLDER.safetensors"
-                shard_path = os.path.join(self.output_path, shard_name)
                 save_file(layer_tensors, shard_path)
                 for key in layer_tensors:
                     weight_map[key] = shard_name
@@ -506,6 +517,9 @@ class ConverterBase:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+        if missing_layers:
+            print(f"Warning: no converted shards found in {self.output_path} for skipped layers {missing_layers}")
 
         if self.merge_to_safetensor:
             # Write non-expert tensors (embeddings, norms, etc.) to a final shard
