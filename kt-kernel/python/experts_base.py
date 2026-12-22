@@ -805,6 +805,53 @@ class BaseMoEWrapper(_MoEBase, ABC):
             topk_weights: Top-k expert weights [batch_size, num_experts_per_tok]
             cuda_stream: CUDA stream for synchronization
         """
+        # Fast fused D2H + doorbell submit for bs=1 bf16 CUDA decode (eliminates 3x D2H + to(long)!)
+        if (
+            self.max_deferred_experts_per_token == 0
+            and hidden_states.device.type == "cuda"
+            and hidden_states.dtype == torch.bfloat16
+            and topk_weights.dtype == torch.float32
+            and topk_ids.dtype in (torch.int32, torch.int64)
+            and hidden_states.view(-1, hidden_states.shape[-1]).shape[0] == 1
+            and not _should_bypass_stream_callback(hidden_states.device)
+            and not BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
+            and hasattr(self.cpu_infer, "submit_fused_with_cuda_stream")
+        ):
+            flat_h = hidden_states.view(-1, hidden_states.shape[-1]).contiguous()
+            w_c = topk_weights.contiguous()
+            ids_c = topk_ids.contiguous()
+            self._check_qlen_fits_cpp_buffers(hidden_states)
+            (
+                input_tensor_cpu,
+                immediate_experts_ids_cpu,
+                _deferred_experts_ids_cpu,
+                weights_cpu,
+                output_cpu,
+                bsz_tensor_cpu,
+                _output_gpu,
+            ) = KExpertsCPUBuffer.get_buffer(flat_h, self.num_experts_per_tok)
+            current_slot = self.layer_idx % KExpertsCPUBuffer.buffer_depth
+            bsz_slot_tensor = bsz_tensor_cpu[current_slot]
+            immediate_task = self.moe.forward_task(
+                bsz_slot_tensor.data_ptr(),
+                immediate_experts_ids_cpu[current_slot].size(-1),
+                immediate_experts_ids_cpu[current_slot].data_ptr(),
+                weights_cpu[current_slot].data_ptr(),
+                input_tensor_cpu[current_slot].data_ptr(),
+                output_cpu[current_slot].data_ptr(),
+                False,
+            )
+            ids_is_i64 = 1 if ids_c.dtype == torch.int64 else 0
+            if self.cpu_infer.submit_fused_with_cuda_stream(
+                cuda_stream, immediate_task,
+                flat_h.data_ptr(), input_tensor_cpu[current_slot].data_ptr(),
+                w_c.data_ptr(), weights_cpu[current_slot].data_ptr(),
+                ids_c.data_ptr(), immediate_experts_ids_cpu[current_slot].data_ptr(),
+                flat_h.shape[-1], ids_c.shape[-1], ids_is_i64,
+            ):
+                BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = False
+                return
+
         _immediate_ids, deferred_ids, _buffers, current_slot, next_slot = self._prepare_forward_cpu_buffers(
             hidden_states, topk_ids, topk_weights
         )
@@ -936,6 +983,22 @@ class BaseMoEWrapper(_MoEBase, ABC):
                 _wait_device(hidden_states.device)
                 self.cpu_infer.sync(allow_pending)
             else:
+                if (
+                    allow_pending == 0
+                    and hidden_states.device.type == "cuda"
+                    and flat_hidden_states.shape[0] == 1
+                    and flat_hidden_states.dtype == torch.bfloat16
+                    and hasattr(self.cpu_infer, "sync_fused_with_cuda_stream")
+                ):
+                    out_gpu_slot = output_gpu[current_slot] if isinstance(output_gpu, list) else output_gpu
+                    out_gpu_view = out_gpu_slot[:1]
+                    if self.cpu_infer.sync_fused_with_cuda_stream(
+                        cuda_stream,
+                        output_cpu[current_slot].data_ptr(),
+                        out_gpu_view.data_ptr(),
+                        flat_hidden_states.shape[-1],
+                    ):
+                        return out_gpu_view.view_as(hidden_states)
                 self.cpu_infer.sync_with_cuda_stream(cuda_stream, allow_pending)
 
         return self.copy_forward_output_to_device(hidden_states)

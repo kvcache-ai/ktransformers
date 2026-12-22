@@ -16,6 +16,8 @@
 #include <tmmintrin.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -162,6 +164,27 @@ struct GemmKernelAVX2MXFP4 {
   struct BufferB {
     uint8_t* b = nullptr;  // nibble-packed FP4 (may be nullptr in scale-only mode)
     float* d = nullptr;    // FP32 group scales
+    uint8_t* e = nullptr;  // 1-byte E8M0 exponent copy of d for decode fast path
+
+    bool build_e8m0() {
+      if (e != nullptr) return true;
+      if (d == nullptr) return false;
+      const size_t cnt = (size_t)n * k_group_count;
+      uint8_t* buf = (uint8_t*)std::aligned_alloc(64, (cnt + 63) & ~(size_t)63);
+      if (buf == nullptr) return false;
+      for (size_t i = 0; i < cnt; i++) {
+        uint32_t bits;
+        std::memcpy(&bits, &d[i], sizeof(bits));
+        const uint32_t ex = bits >> 23;
+        if ((bits & 0x807FFFFFu) != 0 || ex == 0 || ex == 255) {
+          std::free(buf);
+          return false;
+        }
+        buf[i] = (uint8_t)ex;
+      }
+      e = buf;
+      return true;
+    }
     int n = 0, k = 0, k_group_size = 0, k_group_count = 0;
 
     BufferB() = default;
@@ -228,6 +251,11 @@ struct GemmKernelAVX2MXFP4 {
 // N-outer loop: each weight row loaded once and shared across M tokens.
 // 4-token M-blocking for prefill: weight decode amortized over 4 activations.
 // ============================================================================
+static inline __m256 kt_mxfp4_scale(const float* b_scales, const uint8_t* b_exp, int g) {
+  if (b_exp == nullptr) return _mm256_broadcast_ss(&b_scales[g]);
+  return _mm256_castsi256_ps(_mm256_set1_epi32((int)b_exp[g] << 23));
+}
+
 static void gemm_mxfp4(int m, int n, int k, GemmKernelAVX2MXFP4::BufferA& a, GemmKernelAVX2MXFP4::BufferB& b,
                        GemmKernelAVX2MXFP4::BufferC& c, int ith, int nth) {
   // H3: Check weight buffer is not null
@@ -303,14 +331,14 @@ static void gemm_mxfp4(int m, int n, int k, GemmKernelAVX2MXFP4::BufferA& a, Gem
       const char* v = std::getenv("KT_MXFP4_REM_ROWS");
       return v ? std::atoi(v) != 0 : true;
     }();
-    auto rem_rows = [&](auto nr_const, int mi0, int ni, const uint8_t* b_row, const float* b_scales) {
+    auto rem_rows = [&](auto nr_const, int mi0, int ni, const uint8_t* b_row, const float* b_scales, const uint8_t* b_exp) {
       constexpr int NR = decltype(nr_const)::value;
       __m256 ta[NR], tb[NR];
 #pragma GCC unroll 3
       for (int r = 0; r < NR; r++) ta[r] = tb[r] = _mm256_setzero_ps();
       for (int g = 0; g < group_count; g++) {
         KT_MXFP4_DECODE_GROUP(b_row, g);
-        const __m256 sv = _mm256_broadcast_ss(&b_scales[g]);
+        const __m256 sv = kt_mxfp4_scale(b_scales, b_exp, g);
 #pragma GCC unroll 3
         for (int r = 0; r < NR; r++) {
           const float* ap = a_perm + (size_t)(mi0 + r) * k + (size_t)g * 32;
@@ -331,6 +359,7 @@ static void gemm_mxfp4(int m, int n, int k, GemmKernelAVX2MXFP4::BufferA& a, Gem
     for (int ni = n_start; ni < n_end; ni++) {
       const uint8_t* b_row = b.b + (size_t)ni * row_bytes;
       const float* b_scales = b.d + (size_t)ni * group_count;
+      const uint8_t* b_exp = b.e != nullptr ? b.e + (size_t)ni * group_count : nullptr;
       if (ni + 1 < n_end) {
         const char* nr = (const char*)(b.b + (size_t)(ni + 1) * row_bytes);
         _mm_prefetch(nr, _MM_HINT_T0);
@@ -370,7 +399,7 @@ static void gemm_mxfp4(int m, int n, int k, GemmKernelAVX2MXFP4::BufferA& a, Gem
           g2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2 + base + 24), w3, g2);
           g3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3 + base + 24), w3, g3);
 
-          const __m256 sv = _mm256_broadcast_ss(&b_scales[g]);
+          const __m256 sv = kt_mxfp4_scale(b_scales, b_exp, g);
           tot0 = _mm256_fmadd_ps(g0, sv, tot0);
           tot1 = _mm256_fmadd_ps(g1, sv, tot1);
           tot2 = _mm256_fmadd_ps(g2, sv, tot2);
@@ -387,9 +416,9 @@ static void gemm_mxfp4(int m, int n, int k, GemmKernelAVX2MXFP4::BufferA& a, Gem
       // per row, so the outputs are those of the loop below, bit for bit.
       if (kRemRows && m - mi >= 2) {
         if (m - mi == 2)
-          rem_rows(std::integral_constant<int, 2>{}, mi, ni, b_row, b_scales);
+          rem_rows(std::integral_constant<int, 2>{}, mi, ni, b_row, b_scales, b_exp);
         else
-          rem_rows(std::integral_constant<int, 3>{}, mi, ni, b_row, b_scales);
+          rem_rows(std::integral_constant<int, 3>{}, mi, ni, b_row, b_scales, b_exp);
         mi = m;
       }
 
@@ -407,7 +436,7 @@ static void gemm_mxfp4(int m, int n, int k, GemmKernelAVX2MXFP4::BufferA& a, Gem
           gacc = _mm256_fmadd_ps(_mm256_loadu_ps(ap + 16), w2, gacc);
           gacc = _mm256_fmadd_ps(_mm256_loadu_ps(ap + 24), w3, gacc);
 
-          const __m256 sv = _mm256_broadcast_ss(&b_scales[g]);
+          const __m256 sv = kt_mxfp4_scale(b_scales, b_exp, g);
           if (g & 1)
             total1 = _mm256_fmadd_ps(gacc, sv, total1);
           else
@@ -751,6 +780,84 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
                      *down_bc_[expert_idx], ith, nth);
   }
 
+  void decode_gate_up_activation(int activated_experts, int qlen) {
+    auto pool = config_.pool->get_subpool(tp_part_idx);
+    constexpr size_t M_STEP = T::M_STEP;
+    auto align64 = [](size_t v) { return (v + 63) & (~(size_t)63); };
+    size_t max_m = (qlen + M_STEP - 1) / M_STEP * M_STEP;
+    void* gate_bc_pool_ptr = this->gate_bc_pool_;
+    void* up_bc_pool_ptr = this->up_bc_pool_;
+    for (int i = 0; i < activated_experts; i++) {
+      int expert_idx = this->m_expert_id_map_[i];
+      gate_bc_[expert_idx]->max_m = max_m;
+      gate_bc_[expert_idx]->set_data(gate_bc_pool_ptr);
+      gate_bc_pool_ptr =
+          (void*)((uintptr_t)gate_bc_pool_ptr + align64(this->buffer_c_required_size(max_m, config_.intermediate_size)));
+      if (config_.is_gated) {
+        up_bc_[expert_idx]->max_m = max_m;
+        up_bc_[expert_idx]->set_data(up_bc_pool_ptr);
+        up_bc_pool_ptr =
+            (void*)((uintptr_t)up_bc_pool_ptr + align64(this->buffer_c_required_size(max_m, config_.intermediate_size)));
+      }
+    }
+
+    int nth = T::recommended_nth(config_.intermediate_size);
+    if (!config_.is_gated && qlen == 1) {
+      for (int i = 0; i < activated_experts; i++) {
+        down_ba_[this->m_expert_id_map_[i]]->perm_m = 0;
+      }
+      const float swiglu_limit = config_.swiglu_limit;
+      pool->do_work_stealing_job(
+          nth * activated_experts, [](int) { T::config(); },
+          [this, nth, swiglu_limit](int task_id) {
+            int expert_idx = this->m_expert_id_map_[task_id / nth];
+            int ith = task_id % nth;
+            avx2::gemm_mxfp4(1, config_.intermediate_size, config_.hidden_size, *gate_up_ba_[expert_idx],
+                             *gate_bb_[expert_idx], *gate_bc_[expert_idx], ith, nth);
+            auto [n_start, n_end] = T::split_range_n(config_.intermediate_size, ith, nth);
+            const float* c_ptr = gate_bc_[expert_idx]->data;
+            ggml_bf16_t* dst_bf16 = down_ba_[expert_idx]->data;
+            for (int j = n_start; j < n_end; j++) {
+              float x = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(c_ptr[j]));
+              if (swiglu_limit > 0.0f) {
+                x = swiglu_limit * std::tanh(x / swiglu_limit);
+                x = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(x));
+              }
+              float y = x > 0.0f ? (x * x) : 0.0f;
+              dst_bf16[j] = GGML_FP32_TO_BF16(y);
+            }
+          },
+          nullptr);
+      return;
+    }
+
+    // Gated or qlen > 1 fallback: identical to moe_base.hpp
+    const int proj_count = config_.is_gated ? 2 : 1;
+    pool->do_work_stealing_job(
+        nth * activated_experts * proj_count, [](int) { T::config(); },
+        [this, nth, qlen, proj_count](int task_id2) {
+          int task_id = (proj_count == 2) ? (task_id2 / 2) : task_id2;
+          bool do_up = (proj_count == 2) ? ((task_id2 % 2) != 0) : false;
+          int expert_idx = this->m_expert_id_map_[task_id / nth];
+          int ith = task_id % nth;
+          do_gate_up_gemm(do_up, expert_idx, ith, nth, qlen);
+          if (do_up) {
+            up_bc_[expert_idx]->to_mat(qlen, this->m_local_up_output_ptr_[expert_idx], ith, nth);
+          } else {
+            gate_bc_[expert_idx]->to_mat(qlen, this->m_local_gate_output_ptr_[expert_idx], ith, nth);
+          }
+        },
+        nullptr);
+    this->apply_activation(activated_experts, nth, qlen);
+    pool->do_work_stealing_job(
+        activated_experts, nullptr,
+        [this, qlen](int task_id) {
+          int expert_idx = this->m_expert_id_map_[task_id];
+          down_ba_[expert_idx]->from_mat(qlen, this->m_local_gate_output_ptr_[expert_idx], 0, 1);
+        },
+        nullptr);
+  }
+
   void load_weights() {
     int group_size = config_.quant_config.group_size;
     const uint64_t* physical_to_logical_map = (const uint64_t*)config_.physical_to_logical_map;
@@ -785,13 +892,16 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
               throw std::runtime_error("load_weights: lid " + std::to_string(lid) +
                                        " out of bounds (size=" + std::to_string(config_.gate_projs[0].size()) + ")");
             }
-            if (config_.gate_projs[0][lid] == nullptr || config_.up_projs[0][lid] == nullptr ||
+            if (config_.gate_projs[0][lid] == nullptr ||
+                (config_.is_gated && config_.up_projs[0][lid] == nullptr) ||
                 config_.down_projs[0][lid] == nullptr) {
               throw std::runtime_error("load_weights: null weight pointer for expert " + std::to_string(lid));
             }
             // tp_part_idx == 0 guaranteed here, so offset is 0. Copy full expert weights.
             gate_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.gate_projs[0][lid], 0, 1);
-            up_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.up_projs[0][lid], 0, 1);
+            if (config_.is_gated) {
+              up_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.up_projs[0][lid], 0, 1);
+            }
             down_bb_[expert_idx]->from_raw_mat((const uint8_t*)config_.down_projs[0][lid], 0, 1);
           },
           nullptr);
@@ -804,13 +914,16 @@ class AVX2_MXFP4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_MXFP4_MOE_TP<T>> {
             uint64_t lid = expert_map(physical_to_logical_map, expert_idx);
             // H2: Bounds check (already validated in weight loading, but be safe)
             if (lid >= config_.gate_scales[0].size()) return;
-            if (config_.gate_scales[0][lid] == nullptr || config_.up_scales[0][lid] == nullptr ||
+            if (config_.gate_scales[0][lid] == nullptr ||
+                (config_.is_gated && config_.up_scales[0][lid] == nullptr) ||
                 config_.down_scales[0][lid] == nullptr)
               return;
             size_t scale_elem_count = ((size_t)config_.hidden_size * config_.intermediate_size) / group_size;
             // tp_part_idx == 0 guaranteed here, so offset is 0
             convert_or_copy(gate_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.gate_scales[0][lid], scale_elem_count);
-            convert_or_copy(up_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.up_scales[0][lid], scale_elem_count);
+            if (config_.is_gated) {
+              convert_or_copy(up_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.up_scales[0][lid], scale_elem_count);
+            }
             convert_or_copy(down_bb_[expert_idx]->d, (const ggml_bf16_t*)config_.down_scales[0][lid], scale_elem_count);
           },
           nullptr);
@@ -1026,8 +1139,9 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
         size_t gate_up_wt_per_expert = (size_t)per_tp_interm * tpc.hidden_size / 2;
         size_t gate_up_alloc = ((size_t)tpc.expert_num * gate_up_wt_per_expert + 63) & ~(size_t)63;
         uint8_t* gate_buf = (uint8_t*)std::aligned_alloc(64, gate_up_alloc);
-        uint8_t* up_buf = (uint8_t*)std::aligned_alloc(64, gate_up_alloc);
-        if (!gate_buf || !up_buf) throw std::runtime_error("aligned_alloc failed for MXFP4 gate/up_buf");
+        uint8_t* up_buf = config.is_gated ? (uint8_t*)std::aligned_alloc(64, gate_up_alloc) : nullptr;
+        if (!gate_buf || (config.is_gated && !up_buf))
+          throw std::runtime_error("aligned_alloc failed for MXFP4 gate/up_buf");
         tp_owned_gate_bufs_[i] = gate_buf;
         tp_owned_up_bufs_[i] = up_buf;
         // down: [hidden × intermediate], TP slices along K → non-contiguous
@@ -1050,7 +1164,8 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
                 throw std::runtime_error("TP_MOE load_weights: lid " + std::to_string(lid) +
                                          " out of bounds (size=" + std::to_string(config.gate_projs[0].size()) + ")");
               }
-              if (config.gate_projs[0][lid] == nullptr || config.up_projs[0][lid] == nullptr ||
+              if (config.gate_projs[0][lid] == nullptr ||
+                  (config.is_gated && config.up_projs[0][lid] == nullptr) ||
                   config.down_projs[0][lid] == nullptr) {
                 throw std::runtime_error("TP_MOE load_weights: null weight pointer for expert " + std::to_string(lid));
               }
@@ -1059,22 +1174,27 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
               // Each TP partition handles per_tp_interm rows starting at row i*per_tp_interm
               size_t n_byte_off = (size_t)i * per_tp_interm * tpc.hidden_size / 2;
               uint8_t* dst_gate = gate_buf + (size_t)eid * gate_up_wt_per_expert;
-              uint8_t* dst_up = up_buf + (size_t)eid * gate_up_wt_per_expert;
               std::memcpy(dst_gate, (const uint8_t*)config.gate_projs[0][lid] + n_byte_off, gate_up_wt_per_expert);
-              std::memcpy(dst_up, (const uint8_t*)config.up_projs[0][lid] + n_byte_off, gate_up_wt_per_expert);
               tp->gate_bb_[eid]->b = dst_gate;
-              tp->up_bb_[eid]->b = dst_up;
+              if (config.is_gated) {
+                uint8_t* dst_up = up_buf + (size_t)eid * gate_up_wt_per_expert;
+                std::memcpy(dst_up, (const uint8_t*)config.up_projs[0][lid] + n_byte_off, gate_up_wt_per_expert);
+                tp->up_bb_[eid]->b = dst_up;
+              }
 
               // gate/up scales: contiguous → convert BF16→FP32
               size_t scale_count = (size_t)(tpc.hidden_size / group_size) * per_tp_interm;
               size_t scale_off = (size_t)i * per_tp_interm * (tpc.hidden_size / group_size);
-              if (config.gate_scales[0][lid] == nullptr || config.up_scales[0][lid] == nullptr) {
+              if (config.gate_scales[0][lid] == nullptr ||
+                  (config.is_gated && config.up_scales[0][lid] == nullptr)) {
                 throw std::runtime_error("TP_MOE load_weights: null scale pointer for expert " + std::to_string(lid));
               }
               convert_or_copy(tp->gate_bb_[eid]->d, (const ggml_bf16_t*)config.gate_scales[0][lid] + scale_off,
                               scale_count);
-              convert_or_copy(tp->up_bb_[eid]->d, (const ggml_bf16_t*)config.up_scales[0][lid] + scale_off,
-                              scale_count);
+              if (config.is_gated) {
+                convert_or_copy(tp->up_bb_[eid]->d, (const ggml_bf16_t*)config.up_scales[0][lid] + scale_off,
+                                scale_count);
+              }
 
               // down weights: K-split, non-contiguous → per-row memcpy into repack buf
               uint8_t* src_down = (uint8_t*)config.down_projs[0][lid];
@@ -1181,6 +1301,30 @@ class TP_MOE<AVX2_MXFP4_MOE_TP<K>> : public TP_MOE<AVX2_MOE_BASE<K, AVX2_MXFP4_M
       });
     }
 
+    static const bool kt_e8m0 = [] {
+      const char* v = std::getenv("KT_MXFP4_E8M0");
+      return !(v != nullptr && v[0] == '0');
+    }();
+    if (kt_e8m0) {
+      std::atomic<long> built{0}, kept{0};
+      auto kt_pool = this->config.pool;
+      kt_pool->dispense_backend()->do_numa_job([&, this](int i) {
+        auto* tp = this->tps[i].get();
+        auto& tpc = tp->config_;
+        kt_pool->get_subpool(i)->do_work_stealing_job(
+            tpc.expert_num, nullptr,
+            [&, tp](int eid) {
+              if (tpc.should_skip_expert(eid)) return;
+              for (auto* bb : {tp->gate_bb_[eid].get(), tp->up_bb_[eid].get(), tp->down_bb_[eid].get()}) {
+                if (bb == nullptr || bb->b == nullptr) continue;
+                if (bb->build_e8m0()) built++; else kept++;
+              }
+            },
+            nullptr);
+      });
+      std::printf("[kt-mxfp4] E8M0 scale copies: %ld built, %ld left on FP32\n", built.load(), kept.load());
+      std::fflush(stdout);
+    }
     this->weights_loaded = true;
   }
 
