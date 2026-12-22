@@ -5,6 +5,7 @@ Handles reading and writing configuration from ~/.ktransformers/config.yaml
 """
 
 import os
+import shutil
 from pathlib import Path
 from typing import Any, Optional
 
@@ -77,6 +78,8 @@ class Settings:
         self.config_path = config_path or DEFAULT_CONFIG_FILE
         self.config_dir = self.config_path.parent
         self._config: dict[str, Any] = {}
+        self._load_failed = False
+        self._backup_path: Optional[Path] = None
         self._load()
 
     def _ensure_dirs(self) -> None:
@@ -90,6 +93,23 @@ class Settings:
 
         Path(self.get("paths.cache", DEFAULT_CACHE_DIR)).mkdir(parents=True, exist_ok=True)
 
+    def _backup_config(self) -> Optional[Path]:
+        """Copy a config that failed to load aside without overwriting older backups."""
+        if not self.config_path.is_file():
+            return None
+
+        backup_path = self.config_path.with_name(f"{self.config_path.name}.bak")
+        index = 1
+        while backup_path.exists():
+            backup_path = self.config_path.with_name(f"{self.config_path.name}.bak.{index}")
+            index += 1
+
+        try:
+            shutil.copy2(self.config_path, backup_path)
+        except OSError:
+            return None
+        return backup_path
+
     def _load(self) -> None:
         """Load configuration from file."""
         self._config = self._deep_copy(DEFAULT_CONFIG)
@@ -97,16 +117,27 @@ class Settings:
         if self.config_path.exists():
             try:
                 with open(self.config_path, "r", encoding="utf-8") as f:
-                    user_config = yaml.safe_load(f) or {}
+                    user_config = yaml.safe_load(f)
+                if user_config is None:
+                    user_config = {}
+                elif not isinstance(user_config, dict):
+                    raise ValueError("config root must be a mapping")
                 self._deep_merge(self._config, user_config)
-            except (yaml.YAMLError, OSError) as e:
-                # Log warning but continue with defaults
-                print(f"Warning: Failed to load config: {e}")
+            except (yaml.YAMLError, OSError, ValueError) as e:
+                self._load_failed = True
+                print(f"Warning: Failed to load config: {e}. Using defaults until it can be backed up.")
 
         self._ensure_dirs()
 
     def _save(self) -> None:
         """Save configuration to file."""
+        if self._load_failed and self._backup_path is None:
+            self._backup_path = self._backup_config()
+            if self._backup_path is None:
+                raise RuntimeError(
+                    f"Refusing to overwrite unreadable config {self.config_path}: no backup could be created"
+                )
+            print(f"Warning: Saving a backup of the invalid config to {self._backup_path}")
         self._ensure_dirs()
         try:
             with open(self.config_path, "w", encoding="utf-8") as f:
