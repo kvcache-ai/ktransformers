@@ -17,6 +17,7 @@ import numpy as np
 # Add parent directory to path to import kt_kernel
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from kt_kernel import KTMoEWrapper
+from kt_kernel.utils.loader import split_fused_experts
 
 import triton
 import triton.language as tl
@@ -838,30 +839,28 @@ class OnlineQuantConverter(ConverterBase):
                 print(f"    [Fused] tensor {p} shape: {tuple(w.shape)}")
                 fused_tensors.append(w)
 
-            #   fused_tensors[0] : down-like, [E, I, H]
-            #   fused_tensors[1] : gate_up-like, [E, H, 2I]
+            #   fused_tensors[0] : down_proj
+            #   fused_tensors[1] : gate_up_proj
+            # Both HF orientations exist (Qwen3.5: [E, 2I, H] / [E, H, I];
+            # Qwen3-VL: [E, H, 2I] / [E, I, H]); split_fused_experts tells them apart.
             down_fused = fused_tensors[0]
             gate_up_fused = fused_tensors[1]
+            try:
+                gate_proj, up_proj, down_proj = split_fused_experts(gate_up_fused, down_fused)
+            except ValueError as e:
+                raise ValueError(f"[Fused] layer {layer_idx}: {e}") from e
 
-            #    gate_up_fused: [E, H, 2I] -> [E, 2I, H] -> gate / up
-            if gate_up_fused.dim() != 3:
+            expected_gate = (self.num_experts, self.moe_intermediate_size, self.hidden_size)
+            expected_down = (self.num_experts, self.hidden_size, self.moe_intermediate_size)
+            if tuple(gate_proj.shape) != expected_gate or tuple(down_proj.shape) != expected_down:
                 raise ValueError(
-                    f"[Fused] Expect gate_up fused tensor to be 3D, got shape {tuple(gate_up_fused.shape)}"
+                    f"[Fused] layer {layer_idx}: fused experts give gate {tuple(gate_proj.shape)} and "
+                    f"down {tuple(down_proj.shape)}, but config.json expects gate {expected_gate} "
+                    f"and down {expected_down}"
                 )
-            E, H, twoI = gate_up_fused.shape
-            if twoI % 2 != 0:
-                raise ValueError(f"[Fused] gate_up last dim (2I) not even: {twoI}")
-            I = twoI // 2
-
-            gate_up_T = gate_up_fused.transpose(1, 2).contiguous()  # [E, 2I, H]
-            gate_proj = gate_up_T[:, :I, :]  # [E, I, H]
-            up_proj = gate_up_T[:, I:, :]  # [E, I, H]
-
-            if down_fused.dim() != 3:
-                raise ValueError(f"[Fused] Expect down fused tensor to be 3D, got shape {tuple(down_fused.shape)}")
-            if down_fused.shape[0] != E:
-                raise ValueError(f"[Fused] down_fused expert dim mismatch: {down_fused.shape[0]} vs gate_up {E}")
-            down_proj = down_fused.transpose(1, 2).contiguous()  # [E, H, I]
+            gate_proj = gate_proj.contiguous()  # [E, I, H]
+            up_proj = up_proj.contiguous()  # [E, I, H]
+            down_proj = down_proj.contiguous()  # [E, H, I]
             del fused_tensors
             del gate_up_fused
             del down_fused

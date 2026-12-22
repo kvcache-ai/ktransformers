@@ -88,6 +88,49 @@ GGML_QUANT_SIZES = {
 }
 
 
+def split_fused_experts(gate_up: torch.Tensor, down: torch.Tensor):
+    """Split stacked (fused) expert tensors into gate/up/down in KT layout.
+
+    Hugging Face checkpoints store fused MoE experts in two orientations:
+
+    - output-major (``nn.Linear`` style, e.g. Qwen3.5 MoE):
+      ``gate_up_proj`` ``[E, 2I, H]`` and ``down_proj`` ``[E, H, I]``
+    - input-major (``bmm`` style, e.g. Qwen3-VL MoE):
+      ``gate_up_proj`` ``[E, H, 2I]`` and ``down_proj`` ``[E, I, H]``
+
+    The pair of shapes identifies the orientation without any config: for a
+    non-empty expert at most one of the two shape contracts can hold.
+
+    Returns:
+        ``(gate, up, down)`` with shapes ``[E, I, H]``, ``[E, I, H]``, ``[E, H, I]``.
+        The results may be views; call ``.contiguous()`` where needed.
+    """
+    if gate_up.dim() != 3 or down.dim() != 3:
+        raise ValueError(f"Fused experts must be 3D, got gate_up {tuple(gate_up.shape)} and down {tuple(down.shape)}")
+    if gate_up.shape[0] != down.shape[0]:
+        raise ValueError(f"Fused experts disagree on expert count: gate_up {gate_up.shape[0]} vs down {down.shape[0]}")
+
+    _, gu1, gu2 = gate_up.shape
+    _, d1, d2 = down.shape
+    if gu2 == d1 and gu1 == 2 * d2:
+        # output-major: gate_up [E, 2I, H], down [E, H, I]
+        intermediate = d2
+        gate = gate_up[:, :intermediate, :]
+        up = gate_up[:, intermediate:, :]
+        return gate, up, down
+    if gu1 == d2 and gu2 == 2 * d1:
+        # input-major: gate_up [E, H, 2I], down [E, I, H]
+        intermediate = d1
+        gate = gate_up[:, :, :intermediate].transpose(1, 2)
+        up = gate_up[:, :, intermediate:].transpose(1, 2)
+        return gate, up, down.transpose(1, 2)
+    raise ValueError(
+        "Unrecognized fused expert layout: expected gate_up [E, 2I, H] with down [E, H, I], "
+        f"or gate_up [E, H, 2I] with down [E, I, H]; got gate_up {tuple(gate_up.shape)} "
+        f"and down {tuple(down.shape)}"
+    )
+
+
 def translate_name_to_gguf(name):
     """
     Translate PyTorch tensor name to GGUF format
@@ -677,23 +720,24 @@ class BF16SafeTensorLoader(SafeTensorLoader):
         raise ValueError(f"No packed experts found for base_key '{base_key}'.")
 
     def _load_experts_packed(self, base_key: str, device: str = "cpu"):
-        """Load packed expert weights (Qwen3.5 MoE style).
+        """Load packed expert weights (Qwen3.5 / Qwen3-VL MoE style).
 
-        Packed format stores all experts in stacked 3D tensors:
-        - gate_up_proj: [num_experts, 2 * intermediate_size, hidden_size]
-        - down_proj:    [num_experts, hidden_size, intermediate_size]
+        Packed format stores all experts in stacked 3D tensors, either
+        output-major (Qwen3.5: gate_up_proj [E, 2I, H], down_proj [E, H, I]) or
+        input-major (Qwen3-VL: gate_up_proj [E, H, 2I], down_proj [E, I, H]).
+        See ``split_fused_experts``.
         """
         experts_prefix = self._resolve_packed_experts_prefix(base_key)
 
         gate_up_key = f"{experts_prefix}.gate_up_proj"
         down_key = f"{experts_prefix}.down_proj"
 
-        gate_up = self.load_tensor(gate_up_key, device)  # [E, 2*I, H]
-        down = self.load_tensor(down_key, device)  # [E, H, I]
+        gate_up = self.load_tensor(gate_up_key, device)
+        down = self.load_tensor(down_key, device)
 
-        mid = gate_up.shape[1] // 2
-        gate_list = [gate_up[i, :mid, :].contiguous() for i in range(gate_up.shape[0])]
-        up_list = [gate_up[i, mid:, :].contiguous() for i in range(gate_up.shape[0])]
+        gate, up, down = split_fused_experts(gate_up, down)
+        gate_list = [gate[i].contiguous() for i in range(gate.shape[0])]
+        up_list = [up[i].contiguous() for i in range(up.shape[0])]
         down_list = [down[i].contiguous() for i in range(down.shape[0])]
 
         return {
