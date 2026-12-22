@@ -27,6 +27,7 @@
 #include "k2-moe.hpp"
 #include "la/avx_kernels.hpp"
 #include "la/rawint4_backward.hpp"
+#include "../lora_output.hpp"
 #include "../sft_profile.hpp"
 
 /**
@@ -397,7 +398,7 @@ class AMX_K2_SFT_MOE_TP : public AMX_K2_MOE_TP<T> {
                           static_cast<size_t>(local_num_tokens) * rank * sizeof(float));
             }
           }
-          avx::lora_fp32_bf16_fused_add_transposed(local_intermediate.data(), expert_lora_b_t,
+          kt::lora_fp32_bf16_fused_add_transposed(local_intermediate.data(), expert_lora_b_t,
                                                    output + static_cast<size_t>(t_start) * inter_size, local_num_tokens,
                                                    rank, inter_size, scale);
         },
@@ -446,7 +447,7 @@ class AMX_K2_SFT_MOE_TP : public AMX_K2_MOE_TP<T> {
                         static_cast<size_t>(local_num_tokens) * rank * sizeof(float));
           }
 
-          avx::lora_fp32_bf16_fused_add_transposed(
+          kt::lora_fp32_bf16_fused_add_transposed(
               local_intermediate.data(), expert_lora_b_t,
               this->m_local_down_output_ptr_[expert_idx] + static_cast<size_t>(t_start) * hidden, local_num_tokens,
               rank, hidden, scale);
