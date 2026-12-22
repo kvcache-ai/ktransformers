@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-2bceed3c.js";
+            window.path_to_searchindex_js = "searchindex-fd62cfcf.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-56f4e97a.js"></script>
@@ -306,15 +306,13 @@ pip install .
 </table>
 </div>
 <p><strong>Quick Start:</strong></p>
-<pre><code class="language-bash">cd /path/to/LLaMA-Factory
-python -m pip install -e .
-python -m pip install "ktransformers[sft]==0.7.0"
-python -m pip install "sglang-kt==0.7.0"
-CUDA_VISIBLE_DEVICES=0,1,2,3 accelerate launch \
-  --config_file examples/ktransformers/accelerate/fsdp2_kt_int8.yaml \
-  src/train.py \
-  examples/ktransformers/train_lora/qwen3_5moe_lora_sft_kt.yaml
+<p>In a fresh Linux x86-64 environment with Python 3.11 or 3.12, choose the command for your workload.</p>
+<pre><code class="language-bash"># Fine-tuning
+python -m pip install "ktransformers[sft]==0.7.3"
+# Qwen4 inference
+python -m pip install "ktransformers[sglang]==0.7.3"
 </code></pre>
+<p><a href="./doc/en/SFT/GPU-Experts-Full-FT.html">Full fine-tuning with on-demand experts</a> · <a href="./doc/en/Qwen4-35B-A3B.html">Single-GPU Qwen4 inference</a></p>
 <p>👉 <strong><a href="./doc/en/SFT/KTransformers-Fine-Tuning_Cookbook.html">Easy-to-Use Fine-Tuning Cookbook →</a></strong>
 👉 <strong><a href="./doc/en/SFT/KTransformers-Fine-Tuning_Quick-Start.html">Quick Start →</a></strong>
 👉 <strong><a href="./doc/en/SFT/KTransformers-Fine-Tuning_User-Guide.html">Full Documentation →</a></strong></p>
