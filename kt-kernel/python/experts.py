@@ -161,6 +161,8 @@ class KTMoEWrapper:
         # MiniMax M3 swigluoai sigmoid alpha. 0.0 = standard silu (default).
         # Non-zero triggers gate * sigmoid(gate * alpha) * (up + 1) in act_fn.
         swiglu_alpha: float = 0.0,
+        is_gated: bool = True,
+        activation: str = "silu",
     ):
         """
         Factory method to create the appropriate backend implementation.
@@ -233,6 +235,8 @@ class KTMoEWrapper:
                 numa_nodes=numa_nodes,
                 swiglu_limit=swiglu_limit,
                 swiglu_alpha=swiglu_alpha,
+                is_gated=is_gated,
+                activation=activation,
             )
         else:  # mode == "sft"
             _swiglu_clamp_methods = ("MXFP4_SFT", "RAWINT4_SFT", "AMXINT4_KGroup_SFT")
@@ -334,6 +338,8 @@ def _create_inference_wrapper(
     numa_nodes: Optional[List[int]] = None,
     swiglu_limit: float = 0.0,
     swiglu_alpha: float = 0.0,
+    is_gated: bool = True,
+    activation: str = "silu",
 ) -> BaseMoEWrapper:
     """
     Create an inference wrapper based on the method.
@@ -381,6 +387,9 @@ def _create_inference_wrapper(
     if method in ("FP8", "MXFP4", "MXFP8", "LLAMAFILE"):
         extra_kwargs["swiglu_limit"] = swiglu_limit
         extra_kwargs["swiglu_alpha"] = swiglu_alpha
+    if method == "MXFP4":
+        extra_kwargs["is_gated"] = is_gated
+        extra_kwargs["activation"] = activation
     elif swiglu_limit != 0.0:
         raise ValueError(
             f"swiglu_limit={swiglu_limit} is only supported on "
