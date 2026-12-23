@@ -55,6 +55,31 @@ class TestModelScanner(unittest.TestCase):
 
                 self.assertEqual(models[directory][3], [f"nonempty.{suffix}"])
 
+    def test_find_scan_handles_newline_directory_names(self):
+        for suffix in ("gguf", "safetensors"):
+            with self.subTest(suffix=suffix), TemporaryDirectory() as directory:
+                root = Path(directory) / "model\nname"
+                root.mkdir()
+                (root / "config.json").write_text("{}")
+                (root / f"weights.{suffix}").write_bytes(b"x")
+
+                models = scan_directory_for_models(directory, min_file_size_gb=0)
+
+                self.assertIn(str(root), models)
+                self.assertEqual(models[str(root)][0], suffix)
+                self.assertEqual(models[str(root)][3], [f"weights.{suffix}"])
+
+    def test_find_files_fast_handles_newline_directory_names(self):
+        from kt_kernel.cli.utils.model_scanner import find_files_fast
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory) / "dir\nname"
+            root.mkdir()
+            config = root / "config.json"
+            config.write_text("{}")
+
+            self.assertEqual(find_files_fast(directory, "config.json", max_depth=2), [str(config)])
+
 
 if __name__ == "__main__":
     unittest.main()
