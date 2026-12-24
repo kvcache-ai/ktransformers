@@ -508,13 +508,25 @@ def _resolve_input_path(model: str, settings) -> Optional[Path]:
 
 
 def _find_kt_kernel_path() -> Optional[Path]:
-    """Find the kt-kernel installation path."""
+    """Find the kt-kernel directory that contains the conversion script."""
+    script_rel = Path("scripts") / "convert_cpu_weights.py"
+
+    def contains_script(path: Path) -> bool:
+        return (path / script_rel).is_file()
+
     try:
         import kt_kernel
-
-        return Path(kt_kernel.__file__).parent.parent
     except ImportError:
         pass
+    else:
+        package_file = getattr(kt_kernel, "__file__", None)
+        if package_file:
+            package_dir = Path(package_file).resolve().parent
+            # Wheels ship the conversion scripts as kt_kernel.scripts; source and
+            # editable installs keep them one level above the python package.
+            for candidate in (package_dir, package_dir.parent):
+                if contains_script(candidate):
+                    return candidate
 
     # Check common locations
     possible_paths = [
@@ -524,7 +536,7 @@ def _find_kt_kernel_path() -> Optional[Path]:
     ]
 
     for path in possible_paths:
-        if path.exists() and (path / "scripts").exists():
+        if contains_script(path):
             return path
 
     return None
