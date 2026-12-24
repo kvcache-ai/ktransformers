@@ -26,6 +26,7 @@ import torch.nn as nn
 from .arch import MOEArchConfig
 from .checkpoint import load_full_weight_checkpoint, save_full_weight_checkpoint
 from .dist_utils import _distributed_rank_world_size
+from .profiler import _find_kt_wrappers
 
 logger = logging.getLogger(__name__)
 
@@ -97,20 +98,6 @@ class LoRAExperts(nn.Module):
 # =============================================================================
 # LoRA Parameter Collection
 # =============================================================================
-
-
-def _find_kt_wrappers(model: nn.Module):
-    """Find _kt_wrappers on model, unwrapping PEFT/other wrappers if needed."""
-    wrappers = getattr(model, "_kt_wrappers", None)
-    if wrappers is None:
-        base_model = model
-        for attr in ("base_model", "model"):
-            if hasattr(base_model, attr):
-                base_model = getattr(base_model, attr)
-                wrappers = getattr(base_model, "_kt_wrappers", None)
-                if wrappers:
-                    break
-    return wrappers
 
 
 def _collect_wrapper_managed_lora_params(wrapper) -> list[nn.Parameter]:

@@ -868,7 +868,7 @@ def get_kt_fused_lora_exclude_modules(kt_config: Any, model: Any) -> str | None:
     if not bool(_config_value(kt_config, "kt_force_fused_expert_lora", False)):
         return None
 
-    wrappers = tuple(getattr(model, "_kt_wrappers", ()) or ())
+    wrappers = tuple(_find_wrappers(model))
     if not wrappers:
         raise KTArtifactError("KT fused expert LoRA requires wrapped MoE layers before PEFT injection")
 
@@ -1572,38 +1572,18 @@ def hide_kt_int8_routed_experts_from_dispatch(model: Any) -> Iterator[None]:
 
 
 def _find_wrappers(model: Any) -> list[Any]:
-    queue = [model]
-    visited: set[int] = set()
-    while queue:
-        candidate = queue.pop(0)
-        if candidate is None or id(candidate) in visited:
-            continue
-        visited.add(id(candidate))
-        wrappers = getattr(candidate, "_kt_wrappers", None)
-        if wrappers is not None:
-            return list(wrappers)
-        for attribute in ("base_model", "model", "module"):
-            child = getattr(candidate, attribute, None)
-            if child is not None and child is not candidate:
-                queue.append(child)
-    return []
+    from .profiler import _find_kt_wrappers
+
+    return list(_find_kt_wrappers(model) or ())
 
 
 def _find_plan(model: Any) -> KTPretrainedLoadPlan | None:
-    queue = [model]
-    visited: set[int] = set()
-    while queue:
-        candidate = queue.pop(0)
-        if candidate is None or id(candidate) in visited:
-            continue
-        visited.add(id(candidate))
+    from .profiler import _iter_unwrapped_models
+
+    for candidate in _iter_unwrapped_models(model):
         plan = getattr(candidate, "_kt_pretrained_load_plan", None)
         if isinstance(plan, KTPretrainedLoadPlan):
             return plan
-        for attribute in ("base_model", "model", "module"):
-            child = getattr(candidate, attribute, None)
-            if child is not None and child is not candidate:
-                queue.append(child)
     return None
 
 
@@ -1611,15 +1591,10 @@ def _runtime_expert_weight_format(
     model: Any, plan: KTPretrainedLoadPlan | None
 ) -> str:
     """Resolve routed-expert precision from explicit KT ownership metadata."""
+    from .profiler import _iter_unwrapped_models
 
     provenance: list[tuple[str, Any]] = []
-    queue = [model]
-    visited: set[int] = set()
-    while queue:
-        candidate = queue.pop(0)
-        if candidate is None or id(candidate) in visited:
-            continue
-        visited.add(id(candidate))
+    for candidate in _iter_unwrapped_models(model):
         value = getattr(candidate, "_kt_expert_weight_format", None)
         if value is not None:
             provenance.append((type(candidate).__name__, value))
@@ -1627,10 +1602,6 @@ def _runtime_expert_weight_format(
         value = getattr(config, "kt_expert_weight_format", None)
         if value is not None:
             provenance.append((f"{type(candidate).__name__}.config", value))
-        for attribute in ("base_model", "model", "module"):
-            child = getattr(candidate, attribute, None)
-            if child is not None and child is not candidate:
-                queue.append(child)
 
     for wrapper in _find_wrappers(model):
         value = getattr(wrapper, "_kt_expert_weight_format", None)
@@ -1675,21 +1646,13 @@ def _runtime_rawint4_quantization(model: Any) -> dict[str, Any]:
         "format": "pack-quantized",
         "weight_layout": RAWINT4_WEIGHT_LAYOUT,
     }
+    from .profiler import _iter_unwrapped_models
+
     provenance: list[tuple[str, Any]] = []
-    queue = [model]
-    visited: set[int] = set()
-    while queue:
-        candidate = queue.pop(0)
-        if candidate is None or id(candidate) in visited:
-            continue
-        visited.add(id(candidate))
+    for candidate in _iter_unwrapped_models(model):
         value = getattr(candidate, "_kt_rawint4_quantization", None)
         if value is not None:
             provenance.append((type(candidate).__name__, value))
-        for attribute in ("base_model", "model", "module"):
-            child = getattr(candidate, attribute, None)
-            if child is not None and child is not candidate:
-                queue.append(child)
     for wrapper in _find_wrappers(model):
         value = getattr(wrapper, "_kt_rawint4_quantization", None)
         if value is not None:
@@ -1815,21 +1778,13 @@ def _artifact_record(path: Path, contract: Mapping[str, Any] | None = None) -> d
 def _base_model_name(model: Any, plan: KTPretrainedLoadPlan | None) -> str | None:
     if plan is not None:
         return plan.source_model_name_or_path
-    queue = [model]
-    visited: set[int] = set()
-    while queue:
-        candidate = queue.pop(0)
-        if candidate is None or id(candidate) in visited:
-            continue
-        visited.add(id(candidate))
+    from .profiler import _iter_unwrapped_models
+
+    for candidate in _iter_unwrapped_models(model):
         config = getattr(candidate, "config", None)
         value = getattr(config, "_name_or_path", None) or getattr(config, "name_or_path", None)
         if value:
             return os.fspath(value)
-        for attribute in ("base_model", "model", "module"):
-            child = getattr(candidate, attribute, None)
-            if child is not None and child is not candidate:
-                queue.append(child)
     return None
 
 

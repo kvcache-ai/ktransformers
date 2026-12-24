@@ -3,21 +3,35 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from typing import Any
+
+_MODEL_WRAPPER_ATTRS = ("module", "base_model", "model", "pretrained_model")
+
+
+def _iter_unwrapped_models(model: Any):
+    """Yield model and nested DDP/FSDP/PEFT/TRL targets in cycle-safe BFS order."""
+    queue = deque([model])
+    visited: set[int] = set()
+    while queue:
+        candidate = queue.popleft()
+        if candidate is None or id(candidate) in visited:
+            continue
+        visited.add(id(candidate))
+        yield candidate
+        for attr in _MODEL_WRAPPER_ATTRS:
+            child = getattr(candidate, attr, None)
+            if child is not None and child is not candidate:
+                queue.append(child)
 
 
 def _find_kt_wrappers(model: Any):
-    wrappers = getattr(model, "_kt_wrappers", None)
-    if wrappers is None:
-        base_model = model
-        for attr in ("base_model", "model"):
-            if hasattr(base_model, attr):
-                base_model = getattr(base_model, attr)
-                wrappers = getattr(base_model, "_kt_wrappers", None)
-                if wrappers:
-                    break
-    return wrappers
+    """Find _kt_wrappers on model, unwrapping DDP/FSDP/PEFT/TRL wrappers if needed."""
+    for candidate in _iter_unwrapped_models(model):
+        wrappers = getattr(candidate, "_kt_wrappers", None)
+        if wrappers:
+            return wrappers
+    return None
 
 
 def _profile_moe(layer_wrapper: Any):

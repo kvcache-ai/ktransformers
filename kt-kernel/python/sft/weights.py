@@ -281,7 +281,13 @@ def get_kt_expert_placeholders(model: nn.Module) -> dict[str, nn.Parameter]:
     if found_ids != placeholder_ids:
         raise RuntimeError("KT expert placeholder is not registered in the model parameter tree")
 
-    cached_names = getattr(model, _KT_RANK_LOCAL_PARAMETER_NAMES, None)
+    # Read only the cache owned by this model instance so __getattr__-delegating
+    # wrappers (e.g. FSDP1, PeftModel) do not inherit unprefixed inner FQNs.
+    cached_names = (
+        vars(model).get(_KT_RANK_LOCAL_PARAMETER_NAMES)
+        if hasattr(model, "__dict__")
+        else getattr(model, _KT_RANK_LOCAL_PARAMETER_NAMES, None)
+    )
     if cached_names is None:
         cached_names = tuple(sorted(discovered))
         setattr(model, _KT_RANK_LOCAL_PARAMETER_NAMES, cached_names)
