@@ -68,6 +68,7 @@ _SUPPORTED_MOE_ARCHITECTURES = (
     "KimiK2",
     "Qwen2Moe",
     "Qwen3Moe",
+    "Qwen3VLMoe",
     "Qwen3_5Moe",
     "Glm4Moe",
     "Mixtral",
@@ -1183,7 +1184,27 @@ def _runtime_tensor_contract(path: str, module: Any) -> tuple[tuple[str, str, tu
     return tuple(sorted(entries))
 
 
-def _validate_runtime_expert_structure(path: str, experts: Any, moe_config: Any, hidden_size: Any) -> None:
+def _is_qwen3_vl_moe_config(config: Any) -> bool:
+    architectures = getattr(config, "architectures", None)
+    if isinstance(architectures, (list, tuple)) and any(
+        isinstance(architecture, str) and "Qwen3VLMoe" in architecture for architecture in architectures
+    ):
+        return True
+    text_config = getattr(config, "text_config", None)
+    return (
+        getattr(config, "model_type", None) == "qwen3_vl_moe"
+        or getattr(text_config, "model_type", None) == "qwen3_vl_moe_text"
+    )
+
+
+def _validate_runtime_expert_structure(
+    path: str,
+    experts: Any,
+    moe_config: Any,
+    hidden_size: Any,
+    *,
+    allow_transposed_fused: bool = False,
+) -> None:
     import torch
 
     dimensions = (moe_config.expert_num, moe_config.intermediate_size, hidden_size)
@@ -1200,11 +1221,28 @@ def _validate_runtime_expert_structure(path: str, experts: Any, moe_config: Any,
             "gate_up_proj": (expert_num, 2 * intermediate_size, hidden_size),
             "down_proj": (expert_num, hidden_size, intermediate_size),
         }
-        for name, parameter in (("gate_up_proj", gate_up), ("down_proj", down)):
-            actual = _effective_runtime_shape(parameter, f"{path}.{name}")
-            if actual != expected[name]:
-                raise KTArtifactError(f"{path}.{name} shape mismatch: expected={expected[name]}, actual={actual}")
-        return
+        actual_shapes = {
+            "gate_up_proj": _effective_runtime_shape(gate_up, f"{path}.gate_up_proj"),
+            "down_proj": _effective_runtime_shape(down, f"{path}.down_proj"),
+        }
+        if actual_shapes == expected:
+            return
+        transposed = {
+            "gate_up_proj": (expert_num, hidden_size, 2 * intermediate_size),
+            "down_proj": (expert_num, intermediate_size, hidden_size),
+        }
+        if allow_transposed_fused and actual_shapes == transposed:
+            return
+        reference = (
+            transposed
+            if allow_transposed_fused and actual_shapes["gate_up_proj"] == transposed["gate_up_proj"]
+            else expected
+        )
+        for name in ("gate_up_proj", "down_proj"):
+            if actual_shapes[name] != reference[name]:
+                raise KTArtifactError(
+                    f"{path}.{name} shape mismatch: expected={reference[name]}, actual={actual_shapes[name]}"
+                )
 
     children = tuple(experts.named_children())
     expected_names = tuple(str(index) for index in range(expert_num))
@@ -1272,7 +1310,13 @@ def _enumerate_runtime_routed_modules(model: Any) -> tuple[tuple[str, Any], ...]
         if id(experts) in identities:
             raise KTArtifactError(f"routed-expert subtree {path!r} shares a module with another layer")
         identities.add(id(experts))
-        _validate_runtime_expert_structure(path, experts, moe_config, hidden_size)
+        _validate_runtime_expert_structure(
+            path,
+            experts,
+            moe_config,
+            hidden_size,
+            allow_transposed_fused=_is_qwen3_vl_moe_config(config),
+        )
         modules.append((path, experts))
     if not modules:
         raise KTArtifactError("supported KT MoE model contains no routed-expert layers")
