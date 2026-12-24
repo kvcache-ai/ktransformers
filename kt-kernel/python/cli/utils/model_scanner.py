@@ -252,16 +252,13 @@ def _run_find_print0(command: List[str], timeout: int) -> List[str]:
     -print0 is supported by both GNU and BSD find, unlike GNU-only -printf,
     and keeps paths containing newlines or tabs intact.
     """
-    try:
-        # Use shell=False for better security and handling of special characters in paths
-        result = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        return []
+    # Use shell=False for better security and handling of special characters in paths
+    result = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+    )
 
     # Return results even if returncode is non-zero (due to permission errors)
     # As long as we got some output
@@ -282,7 +279,10 @@ def find_files_fast(mount_point: str, pattern: str, max_depth: int = 6, timeout:
         List of absolute file paths
     """
     cmd = ["find", mount_point, "-maxdepth", str(max_depth), "-name", pattern, "-type", "f", "-print0"]
-    return _run_find_print0(cmd, timeout)
+    try:
+        return _run_find_print0(cmd, timeout)
+    except (subprocess.TimeoutExpired, OSError):
+        return []
 
 
 def is_valid_model_directory(directory: Path, min_size_gb: float = 10.0) -> Tuple[bool, Optional[str]]:

@@ -1,8 +1,10 @@
 import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from ci.ci_register import register_cpu_ci
@@ -79,6 +81,25 @@ class TestModelScanner(unittest.TestCase):
             config.write_text("{}")
 
             self.assertEqual(find_files_fast(directory, "config.json", max_depth=2), [str(config)])
+
+    def test_find_scan_propagates_find_errors(self):
+        errors = (subprocess.TimeoutExpired(cmd=["find"], timeout=120), OSError("find failed"))
+        for error in errors:
+            with self.subTest(error=type(error).__name__), patch(
+                "kt_kernel.cli.utils.model_scanner.subprocess.run", side_effect=error
+            ):
+                with self.assertRaises(type(error)):
+                    scan_directory_for_models(".", min_file_size_gb=0)
+
+    def test_find_files_fast_preserves_error_fallback(self):
+        from kt_kernel.cli.utils.model_scanner import find_files_fast
+
+        errors = (subprocess.TimeoutExpired(cmd=["find"], timeout=30), OSError("find failed"))
+        for error in errors:
+            with self.subTest(error=type(error).__name__), patch(
+                "kt_kernel.cli.utils.model_scanner.subprocess.run", side_effect=error
+            ):
+                self.assertEqual(find_files_fast(".", "config.json"), [])
 
 
 if __name__ == "__main__":
