@@ -246,6 +246,25 @@ def format_size(size_bytes: int) -> str:
 # ===== Fast Scanning with Find Command and Tree-based Root Detection =====
 
 
+def _run_find_print0(command: List[str], timeout: int) -> List[str]:
+    """Run a find command with -print0 and return decoded paths.
+
+    -print0 is supported by both GNU and BSD find, unlike GNU-only -printf,
+    and keeps paths containing newlines or tabs intact.
+    """
+    # Use shell=False for better security and handling of special characters in paths
+    result = subprocess.run(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        timeout=timeout,
+    )
+
+    # Return results even if returncode is non-zero (due to permission errors)
+    # As long as we got some output
+    return [os.fsdecode(path) for path in result.stdout.split(b"\0") if path]
+
+
 def find_files_fast(mount_point: str, pattern: str, max_depth: int = 6, timeout: int = 30) -> List[str]:
     """
     Use find command to quickly locate files
@@ -259,23 +278,10 @@ def find_files_fast(mount_point: str, pattern: str, max_depth: int = 6, timeout:
     Returns:
         List of absolute file paths
     """
+    cmd = ["find", mount_point, "-maxdepth", str(max_depth), "-name", pattern, "-type", "f", "-print0"]
     try:
-        # Use shell=False for better security and handling of special characters in paths
-        cmd = ["find", mount_point, "-maxdepth", str(max_depth), "-name", pattern, "-type", "f"]
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            timeout=timeout,
-        )
-
-        # Return results even if returncode is non-zero (due to permission errors)
-        # As long as we got some output
-        if result.stdout:
-            return [line.strip() for line in result.stdout.strip().split("\n") if line.strip()]
-        return []
-    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return _run_find_print0(cmd, timeout)
+    except (subprocess.TimeoutExpired, OSError):
         return []
 
 
@@ -431,47 +437,28 @@ def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> 
     min_bytes = math.ceil(min_file_size_gb * 1024**3)
     size_filter = f"+{max(0, min_bytes - 1)}c"
 
-    # 1. Find *.gguf files >= 2GB
-    gguf_cmd = ["find", directory, "-name", "*.gguf", "-type", "f", "-size", size_filter, "-printf", "%p\t%s\n"]
-    result = subprocess.run(gguf_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
-
-    # Group by directory
-    gguf_dirs = defaultdict(list)
-    for line in result.stdout.strip().split("\n"):
-        if not line:
-            continue
-        parts = line.split("\t")
-        if len(parts) != 2:
-            continue
-        file_path, size_str = parts
-        file_path_obj = Path(file_path)
-        dir_path = str(file_path_obj.parent)
-        gguf_dirs[dir_path].append((file_path_obj.name, int(size_str)))
+    # 1. Find *.gguf files meeting the size threshold
+    # 2. Find *.safetensors files meeting the size threshold
+    dirs_by_type = {}
+    for model_type, pattern in (("gguf", "*.gguf"), ("safetensors", "*.safetensors")):
+        command = ["find", directory, "-name", pattern, "-type", "f", "-size", size_filter, "-print0"]
+        dirs = defaultdict(list)
+        for file_path in _run_find_print0(command, 120):
+            try:
+                size = os.stat(file_path).st_size
+            except OSError:
+                continue
+            path_obj = Path(file_path)
+            dirs[str(path_obj.parent)].append((path_obj.name, size))
+        dirs_by_type[model_type] = dirs
 
     # Add all gguf directories
-    for dir_path, files in gguf_dirs.items():
+    for dir_path, files in dirs_by_type["gguf"].items():
         total_size = sum(size for _, size in files)
         model_info[dir_path] = ("gguf", total_size, len(files), [name for name, _ in files])
 
-    # 2. Find *.safetensors files >= 2GB
-    safetensors_cmd = ["find", directory, "-name", "*.safetensors", "-type", "f", "-size", size_filter, "-printf", "%p\t%s\n"]
-    result = subprocess.run(safetensors_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
-
-    # Group by directory
-    safetensors_dirs = defaultdict(list)
-    for line in result.stdout.strip().split("\n"):
-        if not line:
-            continue
-        parts = line.split("\t")
-        if len(parts) != 2:
-            continue
-        file_path, size_str = parts
-        file_path_obj = Path(file_path)
-        dir_path = str(file_path_obj.parent)
-        safetensors_dirs[dir_path].append((file_path_obj.name, int(size_str)))
-
     # 3. Check each safetensors directory for config.json
-    for dir_path, files in safetensors_dirs.items():
+    for dir_path, files in dirs_by_type["safetensors"].items():
         if os.path.exists(os.path.join(dir_path, "config.json")):
             total_size = sum(size for _, size in files)
             model_info[dir_path] = ("safetensors", total_size, len(files), [name for name, _ in files])
