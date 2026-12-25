@@ -930,18 +930,25 @@ def save_lora_experts_to_adapter(model: nn.Module, output_dir: str) -> None:
         return
 
     adapter_file = os.path.join(output_dir, "adapter_model.safetensors")
-    if not os.path.exists(adapter_file):
-        adapter_file_bin = os.path.join(output_dir, "adapter_model.bin")
-        if os.path.exists(adapter_file_bin):
-            state_dict = torch.load(adapter_file_bin, map_location="cpu", weights_only=True)
-        else:
-            logger.warning(f"No existing adapter file found at {output_dir}, creating new one")
-            state_dict = {}
-    else:
+    adapter_file_bin = os.path.join(output_dir, "adapter_model.bin")
+    if os.path.exists(adapter_file):
         state_dict = {}
         with safe_open(adapter_file, framework="pt") as f:
             for key in f.keys():
                 state_dict[key] = f.get_tensor(key)
+        output_file = adapter_file
+        output_format = "safetensors"
+    elif os.path.exists(adapter_file_bin):
+        state_dict = torch.load(adapter_file_bin, map_location="cpu", weights_only=True)
+        if not isinstance(state_dict, dict):
+            raise ValueError(f"Expected an adapter state dict in {adapter_file_bin}")
+        output_file = adapter_file_bin
+        output_format = "bin"
+    else:
+        logger.warning(f"No existing adapter file found at {output_dir}, creating new one")
+        state_dict = {}
+        output_file = adapter_file
+        output_format = "safetensors"
 
     lora_expert_count = 0
     for wrapper in wrappers:
@@ -958,8 +965,24 @@ def save_lora_experts_to_adapter(model: nn.Module, output_dir: str) -> None:
 
         logger.debug(f"Added LoRA Experts for layer {layer_idx} ({len(wrapper.lora_experts.experts)} experts)")
 
-    output_file = os.path.join(output_dir, "adapter_model.safetensors")
-    save_file(state_dict, output_file, metadata={"format": "pt"})
+    if output_format == "safetensors":
+        save_file(state_dict, output_file, metadata={"format": "pt"})
+    else:
+        with tempfile.NamedTemporaryFile(
+            dir=output_dir,
+            prefix=".adapter_model.",
+            suffix=".bin.tmp",
+            delete=False,
+        ) as temporary:
+            temporary_path = temporary.name
+        try:
+            torch.save(state_dict, temporary_path)
+            os.replace(temporary_path, output_file)
+        finally:
+            try:
+                os.remove(temporary_path)
+            except FileNotFoundError:
+                pass
 
     logger.info(
         f"Saved LoRA Experts to {output_file}: "
@@ -1136,14 +1159,25 @@ def load_lora_experts_from_adapter(model: nn.Module, adapter_path: str) -> None:
     )
 
     layer_weights = {}
-    with safe_open(adapter_file, framework="pt") as f:
-        for key in f.keys():
-            match = lora_expert_pattern.match(key)
-            if match:
-                layer_idx = int(match.group(1))
-                expert_idx = int(match.group(2))
-                proj_name = match.group(3)
-                layer_weights.setdefault(layer_idx, {}).setdefault(expert_idx, {})[proj_name] = f.get_tensor(key)
+
+    def _iter_adapter_tensors(path: str):
+        if path.endswith(".bin"):
+            state_dict = torch.load(path, map_location="cpu", weights_only=True)
+            if not isinstance(state_dict, dict):
+                raise ValueError(f"Expected an adapter state dict in {path}")
+            yield from state_dict.items()
+            return
+        with safe_open(path, framework="pt") as f:
+            for key in f.keys():
+                yield key, f.get_tensor(key)
+
+    for key, tensor in _iter_adapter_tensors(adapter_file):
+        match = lora_expert_pattern.match(key)
+        if match:
+            layer_idx = int(match.group(1))
+            expert_idx = int(match.group(2))
+            proj_name = match.group(3)
+            layer_weights.setdefault(layer_idx, {}).setdefault(expert_idx, {})[proj_name] = tensor
 
     loaded_count = 0
     for layer_idx, experts_dict in layer_weights.items():
