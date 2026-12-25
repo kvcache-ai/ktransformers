@@ -682,9 +682,9 @@ class CMakeBuild(build_ext):
                 cmake_args.append(f"-DCMAKE_CUDA_HOST_COMPILER={hostcxx}")
                 print(f"-- Using CUDA host compiler from CUDAHOSTCXX: {hostcxx}")
             # Set CUDA architectures. The default targets Ampere/Ada/Hopper, but
-            # nvcc rejects architectures it does not know about (CUDA < 11.8 has no
-            # sm_89, CUDA < 12.0 has no sm_90), which makes the build fail outright
-            # on older toolkits. So when the user has not pinned CPUINFER_CUDA_ARCHS,
+            # nvcc rejects architectures it does not know about (CUDA < 11.8 has
+            # neither sm_89 nor sm_90), which makes the build fail outright on
+            # older toolkits. So when the user has not pinned CPUINFER_CUDA_ARCHS,
             # derive a default that the detected nvcc actually supports.
             def _default_cuda_archs(nvcc: str | None) -> str:
                 full = "80;86;89;90"
@@ -711,9 +711,7 @@ class CMakeBuild(build_ext):
                 if ver >= (11, 1):
                     archs.append("86")
                 if ver >= (11, 8):
-                    archs.append("89")
-                if ver >= (12, 0):
-                    archs.append("90")
+                    archs += ["89", "90"]
                 selected = ";".join(archs) if archs else full
                 if selected != full:
                     print(
