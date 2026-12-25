@@ -19,6 +19,7 @@ from kt_kernel.cli.utils.console import (
     print_info,
     print_step,
     print_success,
+    print_warning,
 )
 
 
@@ -63,25 +64,22 @@ def bench(
     console.print()
     print_step(t("bench_starting"))
     print_info(t("bench_type", type=type.value))
+    if output:
+        print_warning("--output is not supported yet, no results file will be written.")
     console.print()
 
     if type == BenchType.ALL:
-        _run_all_benchmarks(model, output, iterations)
+        succeeded = _run_all_benchmarks(model, output, iterations)
     elif type == BenchType.INFERENCE:
-        _run_inference_benchmark(model, output, iterations)
-    elif type == BenchType.MLA:
-        _run_component_benchmark("mla", output, iterations)
-    elif type == BenchType.MOE:
-        _run_component_benchmark("moe", output, iterations)
-    elif type == BenchType.LINEAR:
-        _run_component_benchmark("linear", output, iterations)
-    elif type == BenchType.ATTENTION:
-        _run_component_benchmark("attention", output, iterations)
+        succeeded = _run_inference_benchmark(model, output, iterations)
+    else:
+        succeeded = _run_component_benchmark(type.value, output, iterations)
+
+    if not succeeded:
+        raise typer.Exit(1)
 
     console.print()
     print_success(t("bench_complete"))
-    if output:
-        console.print(f"  Results saved to: {output}")
     console.print()
 
 
@@ -216,17 +214,21 @@ def _find_kt_kernel_path() -> Optional[Path]:
     return None
 
 
-def _run_all_benchmarks(model: Optional[str], output: Optional[Path], iterations: int) -> None:
-    """Run all benchmarks."""
+def _run_all_benchmarks(model: Optional[str], output: Optional[Path], iterations: int) -> bool:
+    """Run all benchmarks and return whether every one succeeded."""
     components = ["moe", "mla", "linear", "attention"]
+    succeeded = True
 
     for component in components:
         console.print(f"\n[bold]Running {component} benchmark...[/bold]")
-        _run_component_benchmark(component, None, iterations)
+        if not _run_component_benchmark(component, None, iterations):
+            succeeded = False
+
+    return succeeded
 
 
-def _run_inference_benchmark(model: Optional[str], output: Optional[Path], iterations: int) -> None:
-    """Run inference benchmark."""
+def _run_inference_benchmark(model: Optional[str], output: Optional[Path], iterations: int) -> bool:
+    """Run inference benchmark and return whether it succeeded."""
     if model is None:
         print_error("Model required for inference benchmark. Use --model flag.")
         raise typer.Exit(1)
@@ -238,15 +240,16 @@ def _run_inference_benchmark(model: Optional[str], output: Optional[Path], itera
 
     # TODO: Implement actual inference benchmarking
     print_error("Inference benchmarking not yet implemented.")
+    return False
 
 
-def _run_component_benchmark(component: str, output: Optional[Path], iterations: int) -> None:
-    """Run a component benchmark."""
+def _run_component_benchmark(component: str, output: Optional[Path], iterations: int) -> bool:
+    """Run a component benchmark and return whether it succeeded."""
     kt_kernel_path = _find_kt_kernel_path()
 
     if kt_kernel_path is None:
         print_error("kt-kernel not found.")
-        return
+        return False
 
     bench_dir = kt_kernel_path / "bench"
     script_map = {
@@ -259,16 +262,23 @@ def _run_component_benchmark(component: str, output: Optional[Path], iterations:
     script_name = script_map.get(component)
     if script_name is None:
         print_error(f"Unknown component: {component}")
-        return
+        return False
 
     script_path = bench_dir / script_name
     if not script_path.exists():
         print_error(f"Script not found: {script_path}")
-        return
+        return False
 
     cmd = [sys.executable, str(script_path), "--iterations", str(iterations)]
 
     try:
-        subprocess.run(cmd)
+        process = subprocess.run(cmd)
     except Exception as e:
         print_error(f"Benchmark failed: {e}")
+        return False
+
+    if process.returncode != 0:
+        print_error(f"Benchmark failed with exit code {process.returncode}")
+        return False
+
+    return True
