@@ -695,8 +695,8 @@ def list_models(
                             failed_model = next((m for m in gpu_models if m.name == model_name), None)
                             if failed_model:
                                 moe_failed_models.append((failed_model, error))
-                                # Update model registry: mark as non-MoE
-                                registry.update_model(model_name, {"is_moe": False})
+                                # Leave cached MoE state unchanged so later runs can retry
+                                # transient analysis failures instead of treating them as non-MoE.
                         else:
                             moe_results[model_name] = result
                             # Update model registry with MoE info
