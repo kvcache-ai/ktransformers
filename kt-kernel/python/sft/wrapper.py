@@ -1267,9 +1267,12 @@ def _build_kt_plugin_from_args(model_args: Any, finetuning_args: Any | None = No
         kt_max_cache_depth=getattr(model_args, "kt_max_cache_depth", None),
         kt_num_gpu_experts=getattr(model_args, "kt_num_gpu_experts", None),
         kt_weight_path=getattr(model_args, "kt_weight_path", None),
+        kt_non_expert_weight_path=getattr(model_args, "kt_non_expert_weight_path", None),
         kt_expert_weight_format=getattr(model_args, "kt_expert_weight_format", None),
         kt_weight_lifecycle=getattr(model_args, "kt_weight_lifecycle", None),
         kt_expert_checkpoint_path=getattr(model_args, "kt_expert_checkpoint_path", None),
+        kt_skip_expert_loading=getattr(model_args, "kt_skip_expert_loading", None),
+        kt_share_backward_bb=getattr(model_args, "kt_share_backward_bb", None),
         kt_force_fused_expert_lora=getattr(model_args, "kt_force_fused_expert_lora", None),
         kt_use_lora_experts=getattr(model_args, "kt_use_lora_experts", None),
         kt_lora_expert_num=getattr(model_args, "kt_lora_expert_num", None),
@@ -1280,6 +1283,8 @@ def _build_kt_plugin_from_args(model_args: Any, finetuning_args: Any | None = No
         kt_model_max_length=getattr(model_args, "model_max_length", None),
         kt_train_mode=kt_train_mode,
         kt_activation_policy=getattr(model_args, "activation_policy", None),
+        kt_full_weight_storage=getattr(model_args, "kt_full_weight_storage", None),
+        kt_shared_experts_on_cpu=bool(getattr(model_args, "kt_shared_experts_on_cpu", False)),
     )
     return KTransformersPlugin(enabled=True, kt_config=kt_config)
 
