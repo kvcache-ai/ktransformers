@@ -342,6 +342,44 @@ struct GeneralMOEConfig {
 
   int max_possible_qlen() { return std::max(max_len, group_max_len); }
 
+  static bool is_supported_llamafile_type(int type) {
+    switch (type) {
+      case GGML_TYPE_F32:
+      case GGML_TYPE_F16:
+      case GGML_TYPE_Q4_0:
+      case GGML_TYPE_Q4_1:
+      case GGML_TYPE_Q5_0:
+      case GGML_TYPE_Q5_1:
+      case GGML_TYPE_Q8_0:
+      case GGML_TYPE_Q8_1:
+      case GGML_TYPE_Q2_K:
+      case GGML_TYPE_Q3_K:
+      case GGML_TYPE_Q4_K:
+      case GGML_TYPE_Q5_K:
+      case GGML_TYPE_Q6_K:
+      case GGML_TYPE_Q8_K:
+      case GGML_TYPE_IQ2_XXS:
+      case GGML_TYPE_IQ2_XS:
+      case GGML_TYPE_IQ3_XXS:
+      case GGML_TYPE_IQ1_S:
+      case GGML_TYPE_IQ4_NL:
+      case GGML_TYPE_IQ3_S:
+      case GGML_TYPE_IQ2_S:
+      case GGML_TYPE_IQ4_XS:
+      case GGML_TYPE_I8:
+      case GGML_TYPE_I16:
+      case GGML_TYPE_I32:
+      case GGML_TYPE_I64:
+      case GGML_TYPE_F64:
+      case GGML_TYPE_IQ1_M:
+      case GGML_TYPE_BF16:
+      case 39:  // GGML_TYPE_MXFP4, added by kt-kernel's llama.cpp patch
+        return true;
+      default:
+        return false;
+    }
+  }
+
   void require_llamafile_types() const {
     const struct {
       const char* name;
@@ -349,9 +387,9 @@ struct GeneralMOEConfig {
     } fields[] = {
         {"gate_type", gate_type}, {"up_type", up_type}, {"down_type", down_type}, {"hidden_type", hidden_type}};
     for (const auto& field : fields) {
-      if (field.value < 0 || field.value >= GGML_TYPE_COUNT) {
+      if (field.value < 0 || field.value >= GGML_TYPE_COUNT || !is_supported_llamafile_type(field.value)) {
         throw std::invalid_argument(std::string("GeneralMOEConfig::") + field.name +
-                                    " must be set to a valid ggml_type before constructing LLAMA_MOE_TP");
+                                    " must be set to a supported ggml_type before constructing LLAMA_MOE_TP");
       }
     }
   }
