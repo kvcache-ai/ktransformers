@@ -1165,11 +1165,14 @@ def load_lora_experts_from_adapter(model: nn.Module, adapter_path: str) -> None:
             state_dict = torch.load(path, map_location="cpu", weights_only=True)
             if not isinstance(state_dict, dict):
                 raise ValueError(f"Expected an adapter state dict in {path}")
-            yield from state_dict.items()
+            for key, tensor in state_dict.items():
+                if lora_expert_pattern.match(key):
+                    yield key, tensor
             return
         with safe_open(path, framework="pt") as f:
             for key in f.keys():
-                yield key, f.get_tensor(key)
+                if lora_expert_pattern.match(key):
+                    yield key, f.get_tensor(key)
 
     for key, tensor in _iter_adapter_tensors(adapter_file):
         match = lora_expert_pattern.match(key)

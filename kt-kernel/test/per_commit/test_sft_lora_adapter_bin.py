@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import torch
 import torch.nn as nn
+import safetensors
 from safetensors.torch import load_file, save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -141,6 +142,48 @@ def test_load_lora_experts_prefers_safetensors_adapter(tmp_path):
     load_lora_experts_from_adapter(model, str(tmp_path))
 
     _assert_expert_weights(wrapper, 4.0, 5.0, 6.0)
+
+
+def test_load_lora_experts_fetches_only_matching_safetensors_tensors(tmp_path, monkeypatch):
+    model, wrapper = _model_and_wrapper()
+    tensors = {
+        ATTENTION_KEY: torch.full((2, HIDDEN), 7.0),
+        "base_model.model.model.layers.0.self_attn.v_proj.lora_B.weight": torch.full((HIDDEN, 2), 8.0),
+        f"{PREFIX}.le_gate.weight": torch.full((INTERMEDIATE, HIDDEN), 1.0),
+        f"{PREFIX}.le_up.weight": torch.full((INTERMEDIATE, HIDDEN), 2.0),
+        f"{PREFIX}.le_down.weight": torch.full((HIDDEN, INTERMEDIATE), 3.0),
+    }
+    save_file(tensors, str(tmp_path / "adapter_model.safetensors"))
+    accessed = []
+
+    class _FakeSafeOpen:
+        def __init__(self, path, framework="pt"):
+            assert path == str(tmp_path / "adapter_model.safetensors")
+            assert framework == "pt"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def keys(self):
+            return list(tensors)
+
+        def get_tensor(self, key):
+            accessed.append(key)
+            return tensors[key]
+
+    monkeypatch.setattr(safetensors, "safe_open", lambda path, framework="pt": _FakeSafeOpen(path, framework))
+
+    load_lora_experts_from_adapter(model, str(tmp_path))
+
+    assert sorted(accessed) == [
+        f"{PREFIX}.le_down.weight",
+        f"{PREFIX}.le_gate.weight",
+        f"{PREFIX}.le_up.weight",
+    ]
+    _assert_expert_weights(wrapper, 1.0, 2.0, 3.0)
 
 
 def test_save_lora_experts_preserves_bin_adapter_format(tmp_path):
