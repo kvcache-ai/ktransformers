@@ -684,7 +684,7 @@ class OnlineQuantConverter(ConverterBase):
             binary_data = f.read()
 
         # Determine dtype based on file name
-        if "scale" in file_path:
+        if "scale" in os.path.basename(file_path):
             # Scale tensors are typically float32
             np_array = np.frombuffer(binary_data, dtype=np.float32)
         else:

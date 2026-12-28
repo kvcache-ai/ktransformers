@@ -63,7 +63,7 @@ def load_binary_tensor(file_path: str) -> torch.Tensor:
     with open(file_path, "rb") as f:
         binary_data = f.read()
 
-    if "scale" in file_path:
+    if "scale" in os.path.basename(file_path):
         np_array = np.frombuffer(binary_data, dtype=np.float32)
     else:
         np_array = np.frombuffer(binary_data, dtype=np.int8)
