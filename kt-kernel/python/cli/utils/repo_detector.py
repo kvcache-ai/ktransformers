@@ -59,62 +59,89 @@ def extract_repo_from_frontmatter(frontmatter: Dict) -> Optional[Tuple[str, str]
     if not frontmatter:
         return None
 
-    # Priority 1: Extract from license_link (most reliable)
+    # `base_model` names the checkpoint this model was derived from, not the
+    # repository that owns the local weights. Treating it as the local model's
+    # repo makes verify repair replace fine-tuned weights with the base model.
+    base_model_repos = _collect_base_model_repos(frontmatter)
+
+    # Priority 1: Extract from license_link when it does not point at the base model
+    # (fine-tuned model cards often reuse the base model's license link).
     license_link = frontmatter.get("license_link")
     if license_link and isinstance(license_link, str):
         result = _extract_repo_from_url(license_link)
-        if result:
+        if result and result[0].lower() not in base_model_repos:
             return result
 
-    # Priority 2: Try to find repo_id from other fields
-    repo_id = None
+    # Priority 2: Try to find repo_id from other fields, skipping base_model
+    # references and display names that are not namespace/model-name pairs.
+    candidates = []
 
-    # Check base_model field
-    base_model = frontmatter.get("base_model")
-    if base_model:
-        if isinstance(base_model, list) and len(base_model) > 0:
-            # base_model is a list, take first item
-            repo_id = base_model[0]
-        elif isinstance(base_model, str):
-            repo_id = base_model
+    model_index = frontmatter.get("model-index")
+    if isinstance(model_index, list) and len(model_index) > 0:
+        first_model = model_index[0]
+        if isinstance(first_model, dict):
+            candidates.append(first_model.get("name"))
 
-    # Check model-index field
-    if not repo_id:
-        model_index = frontmatter.get("model-index")
-        if isinstance(model_index, list) and len(model_index) > 0:
-            first_model = model_index[0]
-            if isinstance(first_model, dict):
-                repo_id = first_model.get("name")
+    candidates.append(frontmatter.get("model_name"))
 
-    # Check model_name field
-    if not repo_id:
-        repo_id = frontmatter.get("model_name")
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        repo_id = candidate.strip()
+        if "/" not in repo_id:
+            continue
+        parts = repo_id.split("/")
+        if len(parts) != 2:
+            continue
+        if repo_id.lower() in base_model_repos:
+            continue
 
-    if not repo_id or not isinstance(repo_id, str):
-        return None
+        # Determine repo type
+        repo_type = "huggingface"  # Default
 
-    # Validate format: should be "namespace/model-name"
-    if "/" not in repo_id:
-        return None
-
-    parts = repo_id.split("/")
-    if len(parts) != 2:
-        return None
-
-    # Determine repo type
-    repo_type = "huggingface"  # Default
-
-    # Look for ModelScope indicators
-    if "modelscope" in repo_id.lower():
-        repo_type = "modelscope"
-
-    # Check tags
-    tags = frontmatter.get("tags", [])
-    if isinstance(tags, list):
-        if "modelscope" in [str(t).lower() for t in tags]:
+        # Look for ModelScope indicators
+        if "modelscope" in repo_id.lower():
             repo_type = "modelscope"
 
-    return (repo_id, repo_type)
+        # Check tags
+        tags = frontmatter.get("tags", [])
+        if isinstance(tags, list):
+            if "modelscope" in [str(t).lower() for t in tags]:
+                repo_type = "modelscope"
+
+        return (repo_id, repo_type)
+
+    return None
+
+
+def _collect_base_model_repos(frontmatter: Dict) -> set[str]:
+    """Return normalized repo ids referenced by the ``base_model`` field."""
+    base_models = frontmatter.get("base_model")
+    if isinstance(base_models, str):
+        base_models = [base_models]
+    elif not isinstance(base_models, list):
+        return set()
+
+    repos = set()
+    for value in base_models:
+        if not isinstance(value, str):
+            continue
+        value = value.strip()
+        parsed = _extract_repo_from_url(value) if "://" in value else None
+        repo_id = parsed[0] if parsed else value
+        if "/" in repo_id:
+            repos.add(repo_id.lower())
+    return repos
+
+
+def is_base_model_reference(model_path: str, repo_id: str) -> bool:
+    """Return True when ``repo_id`` is listed as ``base_model`` in the local README."""
+    if not repo_id:
+        return False
+    frontmatter = parse_readme_frontmatter(Path(model_path) / "README.md")
+    if not frontmatter:
+        return False
+    return repo_id.strip().lower() in _collect_base_model_repos(frontmatter)
 
 
 def _extract_repo_from_url(url: str) -> Optional[Tuple[str, str]]:
