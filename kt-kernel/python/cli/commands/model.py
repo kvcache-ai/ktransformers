@@ -2117,12 +2117,21 @@ def verify_model(
 
         # Filter: only safetensors models with repo_id
         verifiable_models = [m for m in all_models if m.repo_id and m.format == "safetensors"]
+        amx_model_names = {m.name for m in verifiable_models if is_amx_weights(m.path)[0]}
+        if amx_model_names:
+            verifiable_models = [m for m in verifiable_models if m.name not in amx_model_names]
+            print_warning(
+                "Skipping AMX-quantized models: their weights are generated locally and cannot be verified "
+                "against the source repository."
+            )
+            console.print()
 
         if not verifiable_models:
-            print_warning(t("model_verify_all_no_repos"))
-            console.print()
-            console.print(f"  {t('model_verify_all_config_hint')}")
-            console.print()
+            if not amx_model_names:
+                print_warning(t("model_verify_all_no_repos"))
+                console.print()
+                console.print(f"  {t('model_verify_all_config_hint')}")
+                console.print()
             return None
 
         # Analyze MoE models
@@ -2256,6 +2265,19 @@ def verify_model(
 
         # Check model prerequisites
         console.print()
+
+        if is_amx_weights(selected_model.path)[0]:
+            print_warning(
+                f"'{selected_model.name}' contains AMX-quantized weights. "
+                "Skipping verification against the source repository."
+            )
+            console.print()
+            console.print(
+                "  AMX weights are generated from the source model; comparing them with the original shards "
+                "would fail, and repair would overwrite the quantized weights."
+            )
+            console.print()
+            continue
 
         if not selected_model.repo_id:
             print_warning(t("model_verify_no_repo", name=selected_model.name))

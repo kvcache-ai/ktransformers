@@ -664,9 +664,16 @@ def pre_operation_verification(user_model, user_registry, operation_name: str = 
     from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
     from kt_kernel.cli.i18n import get_lang
     from kt_kernel.cli.utils.console import console, print_info, print_warning, print_error, print_success, print_step
+    from kt_kernel.cli.commands.model import is_amx_weights
     import typer
 
     lang = get_lang()
+
+    if is_amx_weights(user_model.path)[0]:
+        console.print()
+        print_info("Skipping repository integrity verification for AMX-quantized weights.")
+        console.print()
+        return
 
     # Check if already verified
     if user_model.sha256_status == "passed":
