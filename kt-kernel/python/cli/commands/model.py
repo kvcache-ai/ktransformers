@@ -510,30 +510,14 @@ def list_models(
         console.print()
         return
 
-    # Check for models with non-existent paths and remove them automatically
-    models_to_remove = []
-    for model in models:
-        if not model.path_exists():
-            models_to_remove.append(model)
-
-    if models_to_remove:
-        console.print(f"[yellow]Found {len(models_to_remove)} model(s) with non-existent paths:[/yellow]")
-        for model in models_to_remove:
+    # Keep registrations for temporarily unavailable paths; removing them is an explicit action.
+    missing_models = [model for model in models if not model.path_exists()]
+    if missing_models:
+        print_warning(t("model_missing_paths_found", count=len(missing_models)))
+        for model in missing_models:
             console.print(f"  [dim]✗ {model.name}: {model.path}[/dim]")
-            registry.remove_model(model.name)
-        console.print(f"[green]✓ Automatically removed {len(models_to_remove)} model(s) with missing paths[/green]")
+        console.print(f"[dim]{t('model_missing_paths_kept')}[/dim]")
         console.print()
-
-        # Refresh the models list
-        models = registry.list_models()
-
-        if not models:
-            console.print(f"[dim]No models remaining after cleanup.[/dim]")
-            console.print()
-            console.print(f"  {t('model_scan_hint')} [cyan]kt model scan[/cyan]")
-            console.print(f"  {t('model_add_hint')} [cyan]kt model add <path>[/cyan]")
-            console.print()
-            return
 
     if verbose:
         # Verbose mode: detailed cards
@@ -591,12 +575,14 @@ def list_models(
         from rich.align import Align
         from pathlib import Path
 
-        # Categorize models
+        # Categorize models whose paths are currently available
         gguf_models = []
         amx_models = []
         gpu_models = []
 
         for model in models:
+            if not model.path_exists():
+                continue
             if model.format == "gguf":
                 gguf_models.append(model)
             elif model.format == "safetensors" and model.path_exists():
@@ -990,15 +976,16 @@ def list_models(
             console.print()
 
         # Summary
-        total_count = len(gguf_models) + len(amx_models) + len(gpu_models)
+        total_count = len(gguf_models) + len(amx_models) + len(gpu_models) + len(missing_models)
+        missing_summary = f" | Missing: {len(missing_models)}" if missing_models else ""
         failed_count = len(moe_failed_models)
         if failed_count > 0:
             console.print(
-                f"[dim]Total: {total_count} model(s) | GGUF: {len(gguf_models)} | AMX: {len(amx_models)} | GPU: {len(gpu_models)} | [red]Failed: {failed_count}[/red][/dim]\n"
+                f"[dim]Total: {total_count} model(s) | GGUF: {len(gguf_models)} | AMX: {len(amx_models)} | GPU: {len(gpu_models)}{missing_summary} | [red]Failed: {failed_count}[/red][/dim]\n"
             )
         else:
             console.print(
-                f"[dim]Total: {total_count} model(s) | GGUF: {len(gguf_models)} | AMX: {len(amx_models)} | GPU: {len(gpu_models)}[/dim]\n"
+                f"[dim]Total: {total_count} model(s) | GGUF: {len(gguf_models)} | AMX: {len(amx_models)} | GPU: {len(gpu_models)}{missing_summary}[/dim]\n"
             )
 
         # Show usage hints (only in non-verbose mode)
