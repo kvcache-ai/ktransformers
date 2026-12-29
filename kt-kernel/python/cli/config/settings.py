@@ -81,14 +81,16 @@ class Settings:
 
     def _ensure_dirs(self) -> None:
         """Ensure configuration directories exist."""
-        self.config_dir.mkdir(parents=True, exist_ok=True)
-
-        # Ensure all model paths exist
-        model_paths = self.get_model_paths()
-        for path in model_paths:
-            path.mkdir(parents=True, exist_ok=True)
-
-        Path(self.get("paths.cache", DEFAULT_CACHE_DIR)).mkdir(parents=True, exist_ok=True)
+        directory_paths = [
+            self.config_dir,
+            *self.get_model_paths(),
+            Path(self.get("paths.cache", DEFAULT_CACHE_DIR)),
+        ]
+        for path in directory_paths:
+            try:
+                path.mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                print(f"Warning: Failed to create directory {path}: {e}")
 
     def _load(self) -> None:
         """Load configuration from file."""
