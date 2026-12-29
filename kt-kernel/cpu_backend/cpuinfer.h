@@ -65,8 +65,8 @@ class CPUInfer {
 
   ~CPUInfer() {
     printf("CPUInfer[0x%lx]: Goodbye\n", (intptr_t)this);
-    delete backend_;
     delete task_queue_;
+    delete backend_;
   }
 
   CPUInfer(const CPUInfer&) = delete;
