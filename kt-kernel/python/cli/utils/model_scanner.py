@@ -237,7 +237,8 @@ def format_size(size_bytes: int) -> str:
         Formatted string (e.g., "42.3 GB")
     """
     for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if size_bytes < 1024.0:
+        # Compare the rounded value, so a size just under 1 TB reads 1.0 TB, not 1024.0 GB
+        if round(size_bytes, 1) < 1024.0:
             return f"{size_bytes:.1f} {unit}"
         size_bytes /= 1024.0
     return f"{size_bytes:.1f} PB"

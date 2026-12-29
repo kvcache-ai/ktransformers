@@ -857,7 +857,8 @@ def _get_potential_model_paths(mount_point: str) -> list[str]:
 
 def format_size_gb(size_gb: float) -> str:
     """Format size in GB to human readable string."""
-    if size_gb >= 1000:
+    # Compare the rounded value, so 999.96 GB reads 1.0TB, not 1000.0GB
+    if round(size_gb, 1) >= 1000:
         return f"{size_gb / 1000:.1f}TB"
     return f"{size_gb:.1f}GB"
 
