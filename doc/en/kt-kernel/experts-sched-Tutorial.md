@@ -126,6 +126,19 @@ python -m sglang.launch_server \
     --kt-gpu-prefill-token-threshold 512
 ```
 
+**How the dynamic update chooses experts:**
+
+A prefill batch with at least `--kt-gpu-prefill-token-threshold` tokens runs each MoE layer
+entirely on the GPU. With `--kt-enable-dynamic-expert-update`, the layer then keeps on the
+GPU the experts that this batch routed the most tokens to (`--kt-num-gpu-experts` per
+layer), and decode and shorter prefills use that set until the next such batch.
+
+- Only the latest qualifying batch is counted; earlier batches are not remembered.
+- Ties, including experts the batch did not route to at all, keep the experts that are
+  already on the GPU, then prefer lower expert IDs. So when a batch routes to fewer
+  distinct experts than the layer has GPU slots, the remaining slots keep their current
+  experts instead of being refilled with the lowest unused expert IDs.
+
 ### Key Parameters
 
 | Parameter | Description |
@@ -134,8 +147,8 @@ python -m sglang.launch_server \
 | `--kt-gpu-experts-ratio` | Ratio of total experts to place on GPU (0.0-1.0). If set, overrides `--kt-num-gpu-experts`. Example: 0.1 means 10% of all experts across all layers will be on GPU. |
 | `--kt-expert-placement-strategy` | Expert placement strategy: `frequency`, `uniform`, `front-loading`, or `random`. Default: `uniform`. |
 | `--init-expert-location` | Path to activation statistics file (`.pt`) for `frequency` strategy. |
-| `--kt-enable-dynamic-expert-update` | Enable dynamic expert update during inference. |
-| `--kt-gpu-prefill-token-threshold` | Token threshold for triggering dynamic expert redistribution during prefill. |
+| `--kt-enable-dynamic-expert-update` | Enable dynamic expert update during inference: after each prefill batch that runs fully on the GPU, keep the experts that batch used most on the GPU (see "How the dynamic update chooses experts" above). |
+| `--kt-gpu-prefill-token-threshold` | Prefill batches with at least this many tokens run each MoE layer fully on the GPU; with dynamic update enabled, each such batch also triggers the redistribution. |
 | `--record-kt-gpu-expert-distribution` | Enable recording of GPU expert distribution for analysis. |
 | `--expert-distribution-recorder-mode` | Recording mode: `stat` (default), `stat_approx`, `per_pass`, or `per_token`. |
 
