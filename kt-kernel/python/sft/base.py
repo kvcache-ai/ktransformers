@@ -21,12 +21,17 @@ import torch
 from typing import Any, Optional, Tuple
 from abc import ABC, abstractmethod
 
-from ..experts_base import KExpertsCPUBuffer, _MoEBase
+from ..experts_base import (
+    KExpertsCPUBuffer,
+    _MoEBase,
+    _fallback_stream_scope,
+    _sync_path_capture_graph,
+    _xpu_native_bridge_available,
+)
 from .config import normalize_full_weight_storage, validate_packed_full_weight_storage
 from .expert_runtime import synchronize_device
 from .shm_hub import get_shm_hub, shm_hub_enabled
 from .backend import is_arm_sft_build, is_fp8_sft_method, is_int8_sft_method, is_rawint4_sft_method, is_mxfp4_sft_method
-
 
 _ARM_SFT = is_arm_sft_build()
 
@@ -1005,6 +1010,15 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
 
         return self._return_output(buffer, qlen, output_device)
 
+    def __del__(self):
+        # A forward submitted and not synced yet, such as the inference fallback's
+        # (submit_forward_inference() on xpu), is still running on tensors this wrapper
+        # keeps alive: the pending buffer, which a larger batch may have replaced as the
+        # shared one, and the LoRA and base weights its config points to. Wait for it
+        # before they are freed. The native task holds only the MoE itself.
+        if getattr(self, "_pending_buffer", None) is not None:
+            self.cpu_infer.sync()
+
     # ========== Inference-only async forward ==========
 
     def submit_forward_inference(
@@ -1023,15 +1037,37 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         GPU output buffer. It deliberately avoids the training-oriented
         torch.cuda.synchronize() in _copy_inputs_to_buffer().
         """
-        if not hasattr(self.cpu_infer, "submit_with_cuda_stream"):
-            self.submit_forward(hidden_states, expert_ids, weights, save_for_backward=False)
+        # Checked before either path is chosen: the synchronous path goes through submit_forward(),
+        # which would replace the pending batch, so the first sync would return the second batch.
+        if getattr(self, "_pending_inference_fallback", False) or hasattr(self, "_pending_inference_buffer"):
+            raise RuntimeError("An inference forward is already pending; call sync_forward_inference() first.")
+
+        # The stream path below is written against torch.cuda streams and events (ExternalStream,
+        # Event, record_stream), which torch.xpu does not provide; xpu takes the synchronous path.
+        # So does every input when the extension was built for XPU: its stream methods take a
+        # sycl::queue*, and a cudaStream_t handed to them would be dereferenced as one.
+        if (
+            not hasattr(self.cpu_infer, "submit_with_cuda_stream")
+            or hidden_states.device.type == "xpu"
+            or _xpu_native_bridge_available()
+        ):
+            # The copies run on the caller's stream (see experts_base._fallback_stream_scope).
+            with _fallback_stream_scope(hidden_states.device, cuda_stream, "submit_forward_inference"):
+                # Asked of the caller's stream, the one that may be recording; before anything is staged.
+                graph = _sync_path_capture_graph(hidden_states.device)
+                if graph is not None:
+                    raise RuntimeError(
+                        f"kt-kernel: the SFT inference forward cannot be recorded into {graph}. For xpu inputs, and "
+                        "for every input of an XPU-built extension, submit_forward_inference() copies the inputs "
+                        "and waits for the device from the host at capture time, before the recorded work has run, "
+                        "and graph replays would not run the CPU forward again. Run this layer outside graph capture."
+                    )
+                self.submit_forward(hidden_states, expert_ids, weights, save_for_backward=False)
             self._pending_inference_fallback = True
             self._pending_inference_fallback_device = hidden_states.device
             return
 
         self._validate_forward_inputs(hidden_states, expert_ids, weights)
-        if hasattr(self, "_pending_inference_buffer"):
-            raise RuntimeError("An inference forward is already pending; call sync_forward_inference() first.")
         if not torch.cuda.is_current_stream_capturing():
             self._inference_inflight = [
                 (event, buffer) for event, buffer in self._inference_inflight if not event.query()
@@ -1091,10 +1127,17 @@ class BaseSFTMoEWrapper(_MoEBase, ABC):
         staging work ordered through CPUInfer's stream synchronization.
         """
         if getattr(self, "_pending_inference_fallback", False):
-            self._pending_inference_fallback = False
             output_device = getattr(self, "_pending_inference_fallback_device", None)
+            # Validated before the pending state is consumed, so a rejected stream can be retried.
+            scope = _fallback_stream_scope(
+                output_device if output_device is not None else torch.device("cpu"),
+                cuda_stream,
+                "sync_forward_inference",
+            )
+            self._pending_inference_fallback = False
             self._pending_inference_fallback_device = None
-            return self.sync_forward(output_device=output_device)
+            with scope:
+                return self.sync_forward(output_device=output_device)
 
         if not hasattr(self, "_pending_inference_output_cpu"):
             raise RuntimeError("No pending inference forward. Call submit_forward_inference() first.")

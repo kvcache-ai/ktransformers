@@ -77,6 +77,8 @@ Optional variables (with defaults):
   CPUINFER_ENABLE_AVX512_VBMI=ON/OFF    Override VBMI detection (auto if unset)
   CPUINFER_ENABLE_CPPTRACE=ON/OFF       Enable native crash tracing (default OFF)
   CPUINFER_PIP_NO_DEPS=0/1              Install the built wheel without changing the image's Python stack
+  CPUINFER_USE_XPU=0/1                  Intel XPU (torch.xpu) SYCL/Level Zero stream bridge (auto-detected if unset)
+  CPUINFER_SYCL_ROOT=/path              oneAPI compiler root with include/sycl/sycl.hpp (if setvars.sh is not sourced)
 
 Software Fallback Support:
   ✓ If VNNI not available: Uses AVX512BW fallback (2-3x slower but works)
@@ -178,6 +180,136 @@ detect_cann_root() {
   echo ""
 }
 
+# Detect an Intel XPU in the active Python env: returns 0 iff torch.xpu.is_available() is true.
+# Missing torch, a CPU-only torch, no device, or a hung probe all count as "not detected".
+detect_torch_xpu() {
+  local probe="import sys, torch; sys.exit(0 if getattr(torch, 'xpu', None) and torch.xpu.is_available() else 1)"
+  if command -v timeout &> /dev/null; then
+    timeout 120 python3 -c "$probe" > /dev/null 2>&1
+  else
+    python3 -c "$probe" > /dev/null 2>&1
+  fi
+}
+
+# Prints 1, 0 or nothing for the variable named $1, reading it the way setup.py's _env_get_bool()
+# does (surrounding whitespace ignored, case-insensitive); nothing means unset or unrecognised.
+env_bool() {
+  local value
+  eval "value=\${$1:-}"
+  value="$(printf '%s' "$value" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+  case "$value" in
+    1|on|true|yes|y|enable|enabled) echo 1 ;;
+    0|off|false|no|n|disable|disabled) echo 0 ;;
+  esac
+}
+
+# What CMAKE_ARGS sets the CMake option $1 to: 1, 0, or nothing if it does not set it. Same rule as
+# setup.py's _cmake_args_bool(): -D<option>[:TYPE]=<value> or -D <option>=<value>, the last one wins,
+# falsy as CMake's if() sees it.
+cmake_args_bool() {
+  local option="$1" value="" prev="" token name raw
+  local -a tokens=()
+  # -d '': the whole value, newlines included (they separate arguments, as in setup.py's split()).
+  read -r -d '' -a tokens <<< "${CMAKE_ARGS:-}" || true
+  for token in ${tokens[@]+"${tokens[@]}"}; do
+    if [ "$prev" = "-D" ]; then token="-D$token"; fi
+    prev="$token"
+    case "$token" in -D?*=*) ;; *) continue ;; esac
+    name="${token#-D}"; raw="${name#*=}"; name="${name%%=*}"; name="${name%%:*}"
+    [ "$name" = "$option" ] || continue
+    raw="$(printf '%s' "$raw" | tr '[:lower:]' '[:upper:]')"
+    case "$raw" in
+      ""|0|OFF|NO|FALSE|N|IGNORE|NOTFOUND|*-NOTFOUND) value=0 ;;
+      *) value=1 ;;
+    esac
+  done
+  if [ -n "$value" ]; then echo "$value"; fi
+}
+
+# A backend switch in CMAKE_ARGS is an explicit choice too, and the one CMake ends up with (CMAKE_ARGS come
+# last on its command line). Export it as the CPUINFER_USE_* variable before any auto-detection below, as
+# setup.py does, so that detection cannot enable a second backend next to it.
+adopt_cmake_args_backends() {
+  local pair option name chosen
+  for pair in CUDA:CPUINFER_USE_CUDA SYCL:CPUINFER_USE_SYCL ROCM:CPUINFER_USE_ROCM MUSA:CPUINFER_USE_MUSA \
+              MACA:CPUINFER_USE_MACA ASCEND_NPU:CPUINFER_USE_ASCEND_NPU XPU:CPUINFER_USE_XPU; do
+    option="KTRANSFORMERS_USE_${pair%%:*}"
+    name="${pair#*:}"
+    chosen="$(cmake_args_bool "$option")"
+    if [ -n "$chosen" ] && [ "$(env_bool "$name")" != "$chosen" ]; then
+      echo "ℹ CMAKE_ARGS sets $option=$([ "$chosen" = 1 ] && echo ON || echo OFF); using it for $name"
+      export "$name=$chosen"
+    fi
+  done
+}
+
+# True iff another GPU backend was explicitly requested; sets KT_OTHER_GPU_BACKEND for the message.
+KT_OTHER_GPU_BACKEND=""
+other_gpu_backend_requested() {
+  local name
+  for name in CPUINFER_USE_CUDA CPUINFER_USE_ROCM CPUINFER_USE_MUSA CPUINFER_USE_MACA \
+              CPUINFER_USE_ASCEND_NPU CPUINFER_USE_SYCL; do
+    if [ "$(env_bool "$name")" = 1 ]; then
+      KT_OTHER_GPU_BACKEND="$name"; return 0
+    fi
+  done
+  # setup.py auto-detects CUDA, but only when CPUINFER_USE_CUDA does not decide it and
+  # CPUINFER_USE_XPU is not already set; exporting the latter here would pre-empt that and silently
+  # turn a CUDA host's build into an XPU one. An explicit CUDA opt-out is respected, as in setup.py.
+  if [ -z "$(env_bool CPUINFER_USE_CUDA)" ]; then
+    if [ -n "${CUDA_HOME:-}" ] && [ -x "${CUDA_HOME}/bin/nvcc" ]; then
+      KT_OTHER_GPU_BACKEND="a CUDA toolkit (\$CUDA_HOME)"; return 0
+    fi
+    if command -v nvcc &> /dev/null || [ -x /usr/local/cuda/bin/nvcc ]; then
+      KT_OTHER_GPU_BACKEND="a CUDA toolkit (nvcc)"; return 0
+    fi
+  fi
+  KT_OTHER_GPU_BACKEND=""
+  return 1
+}
+
+# True iff CPUINFER_BUILD_ALL_VARIANTS asks for a multi-variant (distribution) build.
+multi_variant_build_requested() {
+  [ "$(env_bool CPUINFER_BUILD_ALL_VARIANTS)" = 1 ]
+}
+
+# True iff the dev files the KTRANSFORMERS_USE_XPU CMake branch requires are present: the SYCL
+# headers, the Level Zero headers and the ze_loader link library. Sets KT_XPU_MISSING for the
+# caller's message. (setup.py's find_xpu_prerequisites() applies the same test.)
+KT_XPU_MISSING=""
+detect_sycl_headers() {
+  KT_XPU_MISSING=""
+  local root py_prefix found_sycl=0 found_ze_h=0 found_ze_lib=0
+  local -a ze_header_dirs ze_lib_dirs
+  # Keep these lists in step with find_xpu_prerequisites() in setup.py and with the
+  # KTRANSFORMERS_USE_XPU block in CMakeLists.txt: a Level Zero from conda, pip (the build
+  # interpreter's prefix) or a oneAPI root is as valid as a distro one.
+  py_prefix="$(python3 -c 'import sys; print(sys.prefix)' 2> /dev/null || true)"
+  ze_header_dirs=("${LEVEL_ZERO_ROOT:+$LEVEL_ZERO_ROOT/include}" "${CONDA_PREFIX:+$CONDA_PREFIX/include}"
+                  "${py_prefix:+$py_prefix/include}")
+  ze_lib_dirs=("${CONDA_PREFIX:+$CONDA_PREFIX/lib}" "${py_prefix:+$py_prefix/lib}" /usr/lib/x86_64-linux-gnu
+               /usr/lib/aarch64-linux-gnu /usr/lib64 /usr/local/lib /usr/lib)
+  for root in "${CPUINFER_SYCL_ROOT:-}" "${SYCL_ROOT:-}" "${CMPLR_ROOT:-}" \
+              "${ONEAPI_ROOT:+$ONEAPI_ROOT/compiler/latest}" /opt/intel/oneapi/compiler/latest; do
+    [ -n "$root" ] || continue
+    [ -f "$root/include/sycl/sycl.hpp" ] && found_sycl=1
+    ze_header_dirs+=("$root/include")
+    ze_lib_dirs+=("$root/lib" "$root/lib64")
+  done
+  ze_header_dirs+=(/usr/include /usr/local/include)
+  for root in "${ze_header_dirs[@]}"; do
+    [ -n "$root" ] && [ -f "$root/level_zero/ze_api.h" ] && found_ze_h=1
+  done
+  for root in "${ze_lib_dirs[@]}"; do
+    [ -n "$root" ] && [ -e "$root/libze_loader.so" ] && found_ze_lib=1
+  done
+  [ "$found_sycl" = 1 ] || KT_XPU_MISSING="$KT_XPU_MISSING sycl/sycl.hpp"
+  [ "$found_ze_h" = 1 ] || KT_XPU_MISSING="$KT_XPU_MISSING level_zero/ze_api.h"
+  [ "$found_ze_lib" = 1 ] || KT_XPU_MISSING="$KT_XPU_MISSING libze_loader.so"
+  KT_XPU_MISSING="${KT_XPU_MISSING# }"
+  [ -z "$KT_XPU_MISSING" ]
+}
+
 # Function to detect CPU features
 # Returns: "has_amx has_avx512f has_avx512_vnni has_avx512_bf16 has_avx512_vbmi" (space-separated 0/1 values)
 detect_cpu_features() {
@@ -252,6 +384,8 @@ build_step() {
     echo "Skipping clean of $REPO_ROOT/build (requested by --no-clean)"
   fi
 
+  adopt_cmake_args_backends
+
   if [ "$MANUAL_MODE" = "0" ]; then
   # Auto-detection mode
   echo "=========================================="
@@ -285,7 +419,17 @@ build_step() {
     # CANN auto-detection. If found, enable Ascend NPU backend; otherwise
     # build pure CPU and rely on the LLAMA_MOE_TP / llamafile NEON+SDOT path.
     CANN_ROOT="$(detect_cann_root)"
-    if [ -n "$CANN_ROOT" ]; then
+    if [ "$(env_bool CPUINFER_USE_XPU)" = 1 ]; then
+      # GPU backends are mutually exclusive: enabling Ascend next to an explicit XPU request would make
+      # setup.py abort. (XPU auto-detection itself only runs on x86.) Only an unset Ascend switch defaults
+      # to off, as in setup.py; an explicit one is kept, so asking for both is reported, not overridden.
+      if [ -z "$(env_bool CPUINFER_USE_ASCEND_NPU)" ]; then
+        echo "ℹ CPUINFER_USE_XPU=$CPUINFER_USE_XPU requested; skipping Ascend NPU auto-detection"
+        export CPUINFER_USE_ASCEND_NPU=0
+      else
+        echo "ℹ CPUINFER_USE_XPU=$CPUINFER_USE_XPU requested; keeping CPUINFER_USE_ASCEND_NPU=$CPUINFER_USE_ASCEND_NPU"
+      fi
+    elif [ -n "$CANN_ROOT" ]; then
       echo "✓ CANN detected at: $CANN_ROOT"
       export ASCEND_TOOLKIT_HOME="$CANN_ROOT"
       export CPUINFER_USE_ASCEND_NPU=1
@@ -399,6 +543,42 @@ build_step() {
   echo "  Note: FP8 MoE requires AVX512F + BF16 + VNNI + VBMI"
   echo "  Tip: Override with CPUINFER_ENABLE_AVX512_[VNNI|BF16|VBMI]=ON/OFF"
 
+  # Intel XPU (torch.xpu) detection, like the CANN flow above: honour an explicit CPUINFER_USE_XPU,
+  # otherwise probe the active Python env and enable the SYCL/Level Zero stream bridge if it has an XPU.
+  echo ""
+  echo "Intel XPU Detection:"
+  if [ -n "$(env_bool CPUINFER_USE_XPU)" ]; then
+    echo "  XPU: User override = $CPUINFER_USE_XPU"
+  elif other_gpu_backend_requested; then
+    # Backends are mutually exclusive; auto-enabling XPU next to an explicitly requested one
+    # would abort the build with "GPU backends are mutually exclusive".
+    echo "  XPU: ✗ Skipped ($KT_OTHER_GPU_BACKEND was requested explicitly)"
+    export CPUINFER_USE_XPU=0
+  elif multi_variant_build_requested; then
+    # Distribution builds must stay portable: a wheel linked against libsycl cannot be imported on
+    # a host without a SYCL runtime, even for CPU-only use. Exporting 1 here would also bypass
+    # setup.py's own multi-variant guard, which only runs when CPUINFER_USE_XPU is unset.
+    echo "  XPU: ✗ Skipped (multi-variant build; set CPUINFER_USE_XPU=1 to build the bridge into every variant)"
+    export CPUINFER_USE_XPU=0
+  elif detect_torch_xpu; then
+    # torch.xpu alone is not enough: CMake needs the SYCL and Level Zero dev files too. Enabling
+    # the bridge without them would turn a build that used to succeed (CPU-only) into a hard
+    # error, so leave it off and say what is missing.
+    if detect_sycl_headers; then
+      echo "  XPU: ✓ Detected (torch.xpu.is_available() and SYCL/Level Zero dev files); enabling the stream bridge"
+      export CPUINFER_USE_XPU=1
+    else
+      echo "  XPU: ⚠️  torch.xpu is available but the SYCL/Level Zero dev files are incomplete; building without the stream bridge"
+      echo "       Missing: $KT_XPU_MISSING"
+      echo "       Fix: 'source /opt/intel/oneapi/setvars.sh' (or export CPUINFER_SYCL_ROOT=<oneAPI compiler root>)"
+      echo "            and 'sudo apt install level-zero-dev'. Set CPUINFER_USE_XPU=1 to require the bridge anyway."
+      export CPUINFER_USE_XPU=0
+    fi
+  else
+    echo "  XPU: ✗ Not detected (torch.xpu unavailable in this Python env); building without the stream bridge"
+    export CPUINFER_USE_XPU=0
+  fi
+
   echo ""
   echo "To use manual configuration instead, run: $0 build --manual"
   echo ""
@@ -480,6 +660,7 @@ echo "  CPUINFER_ENABLE_AVX512_VNNI  = ${CPUINFER_ENABLE_AVX512_VNNI:-AUTO}"
 echo "  CPUINFER_ENABLE_AVX512_BF16  = ${CPUINFER_ENABLE_AVX512_BF16:-AUTO}"
 echo "  CPUINFER_ENABLE_AVX512_VBMI  = ${CPUINFER_ENABLE_AVX512_VBMI:-AUTO}"
 echo "  CPUINFER_ENABLE_CPPTRACE     = ${CPUINFER_ENABLE_CPPTRACE:-OFF}"
+echo "  CPUINFER_USE_XPU             = ${CPUINFER_USE_XPU:-AUTO}"
 echo "  CPUINFER_BUILD_TYPE          = ${CPUINFER_BUILD_TYPE:-Release}"
 echo "  CPUINFER_PARALLEL            = ${CPUINFER_PARALLEL:-AUTO}"
 echo "  CPUINFER_VERBOSE             = ${CPUINFER_VERBOSE:-1}"

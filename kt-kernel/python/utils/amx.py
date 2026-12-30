@@ -19,6 +19,7 @@ from .loader import (
     NVFP4SafeTensorLoader,
     MXFP8SafeTensorLoader,
 )
+import kt_kernel_ext
 from kt_kernel_ext.moe import MOEConfig
 import kt_kernel_ext.moe as _moe_mod
 
@@ -56,6 +57,9 @@ _HAS_AVX2_BF16_SUPPORT = AVX2BF16_MOE is not None
 _HAS_AVX2_FP8_SUPPORT = AVX2FP8_MOE is not None
 _HAS_AVX2_GPTQ_INT4_SUPPORT = AVX2GPTQInt4_MOE is not None
 _HAS_AVX2_RAWINT4_SUPPORT = AVX2RawInt4_MOE is not None
+# An XPU build's MoE constructors take a second argument, the owner of memory the MoE reads in place, and hold it for
+# as long as the MoE lives: queued and recorded work keep the MoE alive after its wrapper is gone.
+_MOE_HOLDS_BORROWED = getattr(kt_kernel_ext, "gpu_backend", None) == "xpu"
 _HAS_AVX2_MXFP4_SUPPORT = AVX2MXFP4_MOE is not None
 _HAS_AVX2_MXFP8_SUPPORT = AVX2MXFP8_MOE is not None
 _HAS_AVXVNNI256_GPTQ_INT4_SUPPORT = AVXVNNI256GPTQInt4_MOE is not None
@@ -1056,7 +1060,11 @@ class NativeMoEWrapper(BaseMoEWrapper):
                     f"{_AVXVNNI256_RAW_INT4_MAX_GROUP_SIZE}; AVX2 (AVX2RawInt4_MOE) is used as the final fallback."
                 )
             retain_source_weights = backend_cls is AVX2RawInt4_MOE
-            self.moe = backend_cls(moe_config)
+            if retain_source_weights and _MOE_HOLDS_BORROWED:
+                # It reads these weights in place, also from work still queued or recorded once this wrapper is gone.
+                self.moe = backend_cls(moe_config, (self.gate_weights, self.up_weights, self.down_weights))
+            else:
+                self.moe = backend_cls(moe_config)
         elif self.method == "MXFP4":
             # MXFP4: E2M1 nibble-packed weights, ue8m0/bf16 per-32 group scale
             # (e.g. DeepSeek-V4-Flash routed experts)
@@ -1172,7 +1180,8 @@ class NativeMoEWrapper(BaseMoEWrapper):
         t5 = time.time()
 
         # AVX2 RAWINT4 borrows the per-expert mmap pointers instead of copying
-        # weights. Keep their tensor owners alive for the lifetime of this wrapper.
+        # weights. Keep their tensor owners alive for the lifetime of this wrapper
+        # (and, on XPU builds, of the MoE, which holds them too).
         if not retain_source_weights:
             del self.gate_weights
             del self.up_weights

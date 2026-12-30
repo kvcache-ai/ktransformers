@@ -25,6 +25,17 @@
 #if defined(KTRANSFORMERS_USE_ASCEND_NPU)
 #include "cpu_backend/ascend_callback_worker.h"
 #endif
+#if defined(KTRANSFORMERS_USE_XPU)
+#include <mutex>
+#include <utility>
+
+#include "cpu_backend/vendors/xpu.h"
+// The CPUInfer a task adapter enqueues on: the one its submit or launch names (CPUInfer::submitted_to), because every
+// submit of a task shares its Args. The other builds read the field CPUInfer::submit() wrote into them, as before.
+#define KT_TASK_CPUINFER(inner, args_) CPUInfer::submitted_to(&inner, args_)
+#else
+#define KT_TASK_CPUINFER(inner, args_) args_->cpuinfer
+#endif
 #include "operators/common.hpp"
 
 #if defined(USE_MOE_KERNEL)
@@ -194,6 +205,80 @@ std::vector<std::vector<T*>> uint_to_void_ptr_nested(const std::vector<std::vect
         self.name = uint_to_void_ptr_nested<void>(val);                                \
       })
 
+#if defined(KTRANSFORMERS_USE_XPU)
+// Drops a Python reference from any thread. The last owner of a MoE can be a CPU worker or a bridge thread, which
+// must not take the GIL: ~CPUInfer waits for its queued tasks and may hold it. So without the GIL the reference is
+// handed to the interpreter's main thread (Py_AddPendingCall), which drops it the next time it runs Python code.
+namespace kt_py_release {
+struct State {
+  std::mutex mu;
+  std::vector<PyObject*> pending;
+  bool scheduled = false;  // a drain() is queued, or about to be
+};
+
+State& state() {
+  static State* const instance = new State();  // never deleted: a worker may release during static destruction
+  return *instance;
+}
+
+int drain(void*) {  // run by the interpreter, holding the GIL
+  std::vector<PyObject*> objects;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    objects.swap(state().pending);
+    state().scheduled = false;
+  }
+  for (PyObject* obj : objects) Py_DECREF(obj);
+  return 0;
+}
+
+void release(PyObject* obj) {
+  if (obj == nullptr || !Py_IsInitialized()) return;          // the interpreter is gone (or going): leak it
+  if (py::detail::get_thread_state_unchecked() != nullptr) {  // this thread holds the GIL
+    Py_DECREF(obj);
+    return;
+  }
+  bool schedule = false;
+  {
+    std::lock_guard<std::mutex> lock(state().mu);
+    state().pending.push_back(obj);
+    schedule = !std::exchange(state().scheduled, true);
+  }
+  if (schedule && Py_AddPendingCall(&drain, nullptr) != 0) {
+    std::lock_guard<std::mutex> lock(state().mu);
+    state().scheduled = false;  // the interpreter's queue is full: the next release() tries again
+  }
+}
+}  // namespace kt_py_release
+
+// A bridged or queued task keeps its MoE alive after Python drops the wrapper (register_task_owner, enqueue_owned),
+// but the expert mask the config points to is the wrapper's tensor. So the MoE gets its own copy, freed with it. The
+// mask is fixed once the config is built: num_gpu_experts is computed from it there. Likewise `borrowed`, the owner
+// of memory the MoE reads in place through its config's pointers (AVX2 RAWINT4's per-expert weights), is held until
+// the MoE is freed, so for as long as queued or recorded work can still read it.
+template <class MoeClass, class Config>
+std::shared_ptr<MoeClass> make_moe_for_python(Config config, py::object borrowed) {
+  std::shared_ptr<std::vector<uint8_t>> mask;
+  if (config.gpu_experts_mask != nullptr) {
+    mask = std::make_shared<std::vector<uint8_t>>(config.gpu_experts_mask, config.gpu_experts_mask + config.expert_num);
+    config.gpu_experts_mask = mask->data();
+  }
+  MoeClass* moe = new MoeClass(config);
+  PyObject* owner = borrowed.is_none() ? nullptr : borrowed.inc_ref().ptr();
+  // The deleter lives as long as the MoE's control block, which the forward tasks' never-freed Args keep through their
+  // weak_ptr: it frees the mask and releases the owner together with the MoE, not with the control block.
+  return std::shared_ptr<MoeClass>(moe, [mask = std::move(mask), owner](MoeClass* m) mutable {
+    delete m;
+    mask.reset();
+    kt_py_release::release(std::exchange(owner, nullptr));
+  });
+}
+#define KT_MOE_INIT(MoeClass, Config) \
+  py::init(&make_moe_for_python<MoeClass, Config>), py::arg("config"), py::arg("borrowed") = py::none()
+#else
+#define KT_MOE_INIT(MoeClass, Config) py::init<Config>()
+#endif
+
 template <class T>
 class MOEBindings {
  public:
@@ -205,7 +290,7 @@ class MOEBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE<T>::warm_up, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE<T>::warm_up, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe) {
       Args* args = new Args{nullptr, moe.get()};
@@ -220,7 +305,7 @@ class MOEBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE<T>::load_weights, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE<T>::load_weights, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe,
                                                             const uintptr_t physical_to_logical_map = 0) {
@@ -239,6 +324,24 @@ class MOEBindings {
   };
   class ForwardBindings {
    public:
+#if defined(KTRANSFORMERS_USE_XPU)
+    struct Args {
+      CPUInfer* cpuinfer;  // first, as in the other builds' Args; XPU builds leave it unset (KT_TASK_CPUINFER)
+      // Weak, because Args are never freed (a recorded host task replays them). The XPU bridge holds the MoE
+      // (owner_of) until inner() has run, and inner() hands that hold on to the CPU task.
+      std::weak_ptr<TP_MOE<T>> moe;
+      intptr_t qlen;
+      intptr_t expert_ids;
+      intptr_t weights;
+      intptr_t input;
+      intptr_t output;
+      int k;
+      bool incremental;
+    };
+    // One Args is allocated per forward_task() call and never freed: keep the size of the other builds' Args.
+    static_assert(sizeof(Args) == 9 * sizeof(intptr_t), "kt-kernel: forward Args grew");
+    static std::shared_ptr<void> owner_of(void* args) { return ((Args*)args)->moe.lock(); }
+#else
     struct Args {
       CPUInfer* cpuinfer;
       TP_MOE<T>* moe;
@@ -250,15 +353,33 @@ class MOEBindings {
       intptr_t output;
       bool incremental;
     };
+#endif
     static void inner(void* args) {
       Args* args_ = (Args*)args;
+#if defined(KTRANSFORMERS_USE_XPU)
+      // The bridge's hold on the MoE, handed on to the CPU task; a direct submit takes one here.
+      std::shared_ptr<void> owner = kt::xpu::take_task_owner(&inner);
+      if (!owner) owner = args_->moe.lock();
+      if (!owner) throw std::runtime_error("kt-kernel: the MoE was destroyed before its submitted forward task ran");
+      auto* moe = static_cast<TP_MOE<T>*>(owner.get());
+      CPUInfer* cpuinfer = KT_TASK_CPUINFER(inner, args_);
+      cpuinfer->enqueue_owned(std::move(owner), &TP_MOE<T>::forward_binding, moe, args_->qlen, args_->k,
+                              args_->expert_ids, args_->weights, args_->input, args_->output, args_->incremental);
+#else
       args_->cpuinfer->enqueue(&TP_MOE<T>::forward_binding, args_->moe, args_->qlen, args_->k, args_->expert_ids,
                                args_->weights, args_->input, args_->output, args_->incremental);
+#endif
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe, intptr_t qlen, int k,
                                                             intptr_t expert_ids, intptr_t weights, intptr_t input,
                                                             intptr_t output, bool incremental = false) {
+#if defined(KTRANSFORMERS_USE_XPU)
+      static const bool owner_registered = (kt::xpu::register_task_owner(&inner, &owner_of), true);
+      (void)owner_registered;
+      Args* args = new Args{nullptr, moe, qlen, expert_ids, weights, input, output, k, incremental};
+#else
       Args* args = new Args{nullptr, moe.get(), qlen, k, expert_ids, weights, input, output, incremental};
+#endif
       return std::make_pair((intptr_t)&inner, (intptr_t)args);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE<T>> moe, intptr_t qlen, int k,
@@ -281,7 +402,7 @@ class MOESFTBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::warm_up, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE_SFT<T>::warm_up, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe) {
       Args* args = new Args{nullptr, moe.get()};
@@ -297,7 +418,7 @@ class MOESFTBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::load_weights, args_->moe);
+      KT_TASK_CPUINFER(inner, args_)->enqueue(&TP_MOE_SFT<T>::load_weights, args_->moe);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe) {
       Args* args = new Args{nullptr, moe.get()};
@@ -307,6 +428,25 @@ class MOESFTBindings {
 
   class ForwardSFTBindings {
    public:
+#if defined(KTRANSFORMERS_USE_XPU)
+    // As the inference forward's: the XPU SFT inference fallback returns before this forward has run, and Python may
+    // drop the wrapper (and the MoE) in between. The bridge or the submit holds the MoE until inner() has run, and
+    // inner() hands that hold on to the CPU task.
+    struct Args {
+      CPUInfer* cpuinfer;  // first, as in the other builds' Args; XPU builds leave it unset (KT_TASK_CPUINFER)
+      std::weak_ptr<TP_MOE_SFT<T>> moe;
+      intptr_t qlen;
+      intptr_t expert_ids;
+      intptr_t weights;
+      intptr_t input;
+      intptr_t output;
+      int k;
+      bool save_for_backward;
+    };
+    // One Args is allocated per forward_sft_task() call and never freed: keep the size of the other builds' Args.
+    static_assert(sizeof(Args) == 9 * sizeof(intptr_t), "kt-kernel: SFT forward Args grew");
+    static std::shared_ptr<void> owner_of(void* args) { return ((Args*)args)->moe.lock(); }
+#else
     struct Args {
       CPUInfer* cpuinfer;
       TP_MOE_SFT<T>* moe;
@@ -318,16 +458,35 @@ class MOESFTBindings {
       intptr_t output;
       bool save_for_backward;
     };
+#endif
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::forward_sft_binding, args_->moe, args_->qlen, args_->k,
-                               args_->expert_ids, args_->weights, args_->input, args_->output,
-                               args_->save_for_backward);
+#if defined(KTRANSFORMERS_USE_XPU)
+      std::shared_ptr<void> owner = kt::xpu::take_task_owner(&inner);
+      if (!owner) owner = args_->moe.lock();
+      if (!owner) {
+        throw std::runtime_error("kt-kernel: the SFT MoE was destroyed before its submitted forward task ran");
+      }
+      auto* moe = static_cast<TP_MOE_SFT<T>*>(owner.get());
+      KT_TASK_CPUINFER(inner, args_)
+          ->enqueue_owned(std::move(owner), &TP_MOE_SFT<T>::forward_sft_binding, moe, args_->qlen, args_->k,
+                          args_->expert_ids, args_->weights, args_->input, args_->output, args_->save_for_backward);
+#else
+      KT_TASK_CPUINFER(inner, args_)
+          ->enqueue(&TP_MOE_SFT<T>::forward_sft_binding, args_->moe, args_->qlen, args_->k, args_->expert_ids,
+                    args_->weights, args_->input, args_->output, args_->save_for_backward);
+#endif
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe, intptr_t qlen, int k,
                                                             intptr_t expert_ids, intptr_t weights, intptr_t input,
                                                             intptr_t output, bool save_for_backward) {
+#if defined(KTRANSFORMERS_USE_XPU)
+      static const bool owner_registered = (kt::xpu::register_task_owner(&inner, &owner_of), true);
+      (void)owner_registered;
+      Args* args = new Args{nullptr, moe, qlen, expert_ids, weights, input, output, k, save_for_backward};
+#else
       Args* args = new Args{nullptr, moe.get(), qlen, k, expert_ids, weights, input, output, save_for_backward};
+#endif
       return std::make_pair((intptr_t)&inner, (intptr_t)args);
     }
   };
@@ -354,11 +513,12 @@ class MOESFTBindings {
     };
     static void inner(void* args) {
       Args* args_ = (Args*)args;
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::backward_binding, args_->moe, args_->grad_output, args_->grad_input,
-                               args_->grad_gate_lora_a, args_->grad_gate_lora_b, args_->grad_up_lora_a,
-                               args_->grad_up_lora_b, args_->grad_down_lora_a, args_->grad_down_lora_b,
-                               args_->grad_weights, args_->grad_gate_proj, args_->grad_up_proj, args_->grad_down_proj,
-                               args_->accumulate_optimizer_grads, args_->optimizer_grad_scale);
+      KT_TASK_CPUINFER(inner, args_)
+          ->enqueue(&TP_MOE_SFT<T>::backward_binding, args_->moe, args_->grad_output, args_->grad_input,
+                    args_->grad_gate_lora_a, args_->grad_gate_lora_b, args_->grad_up_lora_a, args_->grad_up_lora_b,
+                    args_->grad_down_lora_a, args_->grad_down_lora_b, args_->grad_weights, args_->grad_gate_proj,
+                    args_->grad_up_proj, args_->grad_down_proj, args_->accumulate_optimizer_grads,
+                    args_->optimizer_grad_scale);
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(
         std::shared_ptr<TP_MOE_SFT<T>> moe, intptr_t grad_output, intptr_t grad_input, intptr_t grad_gate_lora_a,
@@ -405,9 +565,9 @@ class MOESFTBindings {
       // (void*)args_->gate_lora_b); printf("  up_lora_a=%p, up_lora_b=%p\n", (void*)args_->up_lora_a,
       // (void*)args_->up_lora_b); printf("  down_lora_a=%p, down_lora_b=%p\n", (void*)args_->down_lora_a,
       // (void*)args_->down_lora_b);
-      args_->cpuinfer->enqueue(&TP_MOE_SFT<T>::update_lora_weights_binding, args_->moe, args_->gate_lora_a,
-                               args_->gate_lora_b, args_->up_lora_a, args_->up_lora_b, args_->down_lora_a,
-                               args_->down_lora_b);
+      KT_TASK_CPUINFER(inner, args_)
+          ->enqueue(&TP_MOE_SFT<T>::update_lora_weights_binding, args_->moe, args_->gate_lora_a, args_->gate_lora_b,
+                    args_->up_lora_a, args_->up_lora_b, args_->down_lora_a, args_->down_lora_b);
       // printf("[DEBUG UpdateLoRAWeightsBindings::inner] enqueue done\n");
     }
     static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<TP_MOE_SFT<T>> moe, intptr_t gate_lora_a,
@@ -427,7 +587,7 @@ void bind_moe_sft_module(py::module_& moe_module, const char* name) {
   using MoeBindings = MOESFTBindings<MoeSftTP>;
 
   py::class_<MoeClass, MoE_Interface, std::shared_ptr<MoeClass>>(moe_module, name)
-      .def(py::init<MOESFTConfig>())
+      .def(KT_MOE_INIT(MoeClass, MOESFTConfig))
       .def("warm_up_task", &MoeBindings::WarmUpBindings::cpuinfer_interface)
       .def("load_weights_task", &MoeBindings::LoadWeightsBindings::cpuinfer_interface)
       .def("forward_sft_task", &MoeBindings::ForwardSFTBindings::cpuinfer_interface)
@@ -503,7 +663,7 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
 
   auto moe_cls = py::class_<MoeClass, MoE_Interface, std::shared_ptr<MoeClass>>(moe_module, name);
 
-  moe_cls.def(py::init<GeneralMOEConfig>())
+  moe_cls.def(KT_MOE_INIT(MoeClass, GeneralMOEConfig))
       .def("warm_up_task", &MoeBindings::WarmUpBindings::cpuinfer_interface)
       .def("load_weights_task",
            py::overload_cast<std::shared_ptr<MoeClass>>(&MoeBindings::LoadWeightsBindings::cpuinfer_interface))
@@ -603,9 +763,9 @@ void bind_moe_module(py::module_& moe_module, const char* name) {
 
       static void inner(void* args) {
         Args* args_ = (Args*)args;
-        args_->cpuinfer->enqueue(&MoeClass::write_weight_scale_to_buffer, args_->moe, args_->gpu_tp_count,
-                                 args_->expert_id, args_->w13_weight_ptrs, args_->w13_scale_ptrs, args_->w2_weight_ptrs,
-                                 args_->w2_scale_ptrs);
+        KT_TASK_CPUINFER(inner, args_)
+            ->enqueue(&MoeClass::write_weight_scale_to_buffer, args_->moe, args_->gpu_tp_count, args_->expert_id,
+                      args_->w13_weight_ptrs, args_->w13_scale_ptrs, args_->w2_weight_ptrs, args_->w2_scale_ptrs);
       }
 
       static std::pair<intptr_t, intptr_t> cpuinfer_interface(std::shared_ptr<MoeClass> moe, int gpu_tp_count,
@@ -697,6 +857,25 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   m.attr("__fp8_kernel__") = "unsupported";
 #endif
   m.attr("__fp8_weight_layout__") = "block-e4m3-128x128";
+  // GPU runtime the stream callbacks (submit_with_cuda_stream / sync_with_cuda_stream) were built for.
+#if defined(USE_SYCL)
+  // The SYCL iGPU build defines KTRANSFORMERS_USE_CUDA_HOST_CALLBACKS rather than KTRANSFORMERS_USE_CUDA.
+  m.attr("gpu_backend") = "sycl";
+#elif defined(KTRANSFORMERS_USE_CUDA)
+  m.attr("gpu_backend") = "cuda";
+#elif defined(KTRANSFORMERS_USE_ROCM)
+  m.attr("gpu_backend") = "rocm";
+#elif defined(KTRANSFORMERS_USE_MUSA)
+  m.attr("gpu_backend") = "musa";
+#elif defined(KTRANSFORMERS_USE_MACA)
+  m.attr("gpu_backend") = "maca";
+#elif defined(KTRANSFORMERS_USE_ASCEND_NPU)
+  m.attr("gpu_backend") = "ascend";
+#elif defined(KTRANSFORMERS_USE_XPU)
+  m.attr("gpu_backend") = "xpu";
+#else
+  m.attr("gpu_backend") = "cpu";
+#endif
   m.attr("FP8_LAYERWISE_CONTROL_BYTES") = kt::layerwise::kFP8LayerwiseControlBytes;
   m.attr("FP8_LAYERWISE_MAX_TP_SIZE") = kt::layerwise::kFP8LayerwiseMaxTPSize;
 
@@ -759,6 +938,43 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
   m.def("is_ascend_callback_worker_running", &kt::ascend::callback_worker_running,
         "True iff the ACL callback worker is started and dispatching reports.");
 #endif
+#if defined(KTRANSFORMERS_USE_XPU)
+  // The getters without the GIL too: they take the bridge registry lock, which shutdown() holds while it waits
+  // for queued GPU work and callbacks, and that work may need another Python thread to run.
+  m.def("xpu_stream_bridge_events", &kt::xpu::bridge_events, py::call_guard<py::gil_scoped_release>(),
+        "Configured Level Zero event ring size per queue in 'l0' mode (env KT_XPU_BRIDGE_EVENTS).");
+  m.def("xpu_stream_bridge_mode", &kt::xpu::bridge_mode, py::call_guard<py::gil_scoped_release>(),
+        "Configured default of the XPU stream bridge, 'l0' or 'host_task' (env KT_XPU_BRIDGE; recording queues "
+        "always use host_task).");
+  m.def("shutdown_xpu_stream_bridge", &kt::xpu::shutdown, py::call_guard<py::gil_scoped_release>(),
+        "Stop the XPU stream bridge workers and release their Level Zero events, after waiting for the host "
+        "functions already submitted; idempotent, the bridge restarts lazily on the next use.");
+  m.def("check_xpu_stream_bridge", &kt::xpu::check_error,
+        "Raise RuntimeError with the first error a bridged CPU task (host function or sync drain) hit since the "
+        "last launch or check, and clear it. A failed CPU task still releases the GPU, so call this after "
+        "synchronizing the device and before using the output (kt_kernel.synchronize_device() does).");
+  m.def(
+      "_xpu_stream_bridge_reentry_probe",
+      [](intptr_t queue, unsigned int timeout_ms) {
+        return kt::xpu::reentry_probe(reinterpret_cast<void*>(queue), timeout_ms);
+      },
+      py::arg("queue"), py::arg("timeout_ms") = 10000, py::call_guard<py::gil_scoped_release>(),
+      "Test hook: a bridged host function calls back into the bridge while shutdown() joins its thread; returns "
+      "the two error messages, or ['timeout', 'timeout'] on a deadlock.");
+  m.def(
+      "_xpu_stream_bridge_fail_sync",
+      [](intptr_t queue, const std::string& message) { kt::xpu::fail_sync(reinterpret_cast<void*>(queue), message); },
+      py::arg("queue"), py::arg("message"), py::call_guard<py::gil_scoped_release>(),
+      "Test hook: a sync edge whose drain throws `message`, as one collecting a failed CPU task does.");
+  m.def(
+      "_xpu_stream_bridge_shutdown_drain_probe",
+      [](intptr_t queue, unsigned int sleep_ms) {
+        return kt::xpu::shutdown_drain_probe(reinterpret_cast<void*>(queue), sleep_ms);
+      },
+      py::arg("queue"), py::arg("sleep_ms") = 300, py::call_guard<py::gil_scoped_release>(),
+      "Test hook: shutdown() right after launching a slow host function that then throws; returns whether it "
+      "had finished when shutdown() returned, and check_xpu_stream_bridge()'s error then and later.");
+#endif
   py::class_<WorkerPool>(m, "WorkerPool").def(py::init<int>());
   py::class_<WorkerPoolConfig>(m, "WorkerPoolConfig")
       .def(py::init<>())
@@ -766,13 +982,25 @@ PYBIND11_MODULE(kt_kernel_ext, m) {
       .def_readwrite("subpool_numa_map", &WorkerPoolConfig::subpool_numa_map)
       .def_readwrite("subpool_thread_count", &WorkerPoolConfig::subpool_thread_count);
 
+#if defined(KTRANSFORMERS_USE_XPU)
+  // shared_ptr holder: the XPU stream callbacks keep the instance alive (see cpuinfer.h).
+  py::class_<CPUInfer, std::shared_ptr<CPUInfer>>(m, "CPUInfer")
+#else
   py::class_<CPUInfer>(m, "CPUInfer")
+#endif
       .def(py::init<int>())
       .def(py::init<WorkerPoolConfig>())
       .def("submit", &CPUInfer::submit)
       .def("sync", &CPUInfer::sync, py::arg("allow_n_pending") = 0, py::call_guard<py::gil_scoped_release>())
       .def_readwrite("backend_", &CPUInfer::backend_)
-#ifndef KTRANSFORMERS_CPU_ONLY
+#if defined(KTRANSFORMERS_USE_XPU) && !defined(KTRANSFORMERS_CPU_ONLY)
+      // Without the GIL, like sync(): the XPU bridge can block here (a wrapped event ring waits for the GPU,
+      // a queue switching to host tasks drains its l0 FIFO, a concurrent shutdown() holds the registry), and
+      // the GPU work it waits for may need another Python thread to run. Nothing in them touches Python.
+      .def("sync_with_cuda_stream", &CPUInfer::sync_with_cuda_stream, py::arg("user_cuda_stream"),
+           py::arg("allow_n_pending") = 0, py::call_guard<py::gil_scoped_release>())
+      .def("submit_with_cuda_stream", &CPUInfer::submit_with_cuda_stream, py::call_guard<py::gil_scoped_release>())
+#elif !defined(KTRANSFORMERS_CPU_ONLY)
       .def("sync_with_cuda_stream", &CPUInfer::sync_with_cuda_stream, py::arg("user_cuda_stream"),
            py::arg("allow_n_pending") = 0)
       .def("submit_with_cuda_stream", &CPUInfer::submit_with_cuda_stream)
