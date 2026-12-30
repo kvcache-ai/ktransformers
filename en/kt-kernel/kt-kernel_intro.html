@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-fd62cfcf.js";
+            window.path_to_searchindex_js = "../../searchindex-7c7cefa2.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-56f4e97a.js"></script>
@@ -852,6 +852,7 @@ export KT_INT8_VNNI_BACKEND=auto  # auto | onednn | native
 <tr><td><code>CPUINFER_ENABLE_AMX</code></td><td><code>ON</code>, <code>OFF</code></td><td>Enable Intel AMX support</td></tr>
 <tr><td><code>CPUINFER_ENABLE_ONEDNN_VNNI</code></td><td><code>ON</code>, <code>OFF</code></td><td>Enable oneDNN INT8 BRGEMM on non-AMX AVX512 CPUs</td></tr>
 <tr><td><code>CPUINFER_ONEDNN_SOURCE_DIR</code></td><td>Path</td><td>Optional oneDNN &gt;= 3.9 source tree</td></tr>
+<tr><td><code>CPUINFER_USE_XPU</code></td><td><code>0</code>, <code>1</code></td><td>Intel XPU (torch.xpu) stream bridge via SYCL/Level Zero (default: auto-detect; see <a href="#intel-xpu-arc--data-center-gpu">Intel XPU</a>)</td></tr>
 <tr><td><code>CPUINFER_BUILD_TYPE</code></td><td><code>Release</code>, <code>Debug</code>, <code>RelWithDebInfo</code></td><td>Build type (default: <code>Release</code>)</td></tr>
 <tr><td><code>CPUINFER_PARALLEL</code></td><td>Number</td><td>Parallel build jobs (default: auto-detect)</td></tr>
 <tr><td><code>CPUINFER_VERBOSE</code></td><td><code>0</code>, <code>1</code></td><td>Verbose build output (default: <code>0</code>)</td></tr>
@@ -896,6 +897,47 @@ pip install -e .
 # Standard installation
 pip install .
 </code></pre>
+<h3 id="intel-xpu-arc--data-center-gpu"><a class="header" href="#intel-xpu-arc--data-center-gpu">Intel XPU (Arc / Data Center GPU)</a></h3>
+<p>With a PyTorch XPU build, kt-kernel schedules its CPU expert kernels directly from <code>torch.xpu</code> streams (the same
+asynchronous <code>submit_with_cuda_stream</code> / <code>sync_with_cuda_stream</code> path CUDA uses). The CPU kernels are still compiled
+with the host compiler; only <code>cpu_backend/xpu_stream_bridge.cpp</code> is compiled against the SYCL and Level Zero headers
+and linked with <code>libsycl</code> / <code>libze_loader</code> (no icpx involved).</p>
+<p><strong>Prerequisites:</strong></p>
+<ul>
+<li>PyTorch with XPU support: <code>python -c "import torch; print(torch.xpu.is_available())"</code> prints <code>True</code></li>
+<li>Intel oneAPI SYCL headers: <code>source /opt/intel/oneapi/setvars.sh</code>, or <code>export CPUINFER_SYCL_ROOT=&lt;oneAPI compiler root&gt;</code></li>
+<li>Level Zero headers and loader: <code>sudo apt install level-zero-dev</code></li>
+</ul>
+<p><strong>Build.</strong> <code>./install.sh build</code> (the default x86 path) turns the bridge on automatically when <code>torch.xpu.is_available()</code>
+and the SYCL/Level Zero dev files are present, and builds CPU-only (with a message) otherwise. Multi-variant
+(distribution) builds leave it off, because they must stay importable on hosts with no SYCL runtime; <code>--manual</code> leaves
+the choice to the auto-detection in <code>setup.py</code>. Keep pip from resolving dependencies: this project pins <code>torch==2.9.1</code>,
+so a plain install would replace your XPU torch with the PyPI build and <code>torch.xpu.is_available()</code> would become False.</p>
+<pre><code class="language-bash">source /opt/intel/oneapi/setvars.sh
+CPUINFER_PIP_NO_DEPS=1 ./install.sh build
+</code></pre>
+<p>A plain <code>pip install .</code> cannot auto-detect the bridge, because pip’s build isolation hides torch from the build
+interpreter. Pass <code>CPUINFER_USE_XPU=1</code> (or add <code>--no-build-isolation</code>), and <code>--no-deps</code> for the same reason as above:</p>
+<pre><code class="language-bash">source /opt/intel/oneapi/setvars.sh
+CPUINFER_USE_XPU=1 pip install . --no-deps
+</code></pre>
+<p><strong>Verify:</strong></p>
+<pre><code class="language-bash">python -c "import kt_kernel; print(kt_kernel.kt_kernel_ext.gpu_backend)"   # prints: xpu
+</code></pre>
+<p><strong>Runtime knobs:</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Variable</th><th>Values</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>KT_XPU_BRIDGE</code></td><td><code>l0</code> (default), <code>host_task</code></td><td>Stream bridge mode: <code>l0</code> orders CPU work with Level Zero events (~5 µs per submit, ~12 µs per sync on an Arc Pro B60); <code>host_task</code> uses SYCL host tasks (~14 µs per edge; also selected automatically while an XPU graph is being recorded)</td></tr>
+<tr><td><code>KT_XPU_BRIDGE_EVENTS</code></td><td>integer &gt;= 2 (default <code>1024</code>)</td><td>Level Zero event ring size per queue (<code>l0</code> mode)</td></tr>
+</tbody>
+</table>
+</div>
+<p>If the extension was built without <code>CPUINFER_USE_XPU=1</code>, <code>kt_kernel</code> still works with <code>xpu</code> tensors but falls back to
+synchronous submission and logs a one-time warning asking you to rebuild.</p>
 <h2 id="error-troubleshooting"><a class="header" href="#error-troubleshooting">Error Troubleshooting</a></h2>
 <h3 id="cuda-not-found"><a class="header" href="#cuda-not-found">CUDA Not Found</a></h3>
 <pre><code> -- Looking for a CUDA compiler - NOTFOUND
