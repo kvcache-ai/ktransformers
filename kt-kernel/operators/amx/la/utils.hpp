@@ -70,7 +70,7 @@ static inline __m512 avx512_exp_ps(__m512 x) {
 
   // Clamp to avoid overflow/underflow
   x = _mm512_max_ps(x, _mm512_set1_ps(-87.33f));
-  x = _mm512_min_ps(x, _mm512_set1_ps(88.72f));
+  x = _mm512_min_ps(x, _mm512_set1_ps(88.0f));
 
   // Range reduction: n = round(x / ln2), r = x - n*ln2
   __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT);

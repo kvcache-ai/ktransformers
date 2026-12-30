@@ -201,6 +201,19 @@ def test_bf16_recompute_buffers(case):
 
 
 @pytest.mark.cpu
+def test_bf16_backward_stays_finite_for_very_negative_gates():
+    if bf16_moe is None:
+        pytest.skip("BF16 SFT kernel unavailable")
+    cpu = ext.CPUInfer(1)
+    layer = _layer(cpu, shared=False, rank=8, top_k=1, dropout=0.0, layer=0, max_len=32)
+    x, *rest = _batch(17, 1, 1000, False)
+    batch = (x * 1000, *rest)  # gate values down to about -450, exp(-gate) overflows below -88.4
+    _forward(layer, batch, 1, True)
+    for name, value in _backward(layer, batch, False, 1).items():
+        assert torch.isfinite(value).all(), name
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("policy", ("enabled", "legacy"))
 def test_bf16_recompute_workspace_policy(policy):
     if bf16_moe is None:
