@@ -333,6 +333,47 @@ def test_rejects_split_output_ancestor_relationship(tmp_path):
         )
 
 
+@pytest.mark.parametrize("module,target", [("embed_tokens", "embed_tokens"), ("unembed_tokens", "lm_head")])
+def test_infers_embedding_targets_for_split_adapter(tmp_path, module, target):
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    _write_full_fused_checkpoint(input_dir, rank=3)
+    save_file(
+        {
+            f"base_model.model.model.{module}.lora_embedding_A": torch.ones(3, 11),
+            f"base_model.model.model.{module}.lora_embedding_B": torch.ones(5, 3),
+        },
+        str(input_dir / converter.ADAPTER_MODEL_FILE),
+    )
+    nonexpert_dir = tmp_path / "nonexpert"
+    converter.convert_kt_to_sglang_adapter(
+        input_dir,
+        tmp_path / "merged",
+        base_model_name_or_path="/models/base",
+        lora_alpha=9,
+        nonexpert_output_dir=nonexpert_dir,
+    )
+    config = converter._load_json(nonexpert_dir / converter.ADAPTER_CONFIG_FILE)
+    assert config["target_modules"] == [target]
+
+
+@pytest.mark.parametrize("parameter,shape", [("lora_embedding_A", (4, 11)), ("lora_embedding_B", (5, 4))])
+def test_rejects_mismatched_embedding_rank_before_export(tmp_path, parameter, shape):
+    input_dir = tmp_path / "input"
+    input_dir.mkdir()
+    _write_full_fused_checkpoint(input_dir, rank=3)
+    save_file(
+        {f"base_model.model.model.embed_tokens.{parameter}": torch.ones(shape)},
+        str(input_dir / converter.ADAPTER_MODEL_FILE),
+    )
+    output_dir = tmp_path / "output"
+    with pytest.raises(ValueError, match="tensor rank mismatch"):
+        converter.convert_kt_to_sglang_adapter(
+            input_dir, output_dir, base_model_name_or_path="/models/base", lora_alpha=9
+        )
+    assert not output_dir.exists()
+
+
 def test_rejects_mismatched_nonexpert_rank(tmp_path):
     input_dir = tmp_path / "input"
     output_dir = tmp_path / "output"

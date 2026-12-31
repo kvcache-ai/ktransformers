@@ -75,10 +75,11 @@ def _ordered_target_modules(modules: Iterable[str]) -> list[str]:
 
 
 def _infer_target_module_from_key(key: str) -> str | None:
-    if "lora_embedding_A" in key or "lora_embedding_B" in key:
-        if "embed_tokens" in key:
+    parts = key.split(".")
+    if "lora_embedding_A" in parts or "lora_embedding_B" in parts:
+        if "embed_tokens" in parts:
             return "embed_tokens"
-        if "lm_head" in key or "unembed_tokens" in key:
+        if "lm_head" in parts or "unembed_tokens" in parts:
             return "lm_head"
 
     marker = ".lora_"
@@ -278,9 +279,10 @@ def _validate_output_dir(output_path: Path, input_path: Path, overwrite: bool) -
 
 
 def _infer_lora_rank_from_tensor(key: str, tensor: torch.Tensor) -> int | None:
-    if ".lora_A." in key:
+    parts = key.split(".")
+    if "lora_A" in parts or "lora_embedding_A" in parts:
         return int(tensor.shape[0])
-    if ".lora_B." in key:
+    if "lora_B" in parts or "lora_embedding_B" in parts:
         return int(tensor.shape[1])
     return None
 
