@@ -482,6 +482,14 @@ def _resolve_input_path(model: str, settings) -> Optional[Path]:
     if path.exists() and (path / "config.json").exists():
         return path
 
+    from kt_kernel.cli.utils.user_model_registry import UserModelRegistry
+
+    user_model = UserModelRegistry().get_model(model)
+    if user_model:
+        registered_path = Path(user_model.path).expanduser()
+        if registered_path.exists() and (registered_path / "config.json").exists():
+            return registered_path
+
     # Search in models directory
     from kt_kernel.cli.utils.model_registry import get_registry
 
