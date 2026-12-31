@@ -7,6 +7,10 @@ from torch import nn
 from kt_kernel.sft.arch import MOEArchConfig, move_non_experts_to_gpu
 from kt_kernel.sft.layer import KTMoELayerWrapper, KTRoutedExpertsWrapper
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 class _FakeWrapper:
     def __init__(self):

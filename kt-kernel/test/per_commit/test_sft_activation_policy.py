@@ -12,6 +12,10 @@ import pytest
 import torch
 from torch.utils.checkpoint import checkpoint
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 
 SFT_PATH = Path(__file__).resolve().parents[2] / "python" / "sft"
 PACKAGE_NAME = "kt_sft_activation_under_test"

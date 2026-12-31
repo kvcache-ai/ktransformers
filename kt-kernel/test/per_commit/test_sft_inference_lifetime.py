@@ -14,6 +14,10 @@ from kt_kernel import experts_base
 from kt_kernel.sft import base as sft_base
 from kt_kernel.sft.base import BaseSFTMoEWrapper, KExpertsCPUBuffer
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 FAKE_XPU_QUEUE = 0x5A5A0001
 
 
