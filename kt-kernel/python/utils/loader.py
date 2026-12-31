@@ -508,6 +508,11 @@ class FP8SafeTensorLoader(SafeTensorLoader):
         up_scales = [None] * expert_count
         down_scales = [None] * expert_count
 
+        allowed_weight_dtypes = (torch.uint8,)
+        fp8_dtype = getattr(torch, "float8_e4m3fn", None)
+        if fp8_dtype is not None:
+            allowed_weight_dtypes = (fp8_dtype, torch.uint8)
+
         for exp_id in range(expert_count):
             gate_w_key = f"{experts_prefix}.{exp_id}.{gate_name}.weight"
             up_w_key = f"{experts_prefix}.{exp_id}.{up_name}.weight"
@@ -516,9 +521,22 @@ class FP8SafeTensorLoader(SafeTensorLoader):
             up_s_key = f"{experts_prefix}.{exp_id}.{up_name}.{self._scale_suffix}"
             down_s_key = f"{experts_prefix}.{exp_id}.{down_name}.{self._scale_suffix}"
 
-            gate_weights[exp_id] = self.load_tensor(gate_w_key, device).contiguous()
-            up_weights[exp_id] = self.load_tensor(up_w_key, device).contiguous()
-            down_weights[exp_id] = self.load_tensor(down_w_key, device).contiguous()
+            gate_weight = self.load_tensor(gate_w_key, device)
+            up_weight = self.load_tensor(up_w_key, device)
+            down_weight = self.load_tensor(down_w_key, device)
+            for key, weight in (
+                (gate_w_key, gate_weight),
+                (up_w_key, up_weight),
+                (down_w_key, down_weight),
+            ):
+                if weight.dtype not in allowed_weight_dtypes:
+                    raise TypeError(
+                        f"{key} must be torch.float8_e4m3fn or torch.uint8 for FP8 MoE, got {weight.dtype}"
+                    )
+
+            gate_weights[exp_id] = gate_weight.contiguous()
+            up_weights[exp_id] = up_weight.contiguous()
+            down_weights[exp_id] = down_weight.contiguous()
 
             gate_scale = self.load_tensor(gate_s_key, device)
             up_scale = self.load_tensor(up_s_key, device)
