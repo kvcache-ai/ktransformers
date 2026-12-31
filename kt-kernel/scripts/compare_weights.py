@@ -13,13 +13,32 @@ Usage:
 """
 
 import argparse
-import os
 import glob
+import os
+import re
+
 import numpy as np
 import torch
 from safetensors import safe_open
 from typing import Dict, Tuple
 from collections import defaultdict
+
+
+# .kt writers use {METHOD}_{proj}_{expert}_{size}Byte_{quant|scale}_.kt, where
+# METHOD is INT4/INT8 for the AMX MoE paths and MOE_INT4/MOE_INT8 for the general
+# kernel; SFT checkpoints also store backward projections as {proj}_bwd.
+_KT_FILENAME_RE = re.compile(
+    r"^(?P<method>[A-Z0-9_]+?)_(?P<proj>down|gate|up)(?P<bwd>_bwd)?_(?P<expert>\d+)_"
+    r"(?P<size>\d+)Byte_(?P<kind>quant|scale)_\.kt$"
+)
+_KT_PROJ_MAP = {
+    "down": "ffn_down_exps",
+    "gate": "ffn_gate_exps",
+    "up": "ffn_up_exps",
+    "down_bwd": "ffn_down_bwd_exps",
+    "gate_bwd": "ffn_gate_bwd_exps",
+    "up_bwd": "ffn_up_bwd_exps",
+}
 
 
 def unpack_awq_int32_to_int8(packed: np.ndarray, bits: int = 4) -> np.ndarray:
@@ -133,8 +152,8 @@ def load_kt_binary(file_path: str) -> np.ndarray:
     with open(file_path, "rb") as f:
         binary_data = f.read()
 
-    # Determine dtype based on file name
-    if "scale" in file_path:
+    # Determine dtype based on file name (ignore directories that contain "scale")
+    if "scale" in os.path.basename(file_path):
         dtype = np.float32
     else:
         dtype = np.int8
@@ -268,32 +287,29 @@ def load_kt_weights(path: str) -> Dict[str, np.ndarray]:
             # Find all .kt files
             kt_files = glob.glob(os.path.join(numa_folder, "*.kt"))
 
-            for kt_file in kt_files:
+            for kt_file in sorted(kt_files):
                 filename = os.path.basename(kt_file)
+                match = _KT_FILENAME_RE.match(filename)
+                if match is None:
+                    raise ValueError(
+                        f"Unsupported .kt weight filename: {filename!r}; expected "
+                        "{METHOD}_{down|gate|up}[_bwd]_{expert}_{size}Byte_{quant|scale}_.kt"
+                    )
 
-                # Parse filename to extract metadata
-                # Format: {METHOD}_{proj}_{expert}_{size}Byte_{type}_.kt
-                parts = filename.replace(".kt", "").split("_")
+                proj = match.group("proj")
+                if match.group("bwd"):
+                    proj += "_bwd"
+                expert = match.group("expert")
+                proj_key = _KT_PROJ_MAP[proj]
 
-                if len(parts) >= 5:
-                    method = parts[0]  # INT4, INT8, etc.
-                    proj = parts[1]  # down, gate, up
-                    expert = parts[2]  # expert ID
-                    tensor_type = parts[4]  # quant or scale
+                # Build key matching safetensor format
+                if match.group("kind") == "quant":
+                    key = f"blk.{layer_idx}.{proj_key}.{expert}.numa.{numa_idx}.weight"
+                else:  # scale
+                    key = f"blk.{layer_idx}.{proj_key}.{expert}.numa.{numa_idx}.scale"
 
-                    # Map proj names
-                    proj_map = {"down": "ffn_down_exps", "gate": "ffn_gate_exps", "up": "ffn_up_exps"}
-
-                    proj_key = proj_map.get(proj, proj)
-
-                    # Build key matching safetensor format
-                    if tensor_type == "quant":
-                        key = f"blk.{layer_idx}.{proj_key}.{expert}.numa.{numa_idx}.weight"
-                    else:  # scale
-                        key = f"blk.{layer_idx}.{proj_key}.{expert}.numa.{numa_idx}.scale"
-
-                    # Load tensor
-                    weights[key] = load_kt_binary(kt_file)
+                # Load tensor
+                weights[key] = load_kt_binary(kt_file)
 
     # Normalize dtypes (.kt format is never AWQ)
     print(f"  Normalizing dtypes...")
@@ -320,15 +336,20 @@ def normalize_key(key: str) -> Tuple[int, str, int, str]:
     """
     parts = key.split(".")
 
-    layer_idx = int(parts[1])
-    proj_name = parts[2]
-    expert_idx = int(parts[3])
-
     # Handle both formats: with and without numa
-    if "numa" in key:
+    if len(parts) == 7 and parts[0] == "blk" and parts[4] == "numa":
         tensor_type = parts[6]  # weight or scale
-    else:
+    elif len(parts) == 5 and parts[0] == "blk":
         tensor_type = parts[4]  # weight, scale, or qzeros
+    else:
+        raise ValueError(f"Unsupported weight key format: {key!r}")
+
+    try:
+        layer_idx = int(parts[1])
+        expert_idx = int(parts[3])
+    except ValueError as error:
+        raise ValueError(f"Unsupported weight key format: {key!r}") from error
+    proj_name = parts[2]
 
     return (layer_idx, proj_name, expert_idx, tensor_type)
 
@@ -354,19 +375,18 @@ def compare_weights(
     def group_by_base_key(weights):
         groups = defaultdict(list)
         for key in weights.keys():
-            try:
-                layer, proj, expert, ttype = normalize_key(key)
-                base_key = f"blk.{layer}.{proj}.{expert}.{ttype}"
-                groups[base_key].append(key)
-            except:
-                # Skip keys that don't match expected format
-                pass
+            layer, proj, expert, ttype = normalize_key(key)
+            base_key = f"blk.{layer}.{proj}.{expert}.{ttype}"
+            groups[base_key].append(key)
         return groups
 
     groups1 = group_by_base_key(weights1)
     groups2 = group_by_base_key(weights2)
 
     all_base_keys = sorted(set(groups1.keys()) | set(groups2.keys()))
+    if not all_base_keys:
+        print("❌ No comparable MoE expert weights found in either input")
+        return False, {"__comparison__": {"status": "no_comparable_weights"}}
 
     all_match = True
     differences = {}
@@ -461,7 +481,12 @@ def compare_weights(
     print(f"Total comparisons: {total_comparisons}")
     print(f"Matching: {matching_comparisons}")
     print(f"Mismatching: {total_comparisons - matching_comparisons}")
-    print(f"Missing tensors: {len(differences) - (total_comparisons - matching_comparisons)}")
+    missing_count = sum(
+        1
+        for difference in differences.values()
+        if difference["status"] in ("missing_in_weights1", "missing_in_weights2")
+    )
+    print(f"Missing tensors: {missing_count}")
 
     if all_match:
         print("\n✅ All weights match!")
@@ -509,18 +534,22 @@ def main():
     # Load weights based on format
     print("\nLoading weights...")
 
-    if format1 == "safetensor":
-        weights1 = load_safetensor_weights(args.path1)
-    else:
-        weights1 = load_kt_weights(args.path1)
+    try:
+        if format1 == "safetensor":
+            weights1 = load_safetensor_weights(args.path1)
+        else:
+            weights1 = load_kt_weights(args.path1)
 
-    if format2 == "safetensor":
-        weights2 = load_safetensor_weights(args.path2)
-    else:
-        weights2 = load_kt_weights(args.path2)
+        if format2 == "safetensor":
+            weights2 = load_safetensor_weights(args.path2)
+        else:
+            weights2 = load_kt_weights(args.path2)
 
-    # Compare weights
-    all_match, differences = compare_weights(weights1, weights2, args.tolerance)
+        # Compare weights
+        all_match, differences = compare_weights(weights1, weights2, args.tolerance)
+    except (FileNotFoundError, ValueError) as error:
+        print(f"Error: {error}")
+        return 1
 
     return 0 if all_match else 1
 
