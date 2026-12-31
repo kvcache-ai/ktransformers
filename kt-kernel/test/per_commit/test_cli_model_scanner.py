@@ -9,7 +9,8 @@ from ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=0.1, suite="default")
 
-from kt_kernel.cli.utils.model_scanner import scan_directory_for_models
+from kt_kernel.cli.utils.environment import format_size_gb
+from kt_kernel.cli.utils.model_scanner import format_size, scan_directory_for_models
 
 
 class TestModelScanner(unittest.TestCase):
@@ -54,6 +55,24 @@ class TestModelScanner(unittest.TestCase):
                 models = scan_directory_for_models(directory, min_file_size_gb=0)
 
                 self.assertEqual(models[directory][3], [f"nonempty.{suffix}"])
+
+    def test_format_size_moves_to_the_next_unit_when_rounding_reaches_1024(self):
+        cases = (
+            (512, "512.0 B"),
+            (1536, "1.5 KB"),
+            (int(42.3 * 1024**3), "42.3 GB"),
+            # 1024**4 - 1 is 1023.99999 GB, which used to print as 1024.0 GB
+            (1024**4 - 1, "1.0 TB"),
+            (1024**3 - 1, "1.0 GB"),
+        )
+        for size, label in cases:
+            with self.subTest(size=size):
+                self.assertEqual(format_size(size), label)
+
+    def test_format_size_gb_moves_to_tb_when_rounding_reaches_1000(self):
+        self.assertEqual(format_size_gb(512.04), "512.0GB")
+        self.assertEqual(format_size_gb(999.96), "1.0TB")
+        self.assertEqual(format_size_gb(1500), "1.5TB")
 
 
 if __name__ == "__main__":
