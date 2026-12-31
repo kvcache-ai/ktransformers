@@ -412,7 +412,9 @@ def get_root_subdirs() -> List[str]:
     return sorted(scan_dirs)
 
 
-def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> Dict[str, tuple]:
+def scan_directory_for_models(
+    directory: str, min_file_size_gb: float = 2.0, max_depth: Optional[int] = None
+) -> Dict[str, tuple]:
     """
     Scan a directory for models using find command with size filter
 
@@ -421,6 +423,7 @@ def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> 
     Args:
         directory: Directory to scan
         min_file_size_gb: Minimum individual file size in GB (default: 2.0)
+        max_depth: Maximum find depth from this directory (None for unlimited)
 
     Returns:
         Dict mapping model_path -> (model_type, size_bytes, file_count, files)
@@ -431,8 +434,12 @@ def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> 
     min_bytes = math.ceil(min_file_size_gb * 1024**3)
     size_filter = f"+{max(0, min_bytes - 1)}c"
 
-    # 1. Find *.gguf files >= 2GB
-    gguf_cmd = ["find", directory, "-name", "*.gguf", "-type", "f", "-size", size_filter, "-printf", "%p\t%s\n"]
+    find_cmd = ["find", directory]
+    if max_depth is not None:
+        find_cmd.extend(["-maxdepth", str(max_depth)])
+
+    # 1. Find matching *.gguf files
+    gguf_cmd = [*find_cmd, "-name", "*.gguf", "-type", "f", "-size", size_filter, "-printf", "%p\t%s\n"]
     result = subprocess.run(gguf_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
 
     # Group by directory
@@ -453,8 +460,8 @@ def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> 
         total_size = sum(size for _, size in files)
         model_info[dir_path] = ("gguf", total_size, len(files), [name for name, _ in files])
 
-    # 2. Find *.safetensors files >= 2GB
-    safetensors_cmd = ["find", directory, "-name", "*.safetensors", "-type", "f", "-size", size_filter, "-printf", "%p\t%s\n"]
+    # 2. Find matching *.safetensors files
+    safetensors_cmd = [*find_cmd, "-name", "*.safetensors", "-type", "f", "-size", size_filter, "-printf", "%p\t%s\n"]
     result = subprocess.run(safetensors_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=120)
 
     # Group by directory
@@ -488,12 +495,12 @@ def scan_all_models_with_info(
     Strategy:
     1. Use provided directories or auto-detect root subdirectories
     2. Scan each directory in parallel (one thread per directory)
-    3. Find large model files (>=2GB)
+    3. Find model files matching the size and depth limits
 
     Args:
         mount_points: Specific directories to scan, or None to auto-detect from / subdirs
-        min_size_gb: Not used anymore (kept for API compatibility)
-        max_depth: Not used anymore (kept for API compatibility)
+        min_size_gb: Minimum individual file size in GB
+        max_depth: Maximum find depth from each scan directory
 
     Returns:
         Dict mapping model_path -> (model_type, size_bytes, file_count, files)
@@ -513,9 +520,8 @@ def scan_all_models_with_info(
     model_info = {}
 
     # Scan each directory in parallel (max 8 concurrent)
-    # Use 2GB threshold to find model files
     with ThreadPoolExecutor(max_workers=min(len(scan_dirs), 8)) as executor:
-        futures = {executor.submit(scan_directory_for_models, d, 2.0): d for d in scan_dirs}
+        futures = {executor.submit(scan_directory_for_models, d, min_size_gb, max_depth): d for d in scan_dirs}
 
         for future in as_completed(futures):
             try:
