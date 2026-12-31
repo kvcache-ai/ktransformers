@@ -4,7 +4,7 @@ Interactive configuration for kt run command - New Implementation.
 Provides step-by-step interactive configuration for running models.
 """
 
-from typing import Optional, List, Dict, Any, Tuple
+from typing import Optional, List, Dict, Any, Tuple, Callable
 from pathlib import Path
 from rich.console import Console
 from rich.table import Table
@@ -12,6 +12,7 @@ from rich.panel import Panel
 from rich.prompt import Prompt, Confirm
 from rich import box
 import torch
+import typer
 
 from kt_kernel.cli.i18n import t
 from kt_kernel.cli.utils.input_validators import (
@@ -55,6 +56,17 @@ def get_gpu_info() -> List[Dict[str, Any]]:
         )
 
     return gpu_info_list
+
+
+KV_CACHE_KEYS = ("kv_cache", "chunk_prefill", "gpu_prefill_threshold")
+
+
+def _flag_or_prompt(explicit: Dict[str, Any], key: str, prompt_fn: Callable, text: str, **kwargs) -> Any:
+    """Return the command-line value for key if one was given, otherwise prompt for it."""
+    if key in explicit:
+        console.print(f"[dim]{text}: {explicit[key]} (from command line)[/dim]")
+        return explicit[key]
+    return prompt_fn(text, **kwargs)
 
 
 def select_model() -> Optional[Any]:
@@ -159,11 +171,12 @@ def select_model() -> Optional[Any]:
     return moe_models[choice - 1]
 
 
-def select_inference_method(model: Any) -> Optional[Dict[str, Any]]:
+def select_inference_method(model: Any, explicit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Step 2: Select inference method.
 
     Args:
         model: Selected UserModel
+        explicit: Values given on the command line
 
     Returns:
         Dict with 'method' (raw/amx/gguf/saved), and method-specific fields, or None if cancelled.
@@ -226,11 +239,11 @@ def select_inference_method(model: Any) -> Optional[Dict[str, Any]]:
     if method == "saved":
         return _select_saved_config(model, saved_configs)
     elif method == "raw":
-        return _configure_raw_inference(model)
+        return _configure_raw_inference(model, explicit)
     elif method == "amx":
-        return _configure_amx_inference(model)
+        return _configure_amx_inference(model, explicit)
     elif method == "gguf":
-        return _configure_gguf_inference(model)
+        return _configure_gguf_inference(model, explicit)
 
     return None
 
@@ -375,8 +388,17 @@ def _build_command_preview(model: Any, cfg: Dict[str, Any]) -> List[str]:
     return lines
 
 
-def _configure_raw_inference(model: Any) -> Dict[str, Any]:
+def _configure_raw_inference(model: Any, explicit: Dict[str, Any]) -> Dict[str, Any]:
     """Configure raw precision inference."""
+    if "kt_method" in explicit:
+        return {
+            "method": "raw",
+            "raw_method": explicit["kt_method"],
+            "kt_method": explicit["kt_method"],
+            "model_path": model.path,
+            "weights_path": model.path,
+        }
+
     console.print()
     console.print("[bold]Select Raw Precision Type:[/bold]")
     console.print()
@@ -406,12 +428,25 @@ def _configure_raw_inference(model: Any) -> Dict[str, Any]:
     }
 
 
-def _configure_amx_inference(model: Any) -> Optional[Dict[str, Any]]:
+def _configure_amx_inference(model: Any, explicit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Configure AMX quantized inference."""
     from kt_kernel.cli.utils.user_model_registry import UserModelRegistry
     from kt_kernel.cli.commands.model import is_amx_weights
 
     registry = UserModelRegistry()
+
+    if "weights_path" in explicit:
+        weights_path = str(explicit["weights_path"])
+        registered = registry.find_by_path(weights_path)
+        quant_method = registered.amx_quant_method if registered else None
+        return {
+            "method": "amx",
+            "kt_method": f"AMX{quant_method.upper()}" if quant_method else "AMXINT4",
+            "model_path": model.path,
+            "weights_path": weights_path,
+            "amx_numa_nodes": is_amx_weights(weights_path)[1],
+        }
+
     all_models = registry.list_models()
 
     # Filter AMX models
@@ -465,8 +500,16 @@ def _configure_amx_inference(model: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def _configure_gguf_inference(model: Any) -> Optional[Dict[str, Any]]:
+def _configure_gguf_inference(model: Any, explicit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Configure GGUF inference."""
+    if "weights_path" in explicit:
+        return {
+            "method": "gguf",
+            "kt_method": "LLAMAFILE",
+            "model_path": model.path,
+            "weights_path": str(explicit["weights_path"]),
+        }
+
     from kt_kernel.cli.utils.user_model_registry import UserModelRegistry
 
     registry = UserModelRegistry()
@@ -506,11 +549,12 @@ def _configure_gguf_inference(model: Any) -> Optional[Dict[str, Any]]:
     }
 
 
-def configure_numa_and_cpu(method_config: Dict[str, Any]) -> Dict[str, int]:
+def configure_numa_and_cpu(method_config: Dict[str, Any], explicit: Dict[str, Any]) -> Dict[str, int]:
     """Step 3: Configure NUMA and CPU threads.
 
     Args:
         method_config: Config from step 2 (may contain amx_numa_nodes hint)
+        explicit: Values given on the command line
 
     Returns:
         Dict with 'numa_nodes' and 'cpu_threads'
@@ -535,7 +579,10 @@ def configure_numa_and_cpu(method_config: Dict[str, Any]) -> Dict[str, int]:
     else:
         default_numa = max_numa
 
-    numa_nodes = prompt_int_with_retry(
+    numa_nodes = _flag_or_prompt(
+        explicit,
+        "numa_nodes",
+        prompt_int_with_retry,
         f"NUMA Nodes (1 to {max_numa})",
         default=default_numa,
         min_val=1,
@@ -543,7 +590,10 @@ def configure_numa_and_cpu(method_config: Dict[str, Any]) -> Dict[str, int]:
     )
 
     default_threads = int(max_cores * 0.8)
-    cpu_threads = prompt_int_with_retry(
+    cpu_threads = _flag_or_prompt(
+        explicit,
+        "cpu_threads",
+        prompt_int_with_retry,
         f"CPU Threads (1 to {max_cores})",
         default=default_threads,
         min_val=1,
@@ -556,11 +606,12 @@ def configure_numa_and_cpu(method_config: Dict[str, Any]) -> Dict[str, int]:
     }
 
 
-def configure_gpu_experts(model: Any) -> int:
+def configure_gpu_experts(model: Any, explicit: Dict[str, Any]) -> int:
     """Step 4: Configure GPU expert count.
 
     Args:
         model: Selected model
+        explicit: Values given on the command line
 
     Returns:
         Number of GPU experts
@@ -584,7 +635,10 @@ def configure_gpu_experts(model: Any) -> int:
     console.print()
 
     default_experts = min(8, num_experts)
-    gpu_experts = prompt_int_with_retry(
+    gpu_experts = _flag_or_prompt(
+        explicit,
+        "gpu_experts",
+        prompt_int_with_retry,
         f"GPU Experts per layer (0 to {num_experts})",
         default=default_experts,
         min_val=0,
@@ -594,17 +648,18 @@ def configure_gpu_experts(model: Any) -> int:
     return gpu_experts
 
 
-def configure_kv_cache(is_raw_inference: bool) -> Optional[Dict[str, int]]:
-    """Step 5: Configure KV Cache (only for raw inference).
+def configure_kv_cache(is_raw_inference: bool, explicit: Dict[str, Any]) -> Dict[str, int]:
+    """Step 5: Configure KV Cache (only prompts for raw inference).
 
     Args:
         is_raw_inference: True if using raw precision inference
+        explicit: Values given on the command line
 
     Returns:
-        Dict with 'kv_cache', 'chunk_prefill', 'gpu_prefill_threshold' or None if not applicable
+        Dict with 'kv_cache', 'chunk_prefill', 'gpu_prefill_threshold' (only those in explicit if not raw)
     """
     if not is_raw_inference:
-        return None
+        return {key: explicit[key] for key in KV_CACHE_KEYS if key in explicit}
 
     console.print()
     console.print(Panel("[bold cyan]Step 5: KV Cache and Prefill Configuration[/bold cyan]", expand=False))
@@ -613,9 +668,15 @@ def configure_kv_cache(is_raw_inference: bool) -> Optional[Dict[str, int]]:
     console.print("[dim]gpu-prefill-token-threshold: maximum length for single layerwise prefill[/dim]")
     console.print()
 
-    kv_cache = prompt_int_with_retry("KV Cache Size (max_total_tokens)", default=32768, min_val=1)
-    chunk_prefill = prompt_int_with_retry("Chunk Prefill Size", default=32768, min_val=1)
-    gpu_prefill_threshold = prompt_int_with_retry("GPU Prefill Token Threshold", default=500, min_val=1)
+    kv_cache = _flag_or_prompt(
+        explicit, "kv_cache", prompt_int_with_retry, "KV Cache Size (max_total_tokens)", default=32768, min_val=1
+    )
+    chunk_prefill = _flag_or_prompt(
+        explicit, "chunk_prefill", prompt_int_with_retry, "Chunk Prefill Size", default=32768, min_val=1
+    )
+    gpu_prefill_threshold = _flag_or_prompt(
+        explicit, "gpu_prefill_threshold", prompt_int_with_retry, "GPU Prefill Token Threshold", default=500, min_val=1
+    )
 
     return {
         "kv_cache": kv_cache,
@@ -633,7 +694,7 @@ def select_gpus_and_tp(
         required_tp_size: If specified, user must select exactly this many GPUs.
                          If None, TP size can be any power of 2.
         saved_mem_fraction: If specified, use this memory fraction instead of prompting.
-                           Used when loading saved configurations.
+                           Used for saved configurations and --mem-fraction-static.
 
     Returns:
         Tuple of (selected_gpu_ids, tp_size, mem_fraction_static)
@@ -644,9 +705,13 @@ def select_gpus_and_tp(
         console.print("[red]No GPUs detected[/red]")
         return [], 0, 0.9
 
+    if required_tp_size is not None and not 1 <= required_tp_size <= len(gpu_info_list):
+        console.print(f"[red]Cannot use TP={required_tp_size} with {len(gpu_info_list)} GPU(s)[/red]")
+        raise typer.Exit(1)
+
     console.print()
     if required_tp_size is not None:
-        console.print(Panel(f"[bold cyan]Select {required_tp_size} GPUs (for saved config)[/bold cyan]", expand=False))
+        console.print(Panel(f"[bold cyan]Select {required_tp_size} GPUs[/bold cyan]", expand=False))
         console.print()
         console.print(f"[yellow]Required TP size: {required_tp_size}[/yellow]")
         console.print(f"[yellow]You must select exactly {required_tp_size} GPU(s)[/yellow]")
@@ -690,11 +755,8 @@ def select_gpus_and_tp(
 
     # Generate default GPU selection
     if required_tp_size is not None:
-        # For saved config: select first N GPUs
-        if required_tp_size <= len(gpu_info_list):
-            default_gpus = ",".join(str(i) for i in range(required_tp_size))
-        else:
-            default_gpus = ",".join(str(i) for i in range(len(gpu_info_list)))
+        # Select first N GPUs
+        default_gpus = ",".join(str(i) for i in range(required_tp_size))
         prompt_text = f"Enter {required_tp_size} GPU ID(s) separated by commas (e.g., 0,1,2,3)"
     else:
         # For new config: select all GPUs
@@ -722,7 +784,7 @@ def select_gpus_and_tp(
     # Memory fraction - use saved value if provided, otherwise prompt
     if saved_mem_fraction is not None:
         mem_fraction = saved_mem_fraction
-        console.print(f"[dim]Using saved memory fraction: {mem_fraction}[/dim]")
+        console.print(f"[dim]Using memory fraction: {mem_fraction}[/dim]")
     else:
         mem_fraction = prompt_float_with_retry(
             "Static Memory Fraction (0.0-1.0)",
@@ -768,8 +830,11 @@ def configure_parsers() -> Dict[str, Optional[str]]:
     }
 
 
-def configure_host_and_port() -> Dict[str, Any]:
+def configure_host_and_port(explicit: Dict[str, Any]) -> Dict[str, Any]:
     """Step 8: Configure host and port with availability check.
+
+    Args:
+        explicit: Values given on the command line
 
     Returns:
         Dict with 'host' and 'port'
@@ -781,11 +846,14 @@ def configure_host_and_port() -> Dict[str, Any]:
     console.print()
 
     # Get host
-    host = Prompt.ask("Server Host", default="0.0.0.0")
+    host = _flag_or_prompt(explicit, "host", Prompt.ask, "Server Host", default="0.0.0.0")
 
     # Get port with availability check
     while True:
-        port = prompt_int_with_retry(
+        port = _flag_or_prompt(
+            explicit,
+            "port",
+            prompt_int_with_retry,
             "Server Port",
             default=30000,
             min_val=1024,
@@ -810,6 +878,7 @@ def configure_host_and_port() -> Dict[str, Any]:
             if found:
                 console.print(f"[yellow]Suggestion:[/yellow] Port {suggested_port} is available")
             console.print()
+            explicit = {}  # Prompt for another port
 
     console.print()
     console.print(f"[green]✓[/green] Server will listen on {host}:{port}")
@@ -870,10 +939,7 @@ def save_config_prompt(model: Any, full_config: Dict[str, Any]) -> bool:
     if full_config.get("raw_method"):
         save_config["raw_method"] = full_config["raw_method"]
 
-    if full_config.get("kv_cache"):
-        save_config["kv_cache"] = full_config["kv_cache"]
-        save_config["chunk_prefill"] = full_config["chunk_prefill"]
-        save_config["gpu_prefill_threshold"] = full_config["gpu_prefill_threshold"]
+    save_config.update({key: full_config[key] for key in KV_CACHE_KEYS if key in full_config})
 
     config_manager.save_config(model.id, save_config)
 
@@ -883,9 +949,12 @@ def save_config_prompt(model: Any, full_config: Dict[str, Any]) -> bool:
     return True
 
 
-def interactive_run_config() -> Optional[Dict[str, Any]]:
+def interactive_run_config(explicit: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
     Main interactive configuration flow for kt run.
+
+    Args:
+        explicit: Values given on the command line, keyed like the returned config. These are not prompted for.
 
     Returns:
         Complete configuration dict or None if cancelled.
@@ -896,9 +965,10 @@ def interactive_run_config() -> Optional[Dict[str, Any]]:
         return None
 
     # Step 2: Select inference method
-    method_config = select_inference_method(model)
+    method_config = select_inference_method(model, explicit)
     if not method_config:
         return None
+    method_config.update(explicit)
 
     # If using saved config, add model object and return directly
     if method_config.get("method") == "saved":
@@ -991,17 +1061,19 @@ def interactive_run_config() -> Optional[Dict[str, Any]]:
         return method_config
 
     # Step 3: Configure NUMA and CPU
-    numa_cpu_config = configure_numa_and_cpu(method_config)
+    numa_cpu_config = configure_numa_and_cpu(method_config, explicit)
 
     # Step 4: Configure GPU experts
-    gpu_experts = configure_gpu_experts(model)
+    gpu_experts = configure_gpu_experts(model, explicit)
 
-    # Step 5: Configure KV Cache (only for raw)
+    # Step 5: Configure KV Cache (only prompts for raw)
     is_raw = method_config.get("method") == "raw"
-    kv_config = configure_kv_cache(is_raw)
+    kv_config = configure_kv_cache(is_raw, explicit)
 
     # Step 6: Select GPUs and TP
-    selected_gpus, tp_size, mem_fraction = select_gpus_and_tp()
+    selected_gpus, tp_size, mem_fraction = select_gpus_and_tp(
+        required_tp_size=explicit.get("tp_size"), saved_mem_fraction=explicit.get("mem_fraction_static")
+    )
     if not selected_gpus:
         return None
 
@@ -1009,7 +1081,7 @@ def interactive_run_config() -> Optional[Dict[str, Any]]:
     parser_config = configure_parsers()
 
     # Step 8: Configure host and port
-    server_config = configure_host_and_port()
+    server_config = configure_host_and_port(explicit)
 
     # Build complete configuration
     full_config = {
@@ -1025,12 +1097,12 @@ def interactive_run_config() -> Optional[Dict[str, Any]]:
         "mem_fraction_static": mem_fraction,
         **parser_config,  # Add parser config
         **server_config,  # Add server config (host, port)
+        **kv_config,
     }
 
     # Add raw-specific config
-    if kv_config:
+    if is_raw:
         full_config["raw_method"] = method_config.get("raw_method")
-        full_config.update(kv_config)
 
     # Step 9: Save configuration
     save_config_prompt(model, full_config)
@@ -1070,9 +1142,11 @@ def _display_config_summary(config: Dict[str, Any]):
     port = config.get("port", 30000)
     console.print(f"  Server:          {host}:{port}")
 
-    if config.get("kv_cache"):
+    if "kv_cache" in config:
         console.print(f"  KV Cache:        {config['kv_cache']}")
+    if "chunk_prefill" in config:
         console.print(f"  Chunk Prefill:   {config['chunk_prefill']}")
+    if "gpu_prefill_threshold" in config:
         console.print(f"  GPU Prefill Thr: {config['gpu_prefill_threshold']}")
 
     # Display parsers if configured

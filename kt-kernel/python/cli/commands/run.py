@@ -221,6 +221,11 @@ def _run_impl(
     settings = get_settings()
     user_registry = UserModelRegistry()
 
+    if weights_path is not None and not weights_path.exists():
+        print_error(t("run_weights_not_found"))
+        console.print(f"  Path: {weights_path}")
+        raise typer.Exit(1)
+
     # Check if we should use interactive mode
     # Interactive mode triggers when:
     # 1. No model specified, OR
@@ -247,7 +252,24 @@ def _run_impl(
         console.print("[bold cyan]═══ Interactive Run Configuration ═══[/bold cyan]")
         console.print()
 
-        config = interactive_run_config()
+        explicit = {
+            "weights_path": weights_path.resolve() if weights_path else None,
+            "gpu_experts": gpu_experts,
+            "cpu_threads": cpu_threads,
+            "tp_size": tensor_parallel_size,
+            "kt_method": kt_method,
+            "kv_cache": max_total_tokens,
+            "chunk_prefill": chunked_prefill_size,
+            "gpu_prefill_threshold": kt_gpu_prefill_threshold,
+            "mem_fraction_static": mem_fraction_static,
+            "host": host,
+            "port": port,
+        }
+        if numa_nodes:
+            explicit["numa_nodes"] = numa_nodes[0] if len(numa_nodes) == 1 else len(numa_nodes)
+        explicit = {key: value for key, value in explicit.items() if value is not None}
+
+        config = interactive_run_config(explicit)
         if config is None:
             # User cancelled
             raise typer.Exit(0)
@@ -261,10 +283,8 @@ def _run_impl(
         # Extract parameters
         gpu_experts = config["gpu_experts"]
         cpu_threads = config["cpu_threads"]
-        if config.get("numa_nodes") is not None:
+        if not numa_nodes and config.get("numa_nodes") is not None:
             numa_nodes = (int(config["numa_nodes"]),)
-        else:
-            numa_nodes = ()
         tensor_parallel_size = config["tp_size"]
 
         # Get kt-method and other method-specific settings
@@ -394,10 +414,6 @@ def _run_impl(
         if weights_path is not None:
             # User explicitly specified weights path
             resolved_weights_path = weights_path
-            if not resolved_weights_path.exists():
-                print_error(t("run_weights_not_found"))
-                console.print(f"  Path: {resolved_weights_path}")
-                raise typer.Exit(1)
             print_info(f"Using quantized weights: {resolved_weights_path}")
         elif quantize:
             # User requested quantization
