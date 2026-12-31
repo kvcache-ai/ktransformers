@@ -5,6 +5,10 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 CPU_DETECT_PATH = Path(__file__).resolve().parents[2] / "python" / "_cpu_detect.py"
 SPEC = importlib.util.spec_from_file_location(
     "kt_cpu_detect_metadata_under_test",

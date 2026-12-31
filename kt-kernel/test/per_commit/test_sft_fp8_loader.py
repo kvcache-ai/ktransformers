@@ -9,6 +9,10 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="default")
+
 safetensors_torch = pytest.importorskip("safetensors.torch")
 
 

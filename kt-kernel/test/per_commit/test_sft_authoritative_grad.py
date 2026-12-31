@@ -15,6 +15,10 @@ from kt_kernel.sft.dist_utils import _distributed_rank_world_size
 from kt_kernel.sft.lora import kt_adapt_peft_lora, sync_kt_lora_gradients, update_kt_lora_pointers
 from kt_kernel.sft.weights import RAWINT4ExpertWeights
 
+from ..ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=30, suite="default")
+
 
 class _TaskRunner:
     def __init__(self):
