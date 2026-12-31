@@ -122,9 +122,9 @@ def parse_args():
     p.add_argument("--compare-amx", action="store_true",
                    help="Also run AMX backend and assert numerical equivalence with AVX2.")
     p.add_argument("--ref-threshold", type=float, default=0.10,
-                   help="Max relative error vs torch reference (default 10%).")
+                   help="Max relative error vs torch reference (default 10%%).")
     p.add_argument("--equiv-threshold", type=float, default=0.01,
-                   help="Max relative error AMX vs AVX2 (default 1%).")
+                   help="Max relative error AMX vs AVX2 (default 1%%).")
     return p.parse_args()
 
 
