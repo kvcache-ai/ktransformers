@@ -35,7 +35,7 @@ huggingface-cli download --resume-download KVCache-ai/Kimi-K2-Instruct-GGUF
 
 ### 3. Install ktransformers
 
-To install KTransformers, follow the official [Installation Guide](https://kvcache-ai.github.io/ktransformers/en/install.html).
+To install KTransformers, follow the official [Installation Guide](https://github.com/kvcache-ai/ktransformers/blob/main/doc/en/install.md).
 
 ### 4. Run Kimi-K2 Inference Server
 
