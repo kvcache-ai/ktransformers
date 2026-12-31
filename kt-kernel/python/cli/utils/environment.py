@@ -499,7 +499,7 @@ def _parse_dmidecode_memory(output: str) -> tuple[Optional[int], Optional[str], 
 
     for line in output.split("\n"):
         line = line.strip()
-        if line.startswith("Speed:") and "MHz" in line:
+        if line.startswith("Speed:") and ("MHz" in line or "MT/s" in line):
             try:
                 # "Speed: 4800 MHz" or "Speed: 4800 MT/s"
                 parts = line.split(":")[1].strip().split()
