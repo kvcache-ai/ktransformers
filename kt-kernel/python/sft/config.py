@@ -368,11 +368,21 @@ class KTConfig:
 
     @classmethod
     def from_object(cls, obj: Any) -> "KTConfig":
-        """Create KTConfig from a mapping or compatible public container."""
+        """Create KTConfig from a mapping or compatible public container.
+
+        Outer weight paths fill missing keys in a nested mapping. A typed
+        KTConfig has already been resolved and needs no path fallbacks.
+        """
         return cls._from_object(obj, seen=set())
 
     @classmethod
-    def _from_object(cls, obj: Any, *, seen: set[int]) -> "KTConfig":
+    def _from_object(
+        cls,
+        obj: Any,
+        *,
+        seen: set[int],
+        path_sources: tuple[Any, ...] = (),
+    ) -> "KTConfig":
         if isinstance(obj, cls):
             return obj
         if isinstance(obj, Mapping):
@@ -409,6 +419,14 @@ class KTConfig:
 
             if isinstance(nested, Mapping):
                 kwargs = cls._validated_mapping(nested)
+                for name in ("kt_weight_path", "kt_non_expert_weight_path"):
+                    if name in kwargs:
+                        continue
+                    for container in (obj, *path_sources):
+                        value = getattr(container, name, None)
+                        if value is not None:
+                            kwargs[name] = value
+                            break
                 for name in (
                     "kt_checkpoint_files",
                     "kt_sharded_metadata",
@@ -419,7 +437,7 @@ class KTConfig:
                         kwargs[name] = value
                 return cls(**kwargs)
 
-            resolved = cls._from_object(nested, seen=seen)
+            resolved = cls._from_object(nested, seen=seen, path_sources=(obj, *path_sources))
             overrides: dict[str, Any] = {}
             for name in (
                 "kt_checkpoint_files",
