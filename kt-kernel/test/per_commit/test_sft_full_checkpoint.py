@@ -257,6 +257,28 @@ class _TinyModel(nn.Module):
         self.model.layers = nn.ModuleList([_TinyLayer()])
 
 
+@pytest.mark.parametrize("nested_text_config", [False, True])
+def test_bf16_wrapping_rejects_unsupported_swiglu_limit(monkeypatch, nested_text_config):
+    model = _TinyModel()
+    model.config.swiglu_limit = 10.0
+    if nested_text_config:
+        model.config = SimpleNamespace(architectures=model.config.architectures, text_config=model.config)
+
+    config = KTConfig(kt_backend="AMXBF16", kt_expert_weight_format="bf16", kt_train_mode="full")
+    monkeypatch.setattr("kt_kernel.experts._create_sft_wrapper", _FakeKTBackend)
+    with pytest.raises(ValueError, match="swiglu_limit=.*AMXBF16_SFT"):
+        wrap_moe_layers_with_kt_wrapper(model, config)
+
+
+@pytest.mark.parametrize("swiglu_limit", [None, 0.0])
+def test_bf16_wrapping_allows_disabled_swiglu_limit(monkeypatch, swiglu_limit):
+    model = _TinyModel()
+    model.config.swiglu_limit = swiglu_limit
+    config = KTConfig(kt_backend="AMXBF16", kt_expert_weight_format="bf16", kt_train_mode="full")
+    monkeypatch.setattr("kt_kernel.experts._create_sft_wrapper", _FakeKTBackend)
+    assert len(wrap_moe_layers_with_kt_wrapper(model, config)) == 1
+
+
 def test_wrapping_uses_full_checkpoint_as_initial_authoritative_source(tmp_path, monkeypatch):
     saved_wrapper = _fake_wrapper(0, fill=6)
     save_kt_moe_to_adapter(SimpleNamespace(_kt_wrappers=[saved_wrapper]), str(tmp_path))

@@ -322,6 +322,7 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
         logger.info(f"Patched KT VLM Conv3D modules: {patched_conv3d}")
     _text_cfg = getattr(model.config, "text_config", model.config)
     hidden_size = _text_cfg.hidden_size
+    swiglu_limit = getattr(_text_cfg, "swiglu_limit", None)
 
     cfg = _get_kt_config(kt_plugin)
     activation_policy = cfg.kt_activation_policy
@@ -995,9 +996,7 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
                     max_cache_depth=getattr(cfg, "kt_max_cache_depth", 2),
                     group_size=32 if expert_weight_format in {"rawint4", "mxfp4"} else 128,
                     zero_point=expert_weight_format not in {"rawint4", "mxfp4"},
-                    swiglu_limit=float(getattr(_text_cfg, "swiglu_limit", 0.0))
-                    if expert_weight_format in {"mxfp4", "rawint4"}
-                    else 0.0,
+                    swiglu_limit=0.0 if swiglu_limit is None else float(swiglu_limit),
                     full_weight_grad=full_weight_grad,
                 )
             except BaseException as exc:
