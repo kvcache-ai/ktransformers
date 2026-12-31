@@ -294,11 +294,13 @@ def _stream_response(
 
     # Performance tracking
     first_token_time = None
+    last_token_time = None
     chunk_count = 0
+    usage = None
 
     try:
         # Start timing before sending request
-        start_time = time.time()
+        start_time = time.perf_counter()
 
         stream = client.chat.completions.create(
             model=model,
@@ -306,44 +308,48 @@ def _stream_response(
             temperature=temperature,
             max_tokens=max_tokens,
             stream=True,
+            stream_options={"include_usage": True},
         )
 
         for chunk in stream:
+            # SGLang sends usage in a final chunk with no choices.
+            if getattr(chunk, "usage", None) is not None and chunk.usage.completion_tokens is not None:
+                usage = chunk.usage
             delta = chunk.choices[0].delta if chunk.choices else None
             if delta:
                 reasoning_delta = getattr(delta, "reasoning_content", None)
-                if reasoning_delta:
+                if reasoning_delta or delta.content:
+                    last_token_time = time.perf_counter()
                     if first_token_time is None:
-                        first_token_time = time.time()
-                    reasoning_content += reasoning_delta
-                    console.print(reasoning_delta, end="", style="dim")
+                        first_token_time = last_token_time
                     chunk_count += 1
 
+                if reasoning_delta:
+                    reasoning_content += reasoning_delta
+                    console.print(reasoning_delta, end="", style="dim")
+
                 if delta.content:
-                    if first_token_time is None:
-                        first_token_time = time.time()
                     content = delta.content
                     response_content += content
                     console.print(content, end="")
-                    chunk_count += 1
 
         console.print()  # Newline after streaming
 
         # Display performance metrics
-        end_time = time.time()
-        if first_token_time and chunk_count > 0:
+        end_time = time.perf_counter()
+        if first_token_time is not None and last_token_time is not None:
             ttft = first_token_time - start_time
             total_time = end_time - start_time
 
-            # Calculate TPOT based on chunks
-            if chunk_count > 1:
-                generation_time = total_time - ttft
-                tpot = generation_time / (chunk_count - 1)
-            else:
-                tpot = 0
+            # Data chunks can contain several tokens. Exclude the trailing usage event from generation time.
+            token_count = usage.completion_tokens if usage is not None else chunk_count
+            tpot = (last_token_time - first_token_time) / (token_count - 1) if token_count > 1 else 0
 
-            # Calculate accurate token counts using tokenizer
-            if tokenizer:
+            if usage is not None:
+                input_tokens = usage.prompt_tokens
+                output_tokens = usage.completion_tokens
+                token_prefix = ""
+            elif tokenizer:
                 input_tokens = _count_tokens_with_tokenizer(messages, tokenizer)
                 output_tokens = _count_tokens_with_tokenizer(
                     [{"role": "assistant", "content": response_content}], tokenizer
