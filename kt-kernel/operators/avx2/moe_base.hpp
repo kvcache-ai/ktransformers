@@ -125,11 +125,15 @@ class AVX2_MOE_BASE {
       owned_aligned_allocs_.push_back(gate_bb_ptr);
       gate_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, gate_bb_ptr));
 
-      void* up_bb_ptr = std::aligned_alloc(
-          64, (buffer_b_required_size(config_.intermediate_size, config_.hidden_size) + 63) & ~63ULL);
-      if (!up_bb_ptr) throw std::runtime_error("aligned_alloc failed for up BufferB");
-      owned_aligned_allocs_.push_back(up_bb_ptr);
-      up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, up_bb_ptr));
+      if (config_.is_gated) {
+        void* up_bb_ptr = std::aligned_alloc(
+            64, (buffer_b_required_size(config_.intermediate_size, config_.hidden_size) + 63) & ~63ULL);
+        if (!up_bb_ptr) throw std::runtime_error("aligned_alloc failed for up BufferB");
+        owned_aligned_allocs_.push_back(up_bb_ptr);
+        up_bb_.push_back(make_buffer_b(config_.intermediate_size, config_.hidden_size, up_bb_ptr));
+      } else {
+        up_bb_.push_back(nullptr);
+      }
 
       void* down_bb_ptr = std::aligned_alloc(
           64, (buffer_b_required_size(config_.hidden_size, config_.intermediate_size) + 63) & ~63ULL);
@@ -288,13 +292,14 @@ class AVX2_MOE_BASE {
     if constexpr (has_fused_prefill()) {
       if (activated_expert > 0) run_fused_prefill(activated_expert, qlen);
     } else {
-      // Gate + Up GEMM
+      // Gate + Up GEMM (single projection when !config_.is_gated)
       int nth = T::recommended_nth(config_.intermediate_size);
+      const int proj_count = config_.is_gated ? 2 : 1;
       pool->do_work_stealing_job(
-          nth * activated_expert * 2, [](int) { T::config(); },
-          [this, nth, qlen](int task_id2) {
-            int task_id = task_id2 / 2;
-            bool do_up = task_id2 % 2;
+          nth * activated_expert * proj_count, [](int) { T::config(); },
+          [this, nth, qlen, proj_count](int task_id2) {
+            int task_id = (proj_count == 2) ? (task_id2 / 2) : task_id2;
+            bool do_up = (proj_count == 2) ? ((task_id2 % 2) != 0) : false;
             int expert_idx = m_expert_id_map_[task_id / nth];
             int ith = task_id % nth;
             derived()->do_gate_up_gemm(do_up, expert_idx, ith, nth, qlen);
@@ -432,11 +437,12 @@ class AVX2_MOE_BASE {
     if constexpr (has_fused_gate_up_decode()) {
       if (activated_expert > 0) run_fused_gate_up_decode(activated_expert, qlen);
     } else {
+      const int proj_count = config_.is_gated ? 2 : 1;
       pool->do_work_stealing_job(
-          nth * activated_expert * 2, [](int) { T::config(); },
-          [this, nth, qlen](int task_id2) {
-            int task_id = task_id2 / 2;
-            bool do_up = task_id2 % 2;
+          nth * activated_expert * proj_count, [](int) { T::config(); },
+          [this, nth, qlen, proj_count](int task_id2) {
+            int task_id = (proj_count == 2) ? (task_id2 / 2) : task_id2;
+            bool do_up = (proj_count == 2) ? ((task_id2 % 2) != 0) : false;
             int expert_idx = m_expert_id_map_[task_id / nth];
             int ith = task_id % nth;
             derived()->do_gate_up_gemm(do_up, expert_idx, ith, nth, qlen);
@@ -550,8 +556,21 @@ class AVX2_MOE_BASE {
       auto [n_start, n_end] = T::split_range_n(config_.intermediate_size, ith, nth);
       const float swiglu_limit = config_.swiglu_limit;
       const float swiglu_alpha = config_.swiglu_alpha;
+      const bool non_gated_relu2 = (!config_.is_gated || config_.act_type == 2);
       for (int i = 0; i < m_local_num_[expert_idx]; i++) {
         ggml_bf16_t* gate_ptr = &m_local_gate_output_ptr_[expert_idx][i * config_.intermediate_size];
+        if (non_gated_relu2) {
+          for (int j = n_start; j < n_end; j++) {
+            float x = GGML_BF16_TO_FP32(gate_ptr[j]);
+            if (swiglu_limit > 0.0f) {
+              x = swiglu_limit * std::tanh(x / swiglu_limit);
+              x = GGML_BF16_TO_FP32(GGML_FP32_TO_BF16(x));
+            }
+            float y = x > 0.0f ? (x * x) : 0.0f;
+            gate_ptr[j] = GGML_FP32_TO_BF16(y);
+          }
+          continue;
+        }
         ggml_bf16_t* up_ptr = &m_local_up_output_ptr_[expert_idx][i * config_.intermediate_size];
         int j = n_start;
         for (; j + 8 <= n_end; j += 8) {

@@ -329,6 +329,17 @@ struct GeneralMOEConfig {
   // both gate and up (±swiglu_limit). 0.0f = disabled (standard silu path).
   float swiglu_alpha = 0.0f;
 
+  // Non-gated MoE support (e.g. Mistral Large 5 / NemoChonk clamped squared-ReLU).
+  // When is_gated == false, only the single up projection (stored in gate_proj / gate_bb_)
+  // and down_proj are allocated and executed; up_proj / up_bb_ are skipped.
+  bool is_gated = true;
+
+  // Activation selector:
+  //   0 = gated SiLU / SwiGLU (or SwiGLU-OAI when swiglu_alpha > 0)
+  //   1 = gated GeLU-tanh
+  //   2 = non-gated soft-clamped squared ReLU: relu(c * tanh(x / c))^2 (c = swiglu_limit)
+  int act_type = 0;
+
   GeneralMOEConfig() {}
 
   GeneralMOEConfig(int expert_num, int routed_expert_num, int hidden_size, int intermediate_size)
