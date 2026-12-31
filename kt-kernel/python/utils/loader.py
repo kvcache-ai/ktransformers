@@ -973,7 +973,6 @@ class GGUFLoader:
                 break
 
         if any(v is None for v in [num_experts, hidden_size, moe_intermediate_size]):
-
             base_key = f"blk.{layer_idx}.ffn_gate_exps.weight"
             if base_key in self.tensor_info:
                 gate_shape = self.tensor_info[base_key]["shape"]
@@ -1072,7 +1071,7 @@ class GGUFLoader:
 class GPTQSafeTensorLoader(FP8SafeTensorLoader):
     """Loader for symmetric GPTQ-Int4 expert weights (qweight + scales, no qzeros).
 
-    Only supports sym=true, desc_act=false GPTQ models.
+    Only supports 4-bit (bits=4), sym=true, desc_act=false GPTQ models.
 
     Tensor keys:
     - qweight: {prefix}.{id}.{proj}.qweight  (int32, packed 8x4-bit along K)
@@ -1080,10 +1079,11 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
     """
 
     def __init__(self, file_path: str):
+        # Validate config metadata before opening shard handles when the path exists.
+        if os.path.exists(file_path):
+            self._verify_gptq_config(file_path)
         # Call FP8SafeTensorLoader init (which calls SafeTensorLoader init + format detection)
         super().__init__(file_path, scale_suffix="scales")
-        # Verify GPTQ config
-        self._verify_gptq_config(file_path)
 
     def _detect_format(self):
         """Override FP8 format detection to look for .qweight instead of .weight."""
@@ -1114,19 +1114,34 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
         print(f"[GPTQSafeTensorLoader] Detected format: {self._detected_format}{vl_str}")
 
     def _verify_gptq_config(self, file_path):
-        """Check that the model uses sym=true, desc_act=false."""
+        """Check that the model uses bits=4, sym=true, desc_act=false."""
         import json
-        import os
 
-        config_path = os.path.join(os.path.dirname(file_path), "config.json")
+        abs_path = os.path.abspath(file_path)
+        base_dir = abs_path if os.path.isdir(abs_path) else os.path.dirname(abs_path)
+        config_path = os.path.join(base_dir, "config.json")
         if not os.path.exists(config_path):
-            # Try parent directory
-            config_path = os.path.join(file_path, "config.json")
+            config_path = os.path.join(os.path.dirname(base_dir), "config.json")
         if os.path.exists(config_path):
             with open(config_path) as f:
                 config = json.load(f)
-            qc = config.get("quantization_config", {})
-            if qc.get("quant_method") == "gptq":
+            if not isinstance(config, dict):
+                return
+            qc = config.get("quantization_config")
+            if not isinstance(qc, dict) or not qc:
+                text_cfg = config.get("text_config")
+                qc = text_cfg.get("quantization_config") if isinstance(text_cfg, dict) else None
+            if (
+                isinstance(qc, dict)
+                and isinstance(qc.get("quant_method"), str)
+                and qc["quant_method"].lower() == "gptq"
+            ):
+                if "bits" in qc:
+                    bits = qc["bits"]
+                    if isinstance(bits, bool) or not isinstance(bits, int) or bits != 4:
+                        raise NotImplementedError(
+                            f"GPTQ bits={bits!r} is not supported. Only 4-bit (bits=4) GPTQ models are supported."
+                        )
                 if qc.get("desc_act", False):
                     raise NotImplementedError(
                         "GPTQ desc_act=true is not supported. Only desc_act=false models are supported."
@@ -1140,9 +1155,42 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
                     f"bits={qc.get('bits')}, group_size={qc.get('group_size')}"
                 )
 
+    @staticmethod
+    def _validate_gptq_qweights(
+        gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor, prefix: str, exp_id: int
+    ) -> None:
+        # Raise TypeError / NotImplementedError (not ValueError / KeyError) so
+        # NativeMoEWrapper.load_weights() does not swallow invalid checkpoints.
+        for proj_name, tensor in (("gate", gate), ("up", up), ("down", down)):
+            if tensor.dtype != torch.int32:
+                raise TypeError(
+                    f"GPTQ_INT4 {prefix}.{exp_id}.{proj_name}.qweight expected torch.int32, got {tensor.dtype}"
+                )
+            if tensor.ndim != 2:
+                raise NotImplementedError(
+                    f"GPTQ_INT4 {prefix}.{exp_id}.{proj_name}.qweight requires 2D 4-bit int32 packing "
+                    f"[K // 8, N], got shape {tuple(tensor.shape)}"
+                )
+        hidden_size = down.shape[1]
+        intermediate_size = gate.shape[1]
+        if (
+            hidden_size <= 0
+            or intermediate_size <= 0
+            or gate.shape != up.shape
+            or hidden_size % 8 != 0
+            or intermediate_size % 8 != 0
+            or gate.shape[0] != hidden_size // 8
+            or down.shape[0] != intermediate_size // 8
+        ):
+            raise NotImplementedError(
+                f"GPTQ_INT4 {prefix}.{exp_id} requires 4-bit int32 packing [K // 8, N], got "
+                f"gate={tuple(gate.shape)}, up={tuple(up.shape)}, down={tuple(down.shape)}"
+            )
+
     def load_experts(self, base_key: str, device: str = "cpu"):
         """Load GPTQ expert qweight and scales.
 
+        Validates qweight dtype/packing here; scales dtype/shape are validated in NativeMoEWrapper.
         Returns dict with keys: gate, up, down (qweight int32), gate_scale, up_scale, down_scale (fp32).
         """
         experts_prefix_candidates = self._get_experts_prefix_candidates(base_key)
@@ -1176,6 +1224,9 @@ class GPTQSafeTensorLoader(FP8SafeTensorLoader):
             down_weights[exp_id] = self.load_tensor(
                 f"{experts_prefix}.{exp_id}.{down_name}.qweight", device
             ).contiguous()
+            self._validate_gptq_qweights(
+                gate_weights[exp_id], up_weights[exp_id], down_weights[exp_id], experts_prefix, exp_id
+            )
 
             gate_scales[exp_id] = (
                 self.load_tensor(f"{experts_prefix}.{exp_id}.{gate_name}.scales", device).float().contiguous()
