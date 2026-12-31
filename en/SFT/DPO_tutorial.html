@@ -35,7 +35,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-7c7cefa2.js";
+            window.path_to_searchindex_js = "../../searchindex-ac36fea9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-56f4e97a.js"></script>
@@ -278,7 +278,7 @@ kt_optimize_rule: examples/kt_optimize_rules/DeepSeek-V2-Lite-Chat-sft-amx.yaml
 cpu_infer: 64
 chunk_size: 8192
 </code></pre>
-<p>For more details about –kt_optimize_rule, please refer to https://github.com/kvcache-ai/ktransformers/blob/main/doc/en/KTransformers-Fine-Tuning_User-Guide.md</p>
+<p>See the <a href="./KTransformers-Fine-Tuning_User-Guide.html">fine-tuning user guide</a> for details on <code>kt_optimize_rule</code>.</p>
 <p>Then, you can use the lora adapter saved in <code>saves/Kllama_deepseekV2_DPO</code> for inference the same as the sft training. For example,</p>
 <pre><code class="language-YAML">model_name_or_path: DeepSeek-V2-Lite-Chat 
 adapter_name_or_path: saves/Kllama_deepseekV2_DPO

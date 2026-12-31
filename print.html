@@ -36,7 +36,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-7c7cefa2.js";
+            window.path_to_searchindex_js = "searchindex-ac36fea9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-56f4e97a.js"></script>
@@ -234,7 +234,7 @@
 <li><strong>Apr 2, 2025</strong>: Support Multi-concurrency. (<a href="doc/en/balance-serve.html">Tutorial</a>).</li>
 <li><strong>Mar 15, 2025</strong>: Support ROCm on AMD GPU (<a href="doc/en/ROCm.html">Tutorial</a>).</li>
 <li><strong>Mar 5, 2025</strong>: Support unsloth 1.58/2.51 bits weights and <a href="doc/en/fp8_kernel.html">IQ1_S/FP8 hybrid</a> weights. Support 139K <a href="doc/en/DeepseekR1_V3_tutorial.html#v022--v023-longer-context--fp8-kernel">Longer Context</a> for DeepSeek-V3 and R1 in 24GB VRAM.</li>
-<li><strong>Feb 25, 2025</strong>: Support <a href="doc/en/fp8_kernel.html">FP8 GPU kernel</a> for DeepSeek-V3 and R1; <a href="doc/en/DeepseekR1_V3_tutorial.html#v022-longer-context">Longer Context</a>.</li>
+<li><strong>Feb 25, 2025</strong>: Support <a href="doc/en/fp8_kernel.html">FP8 GPU kernel</a> for DeepSeek-V3 and R1; <a href="doc/en/DeepseekR1_V3_tutorial.html#v022--v023-longer-context--fp8-kernel">Longer Context</a>.</li>
 <li><strong>Feb 15, 2025</strong>: Longer Context (from 4K to 8K for 24GB VRAM) &amp; Slightly Faster Speed （+15%, up to 16 Tokens/s), update <a href="doc/en/DeepseekR1_V3_tutorial.html">docs</a> and <a href="https://kvcache-ai.github.io/ktransformers/">online books</a>.</li>
 <li><strong>Feb 10, 2025</strong>: Support Deepseek-R1 and V3 on single (24GB VRAM)/multi gpu and 382G DRAM, up to 3~28x speedup. For detailed show case and reproduction tutorial, see <a href="doc/en/DeepseekR1_V3_tutorial.html">here</a>.</li>
 <li><strong>Aug 28, 2024</strong>: Decrease DeepseekV2’s required VRAM from 21G to 11G.</li>
@@ -720,7 +720,7 @@ NUMA node(s):                            2
 <li><code>--kt-threadpool-count 2</code>: 2 NUMA nodes detected (dual-socket system)</li>
 <li><code>--kt-num-gpu-experts 32</code>: With 24GB GPU memory, we can fit ~32 experts on GPU for this model (varies by model architecture and actual memory usage)</li>
 <li><code>--kt-max-deferred-experts-per-token 2</code>: Enable pipelined execution; allows CPU to process next batch while GPU completes current batch</li>
-<li><code>--kt-gpu-prefill-token-threshold 2048</code>: Use layerwise prefill strategy when token count exceeds 2048 (for native backends only)</li>
+<li><code>--kt-gpu-prefill-token-threshold 2048</code> enables layerwise GPU prefill for batches of at least 2,048 tokens on supported backends.</li>
 </ul>
 <hr>
 <h4 id="option-a-native-backend-bf16"><a class="header" href="#option-a-native-backend-bf16">Option A: Native Backend (BF16)</a></h4>
@@ -888,18 +888,16 @@ huggingface-cli download Qwen/Qwen3-30B-A3B --local-dir /mnt/data/models/Qwen3-3
 </ul>
 </li>
 <li>
-<p><strong><code>kt-gpu-prefill-token-threshold</code></strong> (FP8 and RAWINT4 only): Controls prefill strategy for native FP8 and INT4 inference:</p>
+<p><strong><code>kt-gpu-prefill-token-threshold</code></strong> controls layerwise GPU prefill on supported backends, including FP8 and RAWINT4. Set it to <code>0</code> to disable this path.</p>
 <ul>
-<li><strong>≤ threshold</strong>: Uses hybrid CPU+GPU prefill. No extra VRAM needed, but performance degrades slowly as token count increases.</li>
-<li><strong>&gt; threshold</strong>: Uses layerwise GPU prefill. Performance scales better with longer sequences, but requires one MoE layer extra VRAM (e.g., ~9GB+ for Kimi-K2-Thinking and ~3.6GB for MiniMax-M2.1).</li>
-<li>Only applicable when <code>--kt-method RAWINT4</code> or <code>--kt-method FP8</code> is used.</li>
+<li><strong>Below a positive threshold</strong>, prefill uses both the CPU and GPU.</li>
+<li><strong>At or above a positive threshold</strong>, the GPU processes one full MoE layer at a time. This requires extra VRAM for one layer (about 9 GB for Kimi-K2-Thinking and 3.6 GB for MiniMax-M2.1).</li>
 </ul>
 </li>
 <li>
 <p><strong><code>kt-enable-dynamic-expert-update</code></strong>: Enables dynamic expert placement updates during inference.</p>
 <ul>
-<li>During layerwise prefill, the system collects actual routing statistics and redistributes GPU experts accordingly.</li>
-<li>Requires <code>--kt-gpu-prefill-token-threshold</code> to be set, and prefill length must be ≥ the threshold value.</li>
+<li>Each eligible layerwise prefill updates GPU expert placement using that batch’s routing counts. The MXFP4 prefill path skips this update.</li>
 <li>Particularly effective at lower GPU expert ratios (10%-70%), where it can significantly outperform static strategies.</li>
 <li>See <a href="en/doc/en/kt-kernel/experts-sched-Tutorial.html">Expert Scheduling Tutorial</a> for benchmarks and details.</li>
 </ul>
@@ -916,8 +914,9 @@ huggingface-cli download Qwen/Qwen3-30B-A3B --local-dir /mnt/data/models/Qwen3-3
 </li>
 </ul>
 <h2 id="direct-python-api-usage"><a class="header" href="#direct-python-api-usage">Direct Python API Usage</a></h2>
-<p>For standalone usage without SGLang, you can use KT-Kernel directly via Python API:</p>
-<pre><code class="language-python">from kt_kernel import KTMoEWrapper
+<p>You can call KT-Kernel’s MoE layer operator directly from Python without SGLang. The caller supplies the layer weights, hidden states, and top-k routing IDs and weights. The wrapper does not load or run a complete language model.</p>
+<pre><code class="language-python">import torch
+from kt_kernel import KTMoEWrapper
 
 # Initialize the MoE wrapper
 wrapper = KTMoEWrapper(
@@ -926,7 +925,7 @@ wrapper = KTMoEWrapper(
     num_experts_per_tok=2,
     hidden_size=4096,
     moe_intermediate_size=14336,
-    num_gpu_experts=2,
+    gpu_experts_mask=None,  # Run all eight experts on the CPU.
     cpuinfer_threads=32,
     threadpool_count=2,
     weight_path="/path/to/weights",
@@ -934,11 +933,11 @@ wrapper = KTMoEWrapper(
     method="AMXINT4"  # Options: "AMXINT4", "AMXINT8", "LLAMAFILE"
 )
 
-# Load weights (from disk - pre-quantized)
-wrapper.load_weights(physical_to_logical_map)
+# Use an identity mapping when physical and logical expert IDs match.
+physical_to_logical_map = torch.arange(8, dtype=torch.int64, device="cpu")
 
-# Or load weights from tensors (online quantization)
-wrapper.load_weights_from_tensors(gate_proj, up_proj, down_proj, physical_to_logical_map)
+# Load existing quantized weights from weight_path.
+wrapper.load_weights(physical_to_logical_map)
 
 # Run inference
 output = wrapper.forward(hidden_states, topk_ids, topk_weights, cuda_stream)
@@ -948,6 +947,10 @@ wrapper.submit_forward(hidden_states, topk_ids, topk_weights, cuda_stream)
 # ... do other work ...
 output = wrapper.sync_forward(hidden_states, cuda_stream)
 </code></pre>
+<p>For <code>AMXINT4</code> or <code>AMXINT8</code>, if you have BF16 or FP16 projection tensors instead of pre-quantized weights, replace the <code>load_weights</code> call with:</p>
+<pre><code class="language-python">wrapper.load_weights_from_tensors(gate_proj, up_proj, down_proj, physical_to_logical_map)
+</code></pre>
+<p>This quantizes the weights and saves them under <code>weight_path</code>. Use a writable path for this step.</p>
 <h3 id="advanced-options"><a class="header" href="#advanced-options">Advanced Options</a></h3>
 <pre><code class="language-python"># Initialize with additional options
 wrapper = KTMoEWrapper(
@@ -956,7 +959,7 @@ wrapper = KTMoEWrapper(
     num_experts_per_tok=2,
     hidden_size=4096,
     moe_intermediate_size=14336,
-    num_gpu_experts=2,
+    gpu_experts_mask=None,
     cpuinfer_threads=32,
     threadpool_count=2,
     weight_path="/path/to/weights",
@@ -2126,7 +2129,7 @@ use_cpu: false
 <h2 id="prerequisites-1"><a class="header" href="#prerequisites-1">Prerequisites</a></h2>
 <p>Before starting, ensure you have:</p>
 <ol>
-<li><strong>A Linux x86-64 server</strong> with glibc 2.35+, Python 3.11, a C++20-capable compiler, and eight NVIDIA GPUs supporting BF16. The scheduler was benchmarked on RTX 5090 and RTX 4090 servers with AVX512 or AMX CPUs.</li>
+<li><strong>A Linux x86-64 server</strong> with glibc 2.35 or later, Python 3.11 or 3.12, a CPU with AVX-512 BF16 or AMX BF16, and eight NVIDIA GPUs with native BF16 support.</li>
 <li><strong>Sufficient host RAM and shared memory.</strong> GLM-4.5-Air needs approximately <strong>400 GB of shared memory for expert weights and gradients</strong>, plus buffers and activations. The 5090 reference server has approximately 1.5 TiB RAM. A <code>/dev/shm</code> limit of 512 GiB is a starting point, provided enough physical RAM is available.</li>
 <li><strong>Persistent storage</strong> for the original model, environment, and training output. Allow roughly 500 GiB for the BF16 model, one weight-only output, and working space; additional checkpoints need more.</li>
 </ol>
@@ -2138,7 +2141,8 @@ df -h /dev/shm .
 </code></pre>
 <p>For containers, configure shared memory when creating the container, for example with <code>--shm-size=512g</code>. All training processes must share the same <code>/dev/shm</code> mount. Increasing this limit does not increase physical RAM.</p>
 <h3 id="install-the-training-environment"><a class="header" href="#install-the-training-environment">Install the training environment</a></h3>
-<p>Create a working directory on persistent storage. Run all commands below from this directory, in the same terminal.</p>
+<p>The <a href="https://github.com/kvcache-ai/ktransformers/releases/tag/v0.7.3">KTransformers 0.7.3 release</a> includes on-demand GPU experts in the <code>kt-kernel</code> wheel. The <code>sft</code> extra installs the matching kernel, PyTorch and training packages. No source build is required.</p>
+<p>Create a fresh virtual environment on persistent storage. For Python 3.12, replace <code>python3.11</code> with <code>python3.12</code>. Run the rest of the tutorial from this directory in the same terminal.</p>
 <pre><code class="language-bash">mkdir kt-gpu-experts-tutorial
 cd kt-gpu-experts-tutorial
 python3.11 -m venv .venv
@@ -2147,38 +2151,29 @@ unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1
 
 python -m pip install --upgrade pip
-python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
-  torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1
-python -m pip install 'ktransformers[sft]==0.7.2'
-python -m pip install 'setuptools&gt;=77' wheel 'cmake&gt;=3.16,&lt;4' pybind11 ninja
-</code></pre>
-<p>The SFT package installs the matching LLaMA-Factory, Transformers, Accelerate, PEFT, and TRL variants. Keep these versions together.</p>
-<p><strong>Install the current kernel from source.</strong> The published <code>0.7.2</code> wheel predates on-demand GPU experts.</p>
-<p>On Debian/Ubuntu, install the build prerequisites if needed:</p>
-<pre><code class="language-bash">sudo apt-get update
-sudo apt-get install -y build-essential git pkg-config libhwloc-dev libnuma-dev
-</code></pre>
-<pre><code class="language-bash">git clone https://github.com/kvcache-ai/ktransformers.git
-git -C ktransformers submodule update --init --recursive \
-  third_party/llama.cpp third_party/pybind11
-
-CPUINFER_CPU_INSTRUCT=NATIVE CPUINFER_USE_CUDA=0 CPUINFER_PARALLEL=8 \
-  python -m pip install --no-deps --no-build-isolation --force-reinstall \
-  ./ktransformers/kt-kernel
+python -m pip install 'ktransformers[sft]==0.7.3'
 python -m pip check
 </code></pre>
-<p>Build on the training server so <code>NATIVE</code> selects its CPU instructions. <code>CPUINFER_USE_CUDA=0</code> disables the extension’s CUDA inference kernels; GPU expert training uses CUDA PyTorch. Install the <code>kt-kernel</code> subdirectory as shown to preserve the companion packages.</p>
-<p>Verify that the new modules and CUDA are available:</p>
-<pre><code class="language-bash">python - &lt;&lt;'PY'
+<p>Verify the package versions, GPU expert imports and native BF16 support on GPUs 0–7:</p>
+<pre><code class="language-bash">CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python - &lt;&lt;'PY'
+from importlib.metadata import version
+
 import torch
 from kt_kernel.sft import gpu_offload, shm_hub
 from accelerate.utils.dataclasses import KTransformersPlugin
+
+for package in ('ktransformers', 'kt-kernel'):
+    installed = version(package)
+    print(package, installed)
+    assert installed == '0.7.3', f'Expected {package}==0.7.3, found {installed}'
 
 print('GPU experts:', gpu_offload.__file__)
 print('Shared-memory hub:', shm_hub.__file__)
 print('CUDA:', torch.version.cuda, 'GPUs:', torch.cuda.device_count())
 assert torch.cuda.is_available() and torch.cuda.device_count() &gt;= 8
-assert torch.cuda.is_bf16_supported()
+for device in range(8):
+    with torch.cuda.device(device):
+        assert torch.cuda.is_bf16_supported(including_emulation=False), f'GPU {device} lacks native BF16'
 PY
 </code></pre>
 <h2 id="step-1-download-model-weights"><a class="header" href="#step-1-download-model-weights">Step 1: Download Model Weights</a></h2>
@@ -2289,7 +2284,7 @@ use_cpu: false
 <p>Keep all KT settings in the training YAML. Accelerate handles GPU process launching and FSDP2; KT manages the routed experts in CPU memory.</p>
 <h2 id="step-4-start-training"><a class="header" href="#step-4-start-training">Step 4: Start Training</a></h2>
 <p>KT enables on-demand GPU experts by default for BF16 Full training with legacy weights and non-reentrant GPU gradient checkpointing. Both CPU activation policies work. The job needs an initialized single-node process group with multiple CUDA ranks (<code>LOCAL_WORLD_SIZE=WORLD_SIZE</code>) and enough free shared memory for the weights, gradients and buffers. Other configurations keep their existing defaults, including LoRA and Hybrid.</p>
-<p>Leave both flags unset for automatic selection. Set <code>KT_GPU_EXPERTS=0</code> before launch to opt out. Setting either flag explicitly preserves manual control, including hub-only mode with <code>KT_SHM_HUB=1</code>. Use the same settings on every rank.</p>
+<p>Keep <code>gradient_accumulation_steps: 1</code> and leave <code>KT_SHM_HUB</code> and <code>KT_GPU_EXPERTS</code> unset for automatic selection. To measure a baseline with GPU experts disabled, uncomment the <code>export KT_GPU_EXPERTS=0</code> line below. For hub-only mode, set <code>KT_SHM_HUB=1</code> after the <code>unset</code> commands. Use the same settings on every rank.</p>
 <p>Launch training on GPUs 0–7:</p>
 <pre><code class="language-bash">export CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export USE_KT=1
@@ -2297,7 +2292,8 @@ unset KT_SHM_HUB KT_GPU_EXPERTS
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 unset KT_GPU_EXPERTS_TOPK KT_GPU_EXPERTS_LAYERS
 unset FORCE_TORCHRUN USE_MCA USE_MEGATRON_BRIDGE USE_V1
-unset FSDP_ACTIVATION_CHECKPOINTING
+unset FSDP_ACTIVATION_CHECKPOINTING ACCELERATE_GRADIENT_ACCUMULATION_STEPS
+# export KT_GPU_EXPERTS=0
 
 export KT_SHM_TAG="glm-full-$(date +%Y%m%d-%H%M%S)-$$"
 export KT_RUN_DIR="$PWD/outputs/$KT_SHM_TAG"
@@ -2355,7 +2351,7 @@ PY
 <p>The default scheduler coefficients were calibrated on the RTX 5090 reference server. Other machines can tune <code>KT_GPU_EXPERTS_C_CPU</code>, <code>KT_GPU_EXPERTS_C_GPU</code>, <code>KT_GPU_EXPERTS_P</code>, and <code>KT_GPU_EXPERTS_Q</code> using per-layer timings. Start with the defaults and compare performance on your own workload.</p>
 <h2 id="troubleshooting"><a class="header" href="#troubleshooting">Troubleshooting</a></h2>
 <p><strong>The GPU expert modules cannot be imported</strong></p>
-<p>Reinstall <code>./ktransformers/kt-kernel</code> in the active environment and repeat the import check. A source build can report the same version as the installed wheel.</p>
+<p>Run <code>python -m pip show ktransformers kt-kernel</code> and check that both packages are version <code>0.7.3</code> in the active virtual environment. If you previously installed a kernel from source, <a href="#install-the-training-environment">install the training environment</a> in a fresh directory and repeat the checks.</p>
 <p><strong>No GPU expert activity appears</strong></p>
 <p>Check the <code>KT on-demand GPU experts</code> startup log, shared memory and launcher settings. The scheduler may choose CPU for every expert. For short inputs, try <code>export KT_GPU_EXPERTS_TOPK=8</code> after the <code>unset</code> commands and before launching a new run. This assigns up to eight active experts per layer across all GPUs. Run <code>unset KT_GPU_EXPERTS_TOPK</code> afterward to restore automatic scheduling.</p>
 <p><strong>Shared-memory allocation or <code>cudaHostRegister</code> fails</strong></p>
@@ -3293,7 +3289,7 @@ kt_optimize_rule: examples/kt_optimize_rules/DeepSeek-V2-Lite-Chat-sft-amx.yaml
 cpu_infer: 64
 chunk_size: 8192
 </code></pre>
-<p>For more details about –kt_optimize_rule, please refer to https://github.com/kvcache-ai/ktransformers/blob/main/doc/en/KTransformers-Fine-Tuning_User-Guide.md</p>
+<p>See the <a href="#ktransformers-fine-tuning--llama-factory-integration--user-guide">fine-tuning user guide</a> for details on <code>kt_optimize_rule</code>.</p>
 <p>Then, you can use the lora adapter saved in <code>saves/Kllama_deepseekV2_DPO</code> for inference the same as the sft training. For example,</p>
 <pre><code class="language-YAML">model_name_or_path: DeepSeek-V2-Lite-Chat 
 adapter_name_or_path: saves/Kllama_deepseekV2_DPO
