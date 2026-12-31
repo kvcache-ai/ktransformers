@@ -242,6 +242,73 @@ def _validate_intel_npu_prefill(
                 raise ValueError(f"{mode} requires --disable-cuda-graph or --cuda-graph-bs 1 with chunk 2048")
 
 
+def _validate_gptq_int4_tensors(
+    gate_weights,
+    up_weights,
+    down_weights,
+    gate_scales,
+    up_scales,
+    down_scales,
+    hidden_size: int,
+    intermediate_size: int,
+    method: str = "GPTQ_INT4",
+) -> int:
+    if hidden_size <= 0 or intermediate_size <= 0 or hidden_size % 8 != 0 or intermediate_size % 8 != 0:
+        raise ValueError(
+            f"{method} requires positive hidden_size and intermediate_size divisible by 8, "
+            f"got hidden_size={hidden_size}, intermediate_size={intermediate_size}"
+        )
+    lists = (gate_weights, up_weights, down_weights, gate_scales, up_scales, down_scales)
+    num_experts = len(gate_weights)
+    if num_experts == 0 or any(len(seq) != num_experts for seq in lists):
+        raise ValueError(
+            f"{method} requires non-empty expert weight/scale lists of matching length, "
+            f"got {[len(seq) for seq in lists]}"
+        )
+    if gate_scales[0].ndim != 2 or gate_scales[0].shape[0] <= 0:
+        raise ValueError(
+            f"{method} gate_scales[0] must be 2D with positive group count, got shape {tuple(gate_scales[0].shape)}"
+        )
+    num_groups = gate_scales[0].shape[0]
+    if hidden_size % num_groups != 0:
+        raise ValueError(f"{method} hidden_size={hidden_size} is not divisible by num_groups={num_groups}")
+    actual_gs = hidden_size // num_groups
+    if actual_gs % 8 != 0:
+        raise ValueError(f"{method} requires group_size divisible by 8, got group_size={actual_gs}")
+    if intermediate_size % actual_gs != 0:
+        raise ValueError(f"{method} intermediate_size={intermediate_size} is not divisible by group_size={actual_gs}")
+
+    expected_gu_qw = (hidden_size // 8, intermediate_size)
+    expected_down_qw = (intermediate_size // 8, hidden_size)
+    expected_gu_sc = (hidden_size // actual_gs, intermediate_size)
+    expected_down_sc = (intermediate_size // actual_gs, hidden_size)
+    for exp_id in range(num_experts):
+        for name, tensor, expected_shape in (
+            ("gate_weights", gate_weights[exp_id], expected_gu_qw),
+            ("up_weights", up_weights[exp_id], expected_gu_qw),
+            ("down_weights", down_weights[exp_id], expected_down_qw),
+        ):
+            if tensor.dtype != torch.int32:
+                raise TypeError(f"{method} {name}[{exp_id}] expected torch.int32, got {tensor.dtype}")
+            if tuple(tensor.shape) != expected_shape:
+                raise ValueError(
+                    f"{method} {name}[{exp_id}] requires 4-bit int32 packing [K // 8, N] "
+                    f"with shape {expected_shape}, got {tuple(tensor.shape)}"
+                )
+        for name, tensor, expected_shape in (
+            ("gate_scales", gate_scales[exp_id], expected_gu_sc),
+            ("up_scales", up_scales[exp_id], expected_gu_sc),
+            ("down_scales", down_scales[exp_id], expected_down_sc),
+        ):
+            if tensor.dtype != torch.float32:
+                raise TypeError(f"{method} {name}[{exp_id}] expected torch.float32, got {tensor.dtype}")
+            if tuple(tensor.shape) != expected_shape:
+                raise ValueError(
+                    f"{method} {name}[{exp_id}] expected shape {expected_shape}, got {tuple(tensor.shape)}"
+                )
+    return actual_gs
+
+
 def _select_gptq_int4_backend(group_size: Optional[int] = None):
     forced = os.getenv("KT_GPTQ_INT4_BACKEND", "").strip().lower()
     avxvnni_group_supported = _supports_avxvnni256_gptq_int4_group_size(group_size)
@@ -1138,9 +1205,17 @@ class NativeMoEWrapper(BaseMoEWrapper):
             self.moe = AMXFP8PerChannel_MOE(moe_config)
         elif self.method == "GPTQ_INT4":
             # GPTQ symmetric INT4: qweight (int32) + scales (fp32)
-            group_size = self.gate_scales[0].shape[0]  # scales shape [K/gs, N], first dim = num_groups
-            # hidden_size / num_groups = group_size
-            actual_gs = self.hidden_size // group_size
+            actual_gs = _validate_gptq_int4_tensors(
+                self.gate_weights,
+                self.up_weights,
+                self.down_weights,
+                self.gate_scales,
+                self.up_scales,
+                self.down_scales,
+                self.hidden_size,
+                self.moe_intermediate_size,
+                method=self.method,
+            )
             moe_config.quant_config.bits = 4
             moe_config.quant_config.group_size = actual_gs
             moe_config.quant_config.zero_point = False
@@ -1157,8 +1232,17 @@ class NativeMoEWrapper(BaseMoEWrapper):
         elif self.method == "SYCL_GPTQ_INT4":
             # Same symmetric GPTQ tensor layout as GPTQ_INT4; execution is on
             # the selected SYCL device.
-            num_groups = self.gate_scales[0].shape[0]
-            actual_gs = self.hidden_size // num_groups
+            actual_gs = _validate_gptq_int4_tensors(
+                self.gate_weights,
+                self.up_weights,
+                self.down_weights,
+                self.gate_scales,
+                self.up_scales,
+                self.down_scales,
+                self.hidden_size,
+                self.moe_intermediate_size,
+                method=self.method,
+            )
             moe_config.quant_config.bits = 4
             moe_config.quant_config.group_size = actual_gs
             moe_config.quant_config.zero_point = False
