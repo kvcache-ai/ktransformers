@@ -30,13 +30,49 @@ REVERSE_AWQ_PACK_ORDER = [0, 4, 1, 5, 2, 6, 3, 7]
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _parse_fp8_block_size(block_size) -> tuple[int, int]:
+    """Validate and normalize an FP8 block size to a positive power-of-two (block_m, block_n) pair."""
+    if isinstance(block_size, int) and not isinstance(block_size, bool):
+        block_m = block_n = block_size
+    elif isinstance(block_size, (list, tuple)) and len(block_size) == 2:
+        block_m, block_n = block_size
+        if (
+            isinstance(block_m, bool)
+            or isinstance(block_n, bool)
+            or not isinstance(block_m, int)
+            or not isinstance(block_n, int)
+        ):
+            raise ValueError(
+                f"Invalid weight_block_size format: {block_size}. "
+                "Expected two positive power-of-two integers, e.g., [128, 128]"
+            )
+    else:
+        raise ValueError(
+            f"Invalid weight_block_size format: {block_size}. "
+            "Expected an integer or list/tuple of two integers, e.g., [128, 128]"
+        )
+    if block_m <= 0 or block_n <= 0 or (block_m & (block_m - 1)) != 0 or (block_n & (block_n - 1)) != 0:
+        raise ValueError(
+            f"Invalid weight_block_size: {block_size}. Block dimensions must be positive powers of two."
+        )
+    return block_m, block_n
+
+
 @triton.jit
-def weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.constexpr):
+def weight_dequant_kernel(
+    x_ptr,
+    s_ptr,
+    y_ptr,
+    M,
+    N,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+):
     pid_m = tl.program_id(axis=0)
     pid_n = tl.program_id(axis=1)
-    n = tl.cdiv(N, BLOCK_SIZE)
-    offs_m = pid_m * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    offs_n = pid_n * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    n = tl.cdiv(N, BLOCK_SIZE_N)
+    offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
+    offs_n = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     offs = offs_m[:, None] * N + offs_n[None, :]
     mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
     x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)
@@ -45,13 +81,23 @@ def weight_dequant_kernel(x_ptr, s_ptr, y_ptr, M, N, BLOCK_SIZE: tl.constexpr):
     tl.store(y_ptr + offs, y, mask=mask)
 
 
-def weight_dequant(x: torch.Tensor, s: torch.Tensor, block_size: int = 128) -> torch.Tensor:
+def weight_dequant(
+    x: torch.Tensor, s: torch.Tensor, block_size: int | list[int] | tuple[int, int] = 128
+) -> torch.Tensor:
     assert x.is_contiguous() and s.is_contiguous()
     assert x.dim() == 2 and s.dim() == 2
+    block_m, block_n = _parse_fp8_block_size(block_size)
     M, N = x.size()
+    expected_scale_shape = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    if tuple(s.shape) != expected_scale_shape:
+        raise ValueError(
+            f"FP8 scale shape mismatch for weight shape {(M, N)} and block_size={(block_m, block_n)}: "
+            f"expected {expected_scale_shape}, got {tuple(s.shape)}"
+        )
     y = torch.empty_like(x, dtype=torch.get_default_dtype())
-    grid = lambda meta: (triton.cdiv(M, meta["BLOCK_SIZE"]), triton.cdiv(N, meta["BLOCK_SIZE"]))
-    weight_dequant_kernel[grid](x, s, y, M, N, BLOCK_SIZE=block_size)
+    if M == 0 or N == 0:
+        return y
+    weight_dequant_kernel[expected_scale_shape](x, s, y, M, N, BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=block_n)
     return y
 
 
@@ -125,8 +171,9 @@ def load_model_config(input_path: str, input_type: str = None) -> Dict:
                 f"Invalid weight_block_size format: {weight_block_size}. "
                 "Expected a list of two integers, e.g., [128, 128]"
             )
+        block_m, block_n = _parse_fp8_block_size(weight_block_size)
 
-        model_config["fp8_weight_block_size"] = weight_block_size
+        model_config["fp8_weight_block_size"] = [block_m, block_n]
         print(f"FP8 quantization config detected:")
         print(f"  format: {quant_config.get('fmt', 'unknown')}")
         print(f"  weight_block_size: {weight_block_size}")
@@ -624,7 +671,7 @@ class OnlineQuantConverter(ConverterBase):
 
         # For FP8, get block size from model_config
         if input_type == "fp8":
-            self.fp8_block_size = model_config.get("fp8_weight_block_size", [128, 128])
+            self.fp8_block_size = list(_parse_fp8_block_size(model_config.get("fp8_weight_block_size", [128, 128])))
         else:
             self.fp8_block_size = None
 
@@ -919,6 +966,7 @@ class OnlineQuantConverter(ConverterBase):
 
                     bf16_chunks = []
                     t_dequant = time.time()
+                    block_m, _ = _parse_fp8_block_size(self.fp8_block_size)
                     for i in range(0, len(fp8_list), FP8_CHUNK):
                         chunk_idx = i // FP8_CHUNK
                         with record_function(f"fp8_stack_{proj_name}_chunk{chunk_idx}"):
@@ -927,20 +975,39 @@ class OnlineQuantConverter(ConverterBase):
                             C, M, N = chunk_fp8.shape
                             _, sm, sn = chunk_scale.shape
 
-                        with record_function(f"fp8_to_cuda_{proj_name}_chunk{chunk_idx}"):
-                            flat_fp8 = chunk_fp8.reshape(C * M, N).contiguous().cuda()
-                            flat_scale = chunk_scale.reshape(C * sm, sn).contiguous().cuda()
-                            del chunk_fp8, chunk_scale
+                        if M % block_m == 0:
+                            with record_function(f"fp8_to_cuda_{proj_name}_chunk{chunk_idx}"):
+                                flat_fp8 = chunk_fp8.reshape(C * M, N).contiguous().cuda()
+                                flat_scale = chunk_scale.reshape(C * sm, sn).contiguous().cuda()
+                                del chunk_fp8, chunk_scale
 
-                        with record_function(f"fp8_dequant_{proj_name}_chunk{chunk_idx}"):
-                            flat_bf16 = weight_dequant(flat_fp8, flat_scale).to(torch.bfloat16)
-                            del flat_fp8, flat_scale
+                            with record_function(f"fp8_dequant_{proj_name}_chunk{chunk_idx}"):
+                                flat_bf16 = weight_dequant(flat_fp8, flat_scale, block_size=self.fp8_block_size).to(
+                                    torch.bfloat16
+                                )
+                                del flat_fp8, flat_scale
 
-                        with record_function(f"fp8_to_cpu_{proj_name}_chunk{chunk_idx}"):
-                            bf16_cpu = flat_bf16.cpu()
-                            del flat_bf16
+                            with record_function(f"fp8_to_cpu_{proj_name}_chunk{chunk_idx}"):
+                                bf16_cpu = flat_bf16.cpu()
+                                del flat_bf16
 
-                        bf16_chunks.append(bf16_cpu.reshape(C, M, N))
+                            bf16_chunks.append(bf16_cpu.reshape(C, M, N))
+                        else:
+                            # Dequantize per expert when M is unaligned so scale rows never shift across experts.
+                            with record_function(f"fp8_dequant_{proj_name}_chunk{chunk_idx}"):
+                                experts_bf16 = []
+                                for e_idx in range(C):
+                                    e_fp8 = chunk_fp8[e_idx].contiguous().cuda()
+                                    e_scale = chunk_scale[e_idx].contiguous().cuda()
+                                    experts_bf16.append(
+                                        weight_dequant(e_fp8, e_scale, block_size=self.fp8_block_size)
+                                        .to(torch.bfloat16)
+                                        .cpu()
+                                    )
+                                    del e_fp8, e_scale
+                                del chunk_fp8, chunk_scale
+                                bf16_chunks.append(torch.stack(experts_bf16))
+                                del experts_bf16
                     dequant_elapsed = time.time() - t_dequant
 
                     with record_function(f"fp8_cat_{proj_name}"):
