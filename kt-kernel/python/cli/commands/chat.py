@@ -16,6 +16,7 @@ from rich.console import Console
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.prompt import Prompt, Confirm
+from rich.text import Text
 
 from kt_kernel.cli.config.settings import get_settings
 from kt_kernel.cli.i18n import t
@@ -316,7 +317,7 @@ def _stream_response(
                     if first_token_time is None:
                         first_token_time = time.time()
                     reasoning_content += reasoning_delta
-                    console.print(reasoning_delta, end="", style="dim")
+                    console.print(reasoning_delta, end="", style="dim", markup=False, emoji=False)
                     chunk_count += 1
 
                 if delta.content:
@@ -324,7 +325,7 @@ def _stream_response(
                         first_token_time = time.time()
                     content = delta.content
                     response_content += content
-                    console.print(content, end="")
+                    console.print(content, end="", markup=False, emoji=False)
                     chunk_count += 1
 
         console.print()  # Newline after streaming
@@ -540,7 +541,7 @@ def _handle_command(command: str, messages: list, temperature: float, max_tokens
         return True
 
 
-def _format_history(messages: list) -> str:
+def _format_history(messages: list) -> Text:
     """Format conversation history for display."""
     lines = []
     for i, msg in enumerate(messages, 1):
@@ -551,9 +552,9 @@ def _format_history(messages: list) -> str:
         if len(content) > 200:
             content = content[:200] + "..."
 
-        lines.append(f"[bold]{i}. {role}:[/bold] {content}")
+        lines.append(Text.assemble((f"{i}. {role}:", "bold"), f" {content}"))
 
-    return "\n\n".join(lines)
+    return Text("\n\n").join(lines)
 
 
 def _save_history(file_path: Path, messages: list, model: str) -> None:
