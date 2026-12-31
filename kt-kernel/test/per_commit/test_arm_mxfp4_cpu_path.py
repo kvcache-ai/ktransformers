@@ -199,5 +199,66 @@ class CpuSubmitTest(unittest.TestCase):
         )
 
 
+class Mxfp4PackingLayoutTest(unittest.TestCase):
+    def test_load_experts_repacks_consecutive_checkpoint_to_ggml_order(self):
+        import importlib.util
+        import tempfile
+
+        import numpy as np
+        import torch
+        from safetensors.torch import save_file
+
+        spec = importlib.util.spec_from_file_location("kt_mxfp4_loader", LOADER_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        loader_cls = module.MXFP4SafeTensorLoader
+
+        rows, cols, experts = 3, 64, 2
+        blocks = cols // 32
+        rng = np.random.default_rng(20261225)
+        source = rng.integers(0, 16, (experts, rows, cols), dtype=np.uint8)
+        scales = rng.integers(1, 255, (experts, rows, blocks), dtype=np.uint8)
+        consecutive = (source[:, :, ::2] & 0x0F) | ((source[:, :, 1::2] & 0x0F) << 4)
+
+        tensors = {}
+        for expert in range(experts):
+            for proj in ("w1", "w3", "w2"):
+                prefix = f"layers.0.ffn.ffn.experts.{expert}.{proj}"
+                tensors[f"{prefix}.weight"] = torch.from_numpy(consecutive[expert].copy())
+                tensors[f"{prefix}.scale"] = torch.from_numpy(scales[expert].copy())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "experts.safetensors"
+            save_file(tensors, str(path))
+            loader = loader_cls(str(path), pack_block=True)
+            packed = loader.load_experts("layers.0.ffn", device="cpu")
+
+            for proj in ("gate", "up", "down"):
+                self.assertIsNone(packed[f"{proj}_scale"])
+                tensors_out = packed[proj]
+                self.assertEqual(len(tensors_out), experts)
+                ptrs = {t.untyped_storage().data_ptr() for t in tensors_out}
+                self.assertEqual(len(ptrs), 1)
+                stride = rows * blocks * 17
+                self.assertEqual([t.storage_offset() for t in tensors_out], [i * stride for i in range(experts)])
+                for expert, tensor in enumerate(tensors_out):
+                    self.assertEqual(tensor.dtype, torch.uint8)
+                    self.assertTrue(tensor.is_contiguous())
+                    raw = tensor.numpy().reshape(rows, blocks, 17)
+                    np.testing.assert_array_equal(raw[..., 0], scales[expert])
+                    low = raw[..., 1:17] & 0x0F
+                    high = raw[..., 1:17] >> 4
+                    observed = np.concatenate((low, high), axis=-1).reshape(rows, cols)
+                    np.testing.assert_array_equal(observed, source[expert])
+
+        # The standalone helper must use the same source-order mapping.
+        raw = loader._pack_block_mxfp4(consecutive[0], scales[0], rows, cols).reshape(rows, blocks, 17)
+        np.testing.assert_array_equal(raw[..., 0], scales[0])
+        low = raw[..., 1:17] & 0x0F
+        high = raw[..., 1:17] >> 4
+        observed = np.concatenate((low, high), axis=-1).reshape(rows, cols)
+        np.testing.assert_array_equal(observed, source[0])
+
+
 if __name__ == "__main__":
     unittest.main()

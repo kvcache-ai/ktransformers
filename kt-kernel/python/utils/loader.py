@@ -1236,6 +1236,20 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
         return (scale_bf16.view(torch.int16).to(torch.int32) >> 7).to(torch.uint8)
 
     @staticmethod
+    def _repack_nibbles_for_ggml(w_blocks):
+        """Repack checkpoint bytes (adjacent columns) into ggml block nibbles.
+
+        Consecutive checkpoint byte ``j`` holds columns ``2j`` (low) and ``2j+1``
+        (high). The ggml/NEON kernel byte ``g`` holds columns ``g`` (low) and
+        ``g+16`` (high) inside the 32-element group.
+        """
+        w = np.asarray(w_blocks, dtype=np.uint8)
+        source_cols = np.empty(w.shape[:-1] + (32,), dtype=np.uint8)
+        source_cols[..., 0::2] = w & 0x0F
+        source_cols[..., 1::2] = (w >> 4) & 0x0F
+        return (source_cols[..., :16] & 0x0F) | ((source_cols[..., 16:] & 0x0F) << 4)
+
+    @staticmethod
     def _pack_block_mxfp4(w_u8, s_u8, rows: int, cols: int):
         """Interleave ``[rows, cols/2]`` nibbles with ``[rows, cols/32]`` ue8m0 scales
         into ggml ``block_mxfp4`` blocks of 17 bytes.
@@ -1248,8 +1262,9 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
             raise ValueError(f"MXFP4 row width {cols} must be a multiple of 32")
         n_blocks = cols // 32
         out = np.empty((rows, n_blocks, 17), dtype=np.uint8)
-        out[:, :, 0:1] = s_u8.reshape(rows, n_blocks, 1)
-        out[:, :, 1:17] = w_u8.reshape(rows, n_blocks, 16)
+        out[:, :, 0:1] = np.asarray(s_u8, dtype=np.uint8).reshape(rows, n_blocks, 1)
+        w_blocks = np.asarray(w_u8, dtype=np.uint8).reshape(rows, n_blocks, 16)
+        out[:, :, 1:17] = MXFP4SafeTensorLoader._repack_nibbles_for_ggml(w_blocks)
         return out.reshape(-1)
 
     def _experts_prefix_candidates(self, base_key: str) -> list[str]:
@@ -1325,7 +1340,12 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
                 (down_name, down_scales),
             ):
                 s = self.load_tensor(f"{prefix}.{exp_id}.{proj}.scale", device)
-                dst[exp_id] = self._ue8m0_to_bf16(s, reject_non_finite=reject_non_finite_scales)
+                if self.pack_block:
+                    if reject_non_finite_scales:
+                        self._ue8m0_to_bf16(s, reject_non_finite=True)
+                    dst[exp_id] = s
+                else:
+                    dst[exp_id] = self._ue8m0_to_bf16(s, reject_non_finite=reject_non_finite_scales)
 
         if self.pack_block:
             gate_weights = self._pack_experts(gate_weights, gate_scales, "gate")
@@ -1348,37 +1368,59 @@ class MXFP4SafeTensorLoader(SafeTensorLoader):
     def _pack_experts(self, weights, scales, proj: str):
         """Interleave one projection's per-expert weight/scale lists in place."""
         if scales is None:
-            raise ValueError(
-                f"pack_block requires raw ue8m0 scales for {proj}; "
-                "load_experts already converted them"
-            )
+            raise ValueError(f"pack_block requires raw ue8m0 scales for {proj}; load_experts already converted them")
+        if not weights:
+            return []
         rows, packed_cols = weights[0].shape
         cols = packed_cols * 2
+        if cols % 32 != 0:
+            raise ValueError(f"MXFP4 row width {cols} must be a multiple of 32")
         n_blocks = cols // 32
+        n_experts = len(weights)
+        if len(scales) != n_experts or any(tuple(w.shape) != (rows, packed_cols) for w in weights):
+            raise ValueError(f"weight shapes are inconsistent for {proj}")
 
         # Stack once and interleave in a single numpy pass; a per-expert python
         # loop costs minutes on a 384-expert layer because each iteration pays
         # for a numpy round trip on a small array.
-        w_all = np.stack([w.numpy() if hasattr(w, "numpy") else np.asarray(w) for w in weights])
-        s_all = np.stack(
-            [
-                (s.numpy() if hasattr(s, "numpy") else np.asarray(s))
-                if s.dtype != torch.bfloat16
-                else self._bf16_to_ue8m0(s).numpy()
-                for s in scales
-            ]
-        )
-        if s_all.dtype != np.uint8:
-            s_all = s_all.view(np.uint8) if s_all.dtype.itemsize == 1 else s_all.astype(np.uint8)
-        if s_all.shape != (len(weights), rows, n_blocks):
+        w_arrays = []
+        for w in weights:
+            if isinstance(w, torch.Tensor):
+                arr = w.detach().cpu().contiguous()
+                if arr.dtype != torch.uint8:
+                    arr = arr.view(torch.uint8)
+                arr = arr.numpy()
+            else:
+                arr = np.asarray(w)
+                if arr.dtype != np.uint8:
+                    arr = arr.view(np.uint8) if arr.dtype.itemsize == 1 else arr.astype(np.uint8)
+            w_arrays.append(arr)
+
+        s_arrays = []
+        for s in scales:
+            if isinstance(s, torch.Tensor):
+                if s.dtype == torch.bfloat16:
+                    arr = self._bf16_to_ue8m0(s).detach().cpu().contiguous().numpy()
+                else:
+                    arr = s.detach().cpu().contiguous()
+                    if arr.dtype != torch.uint8:
+                        arr = arr.view(torch.uint8)
+                    arr = arr.numpy()
+            else:
+                arr = np.asarray(s)
+                if arr.dtype != np.uint8:
+                    arr = arr.view(np.uint8) if arr.dtype.itemsize == 1 else arr.astype(np.uint8)
+            s_arrays.append(arr)
+        s_all = np.stack(s_arrays)
+        if s_all.shape != (n_experts, rows, n_blocks):
             raise ValueError(
                 f"scale shape {s_all.shape} does not match weights "
-                f"{(len(weights), rows, packed_cols)} for {proj}"
+                f"{(n_experts, rows, packed_cols)} for {proj}"
             )
-        n_experts = len(weights)
+        w_blocks = np.stack(w_arrays).reshape(n_experts, rows, n_blocks, 16)
         out = np.empty((n_experts, rows, n_blocks, 17), dtype=np.uint8)
-        out[:, :, :, 0:1] = s_all.reshape(n_experts, rows, n_blocks, 1)
-        out[:, :, :, 1:17] = w_all.reshape(n_experts, rows, n_blocks, 16)
+        out[:, :, :, 0] = s_all
+        out[:, :, :, 1:17] = self._repack_nibbles_for_ggml(w_blocks)
         # One contiguous allocation: LLAMA_MOE walks experts by
         # ``base + expert_id * stride`` off a single pointer, so per-expert views
         # into separate buffers would fault.
