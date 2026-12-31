@@ -619,6 +619,14 @@ class BF16SafeTensorLoader(SafeTensorLoader):
         _, gate, up, down = self.MOE_FORMATS[self._detected_format]
         return gate, up, down
 
+    @staticmethod
+    def _ensure_bf16(tensor: torch.Tensor, key: str) -> torch.Tensor:
+        if tensor.dtype == torch.bfloat16:
+            return tensor.contiguous()
+        if tensor.dtype in (torch.float16, torch.float32):
+            return tensor.to(torch.bfloat16).contiguous()
+        raise TypeError(f"{key} expected bfloat16, float16, or float32 tensor for BF16 loader, got {tensor.dtype}")
+
     def load_experts(self, base_key: str, device: str = "cpu"):
         """Load BF16 expert weights (no scales needed)."""
         if self._detected_format == "packed":
@@ -649,9 +657,9 @@ class BF16SafeTensorLoader(SafeTensorLoader):
             up_w_key = f"{experts_prefix}.{exp_id}.{up_name}.weight"
             down_w_key = f"{experts_prefix}.{exp_id}.{down_name}.weight"
 
-            gate_weights[exp_id] = self.load_tensor(gate_w_key, device).contiguous()
-            up_weights[exp_id] = self.load_tensor(up_w_key, device).contiguous()
-            down_weights[exp_id] = self.load_tensor(down_w_key, device).contiguous()
+            gate_weights[exp_id] = self._ensure_bf16(self.load_tensor(gate_w_key, device), gate_w_key)
+            up_weights[exp_id] = self._ensure_bf16(self.load_tensor(up_w_key, device), up_w_key)
+            down_weights[exp_id] = self._ensure_bf16(self.load_tensor(down_w_key, device), down_w_key)
 
         return {
             "gate": gate_weights,
@@ -688,8 +696,8 @@ class BF16SafeTensorLoader(SafeTensorLoader):
         gate_up_key = f"{experts_prefix}.gate_up_proj"
         down_key = f"{experts_prefix}.down_proj"
 
-        gate_up = self.load_tensor(gate_up_key, device)  # [E, 2*I, H]
-        down = self.load_tensor(down_key, device)  # [E, H, I]
+        gate_up = self._ensure_bf16(self.load_tensor(gate_up_key, device), gate_up_key)  # [E, 2*I, H]
+        down = self._ensure_bf16(self.load_tensor(down_key, device), down_key)  # [E, H, I]
 
         mid = gate_up.shape[1] // 2
         gate_list = [gate_up[i, :mid, :].contiguous() for i in range(gate_up.shape[0])]
