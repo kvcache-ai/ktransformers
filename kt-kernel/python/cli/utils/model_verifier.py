@@ -8,8 +8,11 @@ import hashlib
 import requests
 import os
 from pathlib import Path
-from typing import Dict, Any, Literal, Tuple
+from typing import Any, Dict, Literal, Optional, Tuple
 from concurrent.futures import ProcessPoolExecutor, as_completed
+
+
+MODEL_FILE_SUFFIXES = (".safetensors", ".json", ".py")
 
 
 def _compute_file_sha256(file_path: Path) -> Tuple[str, str, float]:
@@ -31,6 +34,170 @@ def _compute_file_sha256(file_path: Path) -> Tuple[str, str, float]:
             sha256_hash.update(byte_block)
 
     return file_path.name, sha256_hash.hexdigest(), file_size_mb
+
+
+def list_local_model_files(local_dir: Path) -> list[Path]:
+    """Return model files under local_dir recursively, sorted by path."""
+    root = Path(local_dir)
+    if not root.is_dir():
+        return []
+    return sorted(path for path in root.rglob("*") if path.is_file() and path.suffix in MODEL_FILE_SUFFIXES)
+
+
+def relative_model_path(local_dir: Path, file_path: Path) -> str:
+    """Return the POSIX path relative to the model directory."""
+    try:
+        return file_path.relative_to(Path(local_dir)).as_posix()
+    except ValueError:
+        return file_path.name
+
+
+def clean_failed_filename(name: str) -> str:
+    """Strip verification failure markers and normalize a repo-relative path."""
+    cleaned = name.replace(" (missing)", "").replace(" (hash mismatch)", "").strip()
+    cleaned = cleaned.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def digest_kind(digest: Any) -> Optional[str]:
+    """Identify whether a remote digest is a SHA256 or a git blob SHA1."""
+    if not isinstance(digest, str):
+        return None
+    value = digest.strip().lower()
+    if len(value) == 64 and all(char in "0123456789abcdef" for char in value):
+        return "sha256"
+    if len(value) == 40 and all(char in "0123456789abcdef" for char in value):
+        return "git-sha1"
+    return None
+
+
+def select_remote_hashes(
+    official_hashes: Dict[str, Any], files_to_verify: Optional[list[str]] = None
+) -> Dict[str, str]:
+    """Normalize remote paths and keep entries whose digest can be verified."""
+    wanted = None
+    if files_to_verify:
+        wanted = {clean_failed_filename(name) for name in files_to_verify}
+    selected = {}
+    for raw_name, digest in official_hashes.items():
+        name = clean_failed_filename(raw_name)
+        if wanted is not None and name not in wanted:
+            continue
+        if digest_kind(digest) is None:
+            continue
+        selected[name] = digest.strip()
+    return selected
+
+
+def calculate_local_git_blob_sha1(file_path: Path) -> str:
+    """Compute the git blob SHA1 (``blob <size>\\0<content>``) for a local file."""
+    path = Path(file_path)
+    digest = hashlib.sha1()
+    digest.update(f"blob {path.stat().st_size}\0".encode("ascii"))
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(8192 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def compare_local_file(
+    local_dir: Path,
+    relative_path: str,
+    official_digest: str,
+    local_sha256_hashes: Dict[str, str],
+) -> Tuple[str, Optional[str]]:
+    """Compare one local file to its remote digest and return (status, local_digest)."""
+    kind = digest_kind(official_digest)
+    if kind == "sha256":
+        local_digest = local_sha256_hashes.get(relative_path)
+        if local_digest is None:
+            return "missing", None
+    elif kind == "git-sha1":
+        local_path = Path(local_dir) / relative_path
+        if not local_path.is_file():
+            return "missing", None
+        try:
+            local_digest = calculate_local_git_blob_sha1(local_path)
+        except OSError:
+            return "missing", None
+    else:
+        return "unsupported", None
+    if local_digest.lower() == official_digest.strip().lower():
+        return "passed", local_digest
+    return "mismatch", local_digest
+
+
+def verify_local_hashes(
+    local_dir: Path,
+    official_hashes: Dict[str, Any],
+    *,
+    files_to_verify: Optional[list[str]] = None,
+    progress_callback=None,
+    before_compare_callback=None,
+    compare_callback=None,
+) -> Dict[str, Any]:
+    """Verify local model files against remote relative paths and digests.
+
+    Hugging Face returns LFS SHA256 digests for weight files and git blob SHA1
+    digests for non-LFS files. Both are verified against the matching local
+    file at the same repo-relative path. Entries without a recognized digest
+    are skipped instead of being reported as corrupt.
+    """
+    local_dir = Path(local_dir)
+    selected = select_remote_hashes(official_hashes, files_to_verify)
+    if not selected:
+        return {
+            "status": "error",
+            "files_checked": 0,
+            "files_passed": 0,
+            "files_failed": [],
+            "files_missing": [],
+            "error_message": "No verifiable files found in remote repository",
+        }
+
+    local_files = {relative_model_path(local_dir, path): path for path in list_local_model_files(local_dir)}
+    files_to_hash = [
+        local_files[name]
+        for name, digest in selected.items()
+        if digest_kind(digest) == "sha256" and name in local_files
+    ]
+    local_hashes = calculate_local_sha256(
+        local_dir,
+        "*.safetensors",
+        progress_callback=progress_callback,
+        files_list=files_to_hash,
+    )
+    if before_compare_callback:
+        before_compare_callback(len(selected), len(local_hashes))
+
+    files_failed = []
+    files_missing = []
+    files_passed = 0
+    total = len(selected)
+    for idx, (filename, official_hash) in enumerate(selected.items(), 1):
+        status, local_hash = compare_local_file(local_dir, filename, official_hash, local_hashes)
+        if status == "passed":
+            files_passed += 1
+        elif status == "mismatch":
+            files_failed.append(f"{filename} (hash mismatch)")
+        elif status == "missing":
+            files_missing.append(filename)
+        if compare_callback:
+            compare_callback(idx, total, filename, status, official_hash, local_hash)
+
+    all_failed = files_failed + [f"{filename} (missing)" for filename in files_missing]
+    result = {
+        "status": "failed" if all_failed else "passed",
+        "files_checked": total,
+        "files_passed": files_passed,
+        "files_failed": all_failed,
+        "files_missing": files_missing,
+    }
+    if all_failed:
+        result["error_message"] = f"{len(all_failed)} file(s) failed verification"
+    return result
 
 
 def check_huggingface_connectivity(timeout: int = 5) -> Tuple[bool, str]:
@@ -99,7 +266,7 @@ def verify_model_integrity(
         # Convert repo_type to platform format
         platform = "hf" if repo_type == "huggingface" else "ms"
 
-        # 1. Fetch official SHA256 hashes from remote
+        # 1. Fetch official hashes from remote
         report_progress("Fetching official SHA256 hashes from remote repository...")
         official_hashes = fetch_model_sha256(repo_id, platform)
         report_progress(f"✓ Fetched {len(official_hashes)} file hashes from remote")
@@ -113,15 +280,7 @@ def verify_model_integrity(
                 "error_message": f"No verifiable files found in remote repository: {repo_id}",
             }
 
-        # 2. Calculate local SHA256 hashes with progress
-        report_progress(f"Calculating SHA256 for local files...")
-
-        # Get all local files matching the patterns
-        local_files = []
-        for pattern in ["*.safetensors", "*.json", "*.py"]:
-            local_files.extend([f for f in local_dir.glob(pattern) if f.is_file()])
-
-        if not local_files:
+        if not list_local_model_files(local_dir):
             return {
                 "status": "error",
                 "files_checked": 0,
@@ -130,61 +289,30 @@ def verify_model_integrity(
                 "error_message": f"No verifiable files found in local directory: {local_dir}",
             }
 
-        # Calculate hashes for all files
-        local_hashes = calculate_local_sha256(
+        report_progress("Calculating SHA256 for local files...")
+
+        def compare_progress(idx, total, filename, status, _official_hash, _local_hash):
+            if status == "missing":
+                report_progress(f"  [{idx}/{total}] ✗ {filename} - MISSING")
+            elif status == "mismatch":
+                report_progress(f"  [{idx}/{total}] ✗ {filename} - HASH MISMATCH")
+            elif status == "passed":
+                report_progress(f"  [{idx}/{total}] ✓ {filename}")
+
+        def before_compare(total, hashed):
+            report_progress(f"✓ Calculated {hashed} local file hashes")
+            report_progress(f"Comparing {total} files...")
+
+        result = verify_local_hashes(
             local_dir,
-            file_pattern="*.safetensors",  # Unused when files_list is provided
+            official_hashes,
             progress_callback=report_progress,
-            files_list=local_files,
+            before_compare_callback=before_compare,
+            compare_callback=compare_progress,
         )
-        report_progress(f"✓ Calculated {len(local_hashes)} local file hashes")
-
-        # 3. Compare hashes with progress
-        report_progress(f"Comparing {len(official_hashes)} files...")
-        files_failed = []
-        files_missing = []
-        files_passed = 0
-
-        for idx, (filename, official_hash) in enumerate(official_hashes.items(), 1):
-            # Handle potential path separators in filename
-            file_basename = Path(filename).name
-
-            # Try to find the file in local hashes
-            local_hash = None
-            for local_file, local_hash_value in local_hashes.items():
-                if Path(local_file).name == file_basename:
-                    local_hash = local_hash_value
-                    break
-
-            if local_hash is None:
-                files_missing.append(filename)
-                report_progress(f"  [{idx}/{len(official_hashes)}] ✗ {file_basename} - MISSING")
-            elif local_hash.lower() != official_hash.lower():
-                files_failed.append(f"{filename} (hash mismatch)")
-                report_progress(f"  [{idx}/{len(official_hashes)}] ✗ {file_basename} - HASH MISMATCH")
-            else:
-                files_passed += 1
-                report_progress(f"  [{idx}/{len(official_hashes)}] ✓ {file_basename}")
-
-        # 4. Return results
-        total_checked = len(official_hashes)
-
-        if files_failed or files_missing:
-            all_failed = files_failed + [f"{f} (missing)" for f in files_missing]
-            return {
-                "status": "failed",
-                "files_checked": total_checked,
-                "files_passed": files_passed,
-                "files_failed": all_failed,
-                "error_message": f"{len(all_failed)} file(s) failed verification",
-            }
-        else:
-            return {
-                "status": "passed",
-                "files_checked": total_checked,
-                "files_passed": files_passed,
-                "files_failed": [],
-            }
+        if result["status"] == "error":
+            result["error_message"] = f"{result['error_message']}: {repo_id}"
+        return result
 
     except ImportError as e:
         return {
@@ -236,9 +364,10 @@ def calculate_local_sha256(
         files_list: Optional pre-filtered list of files to hash (overrides file_pattern)
 
     Returns:
-        Dictionary mapping filename to SHA256 hash
+        Dictionary mapping model-directory-relative POSIX path to SHA256 hash
     """
     result = {}
+    local_dir = Path(local_dir)
 
     if not local_dir.exists():
         return result
@@ -268,17 +397,20 @@ def calculate_local_sha256(
         # Process results as they complete
         for future in as_completed(future_to_file):
             completed_count += 1
+            file_path = future_to_file[future]
+            relative_path = relative_model_path(local_dir, file_path)
             try:
-                filename, sha256_hash, file_size_mb = future.result()
-                result[filename] = sha256_hash
+                _filename, sha256_hash, file_size_mb = future.result()
+                result[relative_path] = sha256_hash
 
                 if progress_callback:
-                    progress_callback(f"  [{completed_count}/{total_files}] ✓ {filename} ({file_size_mb:.1f} MB)")
+                    progress_callback(
+                        f"  [{completed_count}/{total_files}] ✓ {relative_path} ({file_size_mb:.1f} MB)"
+                    )
 
             except Exception as e:
-                file_path = future_to_file[future]
                 if progress_callback:
-                    progress_callback(f"  [{completed_count}/{total_files}] ✗ {file_path.name} - Error: {str(e)}")
+                    progress_callback(f"  [{completed_count}/{total_files}] ✗ {relative_path} - Error: {str(e)}")
 
     return result
 
@@ -472,55 +604,35 @@ def verify_model_integrity_with_progress(
 
         official_hashes = fetch_model_sha256(repo_id, platform, use_mirror=use_mirror, timeout=timeout)
 
-        # Filter to only requested files if specified
-        if files_to_verify:
-            # Extract clean filenames from files_to_verify (remove markers like "(missing)")
-            clean_filenames = set()
-            for f in files_to_verify:
-                clean_f = f.replace(" (missing)", "").replace(" (hash mismatch)", "").strip()
-                # Ensure we only use the filename, not full path
-                clean_filenames.add(Path(clean_f).name)
+        selected_hashes = select_remote_hashes(official_hashes, files_to_verify)
+        report_progress(f"✓ Fetched {len(selected_hashes)} file hashes from remote")
 
-            # Filter official_hashes to only include requested files
-            # Compare using basename since official_hashes keys might have paths
-            official_hashes = {k: v for k, v in official_hashes.items() if Path(k).name in clean_filenames}
-
-        report_progress(f"✓ Fetched {len(official_hashes)} file hashes from remote")
-
-        if not official_hashes:
+        if not selected_hashes:
             return {
                 "status": "error",
                 "files_checked": 0,
                 "files_passed": 0,
                 "files_failed": [],
-                "error_message": f"No safetensors files found in remote repository: {repo_id}",
+                "error_message": f"No verifiable files found in remote repository: {repo_id}",
             }
 
         # 2. Calculate local SHA256 hashes
         local_dir_path = Path(local_dir)
-
-        # Only hash the files we need to verify
-        if files_to_verify:
-            # Extract clean filenames (without markers)
-            clean_filenames = set()
-            for f in files_to_verify:
-                clean_f = f.replace(" (missing)", "").replace(" (hash mismatch)", "").strip()
-                # Ensure we only use the filename, not full path
-                clean_filenames.add(Path(clean_f).name)
-
-            # Only hash files that match the clean filenames
-            files_to_hash = [
-                f for f in local_dir_path.glob("*.safetensors") if f.is_file() and f.name in clean_filenames
-            ]
-        else:
-            files_to_hash = [f for f in local_dir_path.glob("*.safetensors") if f.is_file()]
-
+        local_files = {
+            relative_model_path(local_dir_path, path): path
+            for path in list_local_model_files(local_dir_path)
+        }
+        files_to_hash = [
+            local_files[name]
+            for name, digest in selected_hashes.items()
+            if digest_kind(digest) == "sha256" and name in local_files
+        ]
         total_files = len(files_to_hash)
 
         if files_to_verify:
             report_progress(f"Calculating SHA256 for {total_files} repaired files...", total=total_files, current=0)
         else:
-            report_progress(f"Calculating SHA256 for local files...", total=total_files, current=0)
+            report_progress("Calculating SHA256 for local files...", total=total_files, current=0)
 
         # Progress wrapper for hashing
         completed_count = [0]  # Use list for mutable closure
@@ -533,92 +645,50 @@ def verify_model_integrity_with_progress(
                 completed_count[0] += 1
                 report_progress(msg, total=total_files, current=completed_count[0])
 
-        # Pass the pre-filtered files_to_hash list
-        local_hashes = calculate_local_sha256(
-            local_dir_path,
-            "*.safetensors",
-            progress_callback=hash_progress_callback,
-            files_list=files_to_hash if files_to_verify else None,
-        )
-        report_progress(f"✓ Calculated {len(local_hashes)} local file hashes")
+        def before_compare(total, hashed):
+            report_progress(f"✓ Calculated {hashed} local file hashes")
+            report_progress(f"Comparing {total} files...", total=total, current=0)
 
         # 3. Compare hashes
-        report_progress(f"Comparing {len(official_hashes)} files...", total=len(official_hashes), current=0)
-
-        files_failed = []
-        files_missing = []
-        files_passed = 0
-
-        for idx, (filename, official_hash) in enumerate(official_hashes.items(), 1):
-            file_basename = Path(filename).name
-
-            # Find matching local file
-            local_hash = None
-            for local_file, local_hash_value in local_hashes.items():
-                if Path(local_file).name == file_basename:
-                    local_hash = local_hash_value
-                    break
-
-            if local_hash is None:
-                files_missing.append(filename)
+        def compare_progress(idx, total, filename, status, official_hash, local_hash):
+            if status == "missing":
                 if verbose:
                     report_progress(
-                        f"[{idx}/{len(official_hashes)}] ✗ {file_basename} (missing)\n  Remote: {official_hash}\n  Local:  <missing>",
-                        total=len(official_hashes),
+                        f"[{idx}/{total}] ✗ {filename} (missing)\n  Remote: {official_hash}\n  Local:  <missing>",
+                        total=total,
                         current=idx,
                     )
                 else:
-                    report_progress(
-                        f"[{idx}/{len(official_hashes)}] ✗ {file_basename} (missing)",
-                        total=len(official_hashes),
-                        current=idx,
-                    )
-            elif local_hash.lower() != official_hash.lower():
-                files_failed.append(f"{filename} (hash mismatch)")
+                    report_progress(f"[{idx}/{total}] ✗ {filename} (missing)", total=total, current=idx)
+            elif status == "mismatch":
                 if verbose:
                     report_progress(
-                        f"[{idx}/{len(official_hashes)}] ✗ {file_basename} (hash mismatch)\n  Remote: {official_hash}\n  Local:  {local_hash}",
-                        total=len(official_hashes),
+                        f"[{idx}/{total}] ✗ {filename} (hash mismatch)\n"
+                        f"  Remote: {official_hash}\n"
+                        f"  Local:  {local_hash}",
+                        total=total,
                         current=idx,
                     )
                 else:
-                    report_progress(
-                        f"[{idx}/{len(official_hashes)}] ✗ {file_basename} (hash mismatch)",
-                        total=len(official_hashes),
-                        current=idx,
-                    )
-            else:
-                files_passed += 1
+                    report_progress(f"[{idx}/{total}] ✗ {filename} (hash mismatch)", total=total, current=idx)
+            elif status == "passed":
                 if verbose:
                     report_progress(
-                        f"[{idx}/{len(official_hashes)}] ✓ {file_basename}\n  Remote: {official_hash}\n  Local:  {local_hash}",
-                        total=len(official_hashes),
+                        f"[{idx}/{total}] ✓ {filename}\n  Remote: {official_hash}\n  Local:  {local_hash}",
+                        total=total,
                         current=idx,
                     )
                 else:
-                    report_progress(
-                        f"[{idx}/{len(official_hashes)}] ✓ {file_basename}", total=len(official_hashes), current=idx
-                    )
+                    report_progress(f"[{idx}/{total}] ✓ {filename}", total=total, current=idx)
 
-        # 4. Return results
-        total_checked = len(official_hashes)
-
-        if files_failed or files_missing:
-            all_failed = files_failed + [f"{f} (missing)" for f in files_missing]
-            return {
-                "status": "failed",
-                "files_checked": total_checked,
-                "files_passed": files_passed,
-                "files_failed": all_failed,
-                "error_message": f"{len(all_failed)} file(s) failed verification",
-            }
-        else:
-            return {
-                "status": "passed",
-                "files_checked": total_checked,
-                "files_passed": files_passed,
-                "files_failed": [],
-            }
+        return verify_local_hashes(
+            local_dir_path,
+            official_hashes,
+            files_to_verify=files_to_verify,
+            progress_callback=hash_progress_callback,
+            before_compare_callback=before_compare,
+            compare_callback=compare_progress,
+        )
 
     except (
         requests.exceptions.ConnectionError,
@@ -808,7 +878,17 @@ def pre_operation_verification(user_model, user_registry, operation_name: str = 
 
     # Calculate local hashes and compare
     local_dir = Path(user_model.path)
-    files_to_hash = [f for f in local_dir.glob("*.safetensors") if f.is_file()]
+    selected_hashes = select_remote_hashes(official_hashes)
+    if not selected_hashes:
+        print_error("No verifiable files found in remote repository")
+        console.print()
+        return
+    local_files = {relative_model_path(local_dir, path): path for path in list_local_model_files(local_dir)}
+    files_to_hash = [
+        local_files[name]
+        for name, digest in selected_hashes.items()
+        if digest_kind(digest) == "sha256" and name in local_files
+    ]
 
     with Progress(
         SpinnerColumn(),
@@ -819,46 +899,43 @@ def pre_operation_verification(user_model, user_registry, operation_name: str = 
         console=console,
     ) as progress:
         # Calculate local hashes
-        task = progress.add_task("[yellow]Calculating local SHA256...", total=len(files_to_hash))
+        hash_task = progress.add_task("[yellow]Calculating local SHA256...", total=len(files_to_hash))
+        compare_task = [None]
 
         def hash_callback(msg):
             if "[" in msg and "/" in msg and "]" in msg and "✓" in msg:
-                progress.advance(task)
+                progress.advance(hash_task)
 
-        local_hashes = calculate_local_sha256(local_dir, "*.safetensors", progress_callback=hash_callback)
-        progress.remove_task(task)
+        def before_compare(total, hashed):
+            progress.remove_task(hash_task)
+            console.print(f"  [green]✓ Calculated {hashed} local hashes[/green]")
+            console.print()
+            compare_task[0] = progress.add_task("[blue]Comparing hashes...", total=total)
 
-        console.print(f"  [green]✓ Calculated {len(local_hashes)} local hashes[/green]")
-        console.print()
+        def compare_callback(idx, total, filename, status, official_hash, local_hash):
+            if compare_task[0] is not None:
+                progress.advance(compare_task[0])
 
-        # Compare hashes
-        task = progress.add_task("[blue]Comparing hashes...", total=len(official_hashes))
-
-        files_failed = []
-        files_missing = []
-        files_passed = 0
-
-        for filename, official_hash in official_hashes.items():
-            file_basename = Path(filename).name
-            local_hash = None
-
-            for local_file, local_hash_value in local_hashes.items():
-                if Path(local_file).name == file_basename:
-                    local_hash = local_hash_value
-                    break
-
-            if local_hash is None:
-                files_missing.append(filename)
-            elif local_hash.lower() != official_hash.lower():
-                files_failed.append(f"{filename} (hash mismatch)")
-            else:
-                files_passed += 1
-
-            progress.advance(task)
-
-        progress.remove_task(task)
+        result = verify_local_hashes(
+            local_dir,
+            official_hashes,
+            progress_callback=hash_callback,
+            before_compare_callback=before_compare,
+            compare_callback=compare_callback,
+        )
+        if compare_task[0] is not None:
+            progress.remove_task(compare_task[0])
 
     console.print()
+
+    if result["status"] == "error":
+        print_error(result.get("error_message", "Verification failed"))
+        console.print()
+        return
+
+    files_failed = [entry for entry in result["files_failed"] if not entry.endswith(" (missing)")]
+    files_missing = result.get("files_missing", [])
+    files_passed = result["files_passed"]
 
     # Check results
     if not files_failed and not files_missing:
