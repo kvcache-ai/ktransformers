@@ -694,6 +694,55 @@ class _MoEBase:
             )
 
 
+def _cuda_stream_key(cuda_stream):
+    return getattr(cuda_stream, "cuda_stream", cuda_stream)
+
+
+def _is_cuda_graph_capturing() -> bool:
+    try:
+        return bool(torch.cuda.is_current_stream_capturing())
+    except Exception:
+        return False
+
+
+class _MoEForwardBufferView:
+    """Retains the pinned staging buffers used by an asynchronous CPUInfer task."""
+
+    __slots__ = (
+        "input_tensor_cpu",
+        "immediate_experts_ids_cpu",
+        "deferred_experts_ids_cpu",
+        "weights_cpu",
+        "output_cpu",
+        "bsz_tensor_cpu",
+        "output_gpu",
+    )
+
+    def __init__(self, buffers):
+        (
+            self.input_tensor_cpu,
+            self.immediate_experts_ids_cpu,
+            self.deferred_experts_ids_cpu,
+            self.weights_cpu,
+            self.output_cpu,
+            self.bsz_tensor_cpu,
+            self.output_gpu,
+        ) = buffers
+
+
+class _MoEInferenceInFlight:
+    """A submitted task's retained buffer view and optional completion event."""
+
+    __slots__ = ("event", "view", "stream_key", "cpu_infer", "device_type")
+
+    def __init__(self, view: _MoEForwardBufferView, stream_key, cpu_infer, device_type):
+        self.event: Optional[object] = None
+        self.view = view
+        self.stream_key = stream_key
+        self.cpu_infer = cpu_infer
+        self.device_type = device_type
+
+
 class BaseMoEWrapper(_MoEBase, ABC):
     """
     Base class for MoE CPU inference operations.
@@ -701,6 +750,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
     """
 
     _layer_has_pending_deferred: Dict[int, bool] = {}
+    _inference_inflight: List[_MoEInferenceInFlight] = []
 
     def __init__(
         self,
@@ -922,14 +972,97 @@ class BaseMoEWrapper(_MoEBase, ABC):
         """Copy MoE inputs to pinned CPU buffers (for NPU graph host callbacks)."""
         self._prepare_forward_cpu_buffers(hidden_states, topk_ids, topk_weights)
 
+    @staticmethod
+    def _prune_inference_inflight() -> None:
+        inflight = BaseMoEWrapper._inference_inflight
+        if not inflight or _is_cuda_graph_capturing():
+            return
+        BaseMoEWrapper._inference_inflight = [
+            entry for entry in inflight if entry.event is None or not entry.event.query()
+        ]
+
+    def _track_inference_buffers(
+        self,
+        buffers: tuple,
+        *,
+        stream_key,
+        device_type: str,
+    ) -> _MoEInferenceInFlight:
+        entry = _MoEInferenceInFlight(_MoEForwardBufferView(buffers), stream_key, self.cpu_infer, device_type)
+        self._latest_inference_entry_id = id(entry)
+        BaseMoEWrapper._inference_inflight.append(entry)
+        return entry
+
+    def _complete_inference_buffers(
+        self,
+        cuda_stream,
+        *,
+        completed_event: Optional[object] = None,
+        allow_pending: int = 0,
+        device_type: Optional[str] = None,
+        match_stream_entries: bool = False,
+    ) -> None:
+        stream_key = _cuda_stream_key(cuda_stream) if completed_event is not None else None
+        current_entry_id = getattr(self, "_latest_inference_entry_id", None) if allow_pending != 0 else None
+        inflight = BaseMoEWrapper._inference_inflight
+        current_index = (
+            next((i for i, entry in enumerate(inflight) if id(entry) == current_entry_id), None)
+            if current_entry_id is not None
+            else None
+        )
+        retained: List[_MoEInferenceInFlight] = []
+        for index, entry in enumerate(inflight):
+            if allow_pending != 0 and (current_index is None or index >= current_index):
+                retained.append(entry)
+                continue
+            same_queue = entry.cpu_infer is self.cpu_infer and entry.device_type == device_type
+            if completed_event is not None:
+                matched = same_queue and entry.event is None and entry.stream_key in (stream_key, None)
+            else:
+                matched = same_queue and entry.event is None and (match_stream_entries or entry.stream_key is None)
+            if not matched:
+                retained.append(entry)
+            elif completed_event is not None:
+                entry.event = completed_event
+                retained.append(entry)
+        BaseMoEWrapper._inference_inflight = retained
+
+    @staticmethod
+    def _drain_inference_inflight() -> None:
+        BaseMoEWrapper._prune_inference_inflight()
+        entries = list(BaseMoEWrapper._inference_inflight)
+        if not entries:
+            return
+        for entry in entries:
+            if entry.event is not None:
+                entry.event.synchronize()
+        pending_devices = {entry.device_type for entry in entries if entry.event is None}
+        for device_type in pending_devices:
+            try:
+                mod = getattr(torch, device_type, None)
+                if mod is not None and hasattr(mod, "is_available") and mod.is_available():
+                    mod.synchronize()
+            except Exception:
+                pass
+        synced_infer: set[int] = set()
+        for entry in entries:
+            cpu_infer = entry.cpu_infer
+            if cpu_infer is None or id(cpu_infer) in synced_infer:
+                continue
+            synced_infer.add(id(cpu_infer))
+            cpu_infer.sync(0)
+        BaseMoEWrapper._inference_inflight.clear()
+
     def forward_on_pinned_buffers(
         self,
         hidden_states: torch.Tensor,
         cuda_stream,
     ) -> None:
         """Run CPU MoE on buffers already filled (sync or stream callback)."""
+        self._prune_inference_inflight()
         self._check_qlen_fits_cpp_buffers(hidden_states)
         flat_hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        buffers = KExpertsCPUBuffer.get_buffer(flat_hidden_states, self.num_experts_per_tok)
         (
             input_tensor_cpu,
             immediate_experts_ids_cpu,
@@ -938,7 +1071,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
             output_cpu,
             bsz_tensor_cpu,
             _output_gpu,
-        ) = KExpertsCPUBuffer.get_buffer(flat_hidden_states, self.num_experts_per_tok)
+        ) = buffers
 
         current_slot = self.layer_idx % KExpertsCPUBuffer.buffer_depth
         next_slot = (current_slot + 1) % KExpertsCPUBuffer.buffer_depth
@@ -957,6 +1090,23 @@ class BaseMoEWrapper(_MoEBase, ABC):
             # Nothing is staged here, so only the queue handle matters. Resolved (and a Stream of another device
             # rejected) before either task is submitted, so a bad stream leaves no half-submitted forward.
             cuda_stream = _xpu_queue_handle(hidden_states.device, cuda_stream, "forward_on_pinned_buffers")
+        if hidden_states.device.type == "xpu" and not bypass:
+            # Both tasks run behind the input copies, which may not have run yet (and a graph records this decision
+            # once), so the deferred IDs cannot be read here: queue the deferred task whenever deferral is on, as
+            # _submit_forward() does.
+            has_deferred = self.max_deferred_experts_per_token > 0
+        else:
+            has_deferred = (
+                self.max_deferred_experts_per_token > 0 and (deferred_experts_ids_cpu[current_slot] >= 0).any().item()
+            )
+        stream_key = None
+        if not bypass and (has_deferred or hidden_states.device.type == "xpu"):
+            stream_key = _cuda_stream_key(cuda_stream)
+        self._track_inference_buffers(
+            buffers,
+            stream_key=stream_key,
+            device_type=hidden_states.device.type,
+        )
         incremental = BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
         immediate_task = self.moe.forward_task(
             bsz_slot_tensor.data_ptr(),
@@ -993,15 +1143,6 @@ class BaseMoEWrapper(_MoEBase, ABC):
                 self.cpu_infer.submit(immediate_task)
 
         BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = False
-        if hidden_states.device.type == "xpu" and not bypass:
-            # Both tasks run behind the input copies, which may not have run yet (and a graph records this decision
-            # once), so the deferred IDs cannot be read here: queue the deferred task whenever deferral is on, as
-            # _submit_forward() does.
-            has_deferred = self.max_deferred_experts_per_token > 0
-        else:
-            has_deferred = (
-                self.max_deferred_experts_per_token > 0 and (deferred_experts_ids_cpu[current_slot] >= 0).any().item()
-            )
         if has_deferred:
             deferred_task = self.moe.forward_task(
                 bsz_slot_tensor.data_ptr(),
@@ -1029,8 +1170,11 @@ class BaseMoEWrapper(_MoEBase, ABC):
         nested stream callbacks.
         """
         del cuda_stream  # unused — sync path only
+        self._prune_inference_inflight()
+        device_type = hidden_states.device.type
         self._check_qlen_fits_cpp_buffers(hidden_states)
         flat_hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
+        buffers = KExpertsCPUBuffer.get_buffer(flat_hidden_states, self.num_experts_per_tok)
         (
             input_tensor_cpu,
             immediate_experts_ids_cpu,
@@ -1039,12 +1183,13 @@ class BaseMoEWrapper(_MoEBase, ABC):
             output_cpu,
             bsz_tensor_cpu,
             _output_gpu,
-        ) = KExpertsCPUBuffer.get_buffer(flat_hidden_states, self.num_experts_per_tok)
+        ) = buffers
 
         current_slot = self.layer_idx % KExpertsCPUBuffer.buffer_depth
         next_slot = (current_slot + 1) % KExpertsCPUBuffer.buffer_depth
         bsz_slot_tensor = bsz_tensor_cpu[current_slot]
 
+        self._track_inference_buffers(buffers, stream_key=None, device_type=device_type)
         incremental = BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
         immediate_task = self.moe.forward_task(
             bsz_slot_tensor.data_ptr(),
@@ -1074,6 +1219,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
             BaseMoEWrapper._layer_has_pending_deferred[self.layer_idx] = True
         allow_pending = 1 if BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx, False) else 0
         self.cpu_infer.sync(allow_pending)
+        self._complete_inference_buffers(None, allow_pending=allow_pending, device_type=device_type)
 
     def launch_pinned_forward_direct_ascend(
         self,
@@ -1170,6 +1316,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
         cuda_stream,
         bypass: bool,
     ):
+        self._prune_inference_inflight()
         _immediate_ids, deferred_ids, _buffers, current_slot, next_slot = self._prepare_forward_cpu_buffers(
             hidden_states, topk_ids, topk_weights
         )
@@ -1197,6 +1344,11 @@ class BaseMoEWrapper(_MoEBase, ABC):
             # D2H queued async on the stream by _prepare_forward_cpu_buffers MUST be
             # finished first, else the CPU MoE reads a half-copied input.
             _wait_device(hidden_states.device)
+        self._track_inference_buffers(
+            _buffers,
+            stream_key=None if sync_submit else _cuda_stream_key(cuda_stream),
+            device_type=hidden_states.device.type,
+        )
 
         incremental = BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx - 1, False)
         immediate_task = self.moe.forward_task(
@@ -1269,6 +1421,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
         Returns:
             output_gpu: Output tensor on GPU
         """
+        self._prune_inference_inflight()
         flat_hidden_states = hidden_states.view(-1, hidden_states.shape[-1])
         (
             _input_tensor_cpu,
@@ -1283,35 +1436,75 @@ class BaseMoEWrapper(_MoEBase, ABC):
         current_slot = self.layer_idx % KExpertsCPUBuffer.buffer_depth
         allow_pending = 1 if BaseMoEWrapper._layer_has_pending_deferred.get(self.layer_idx, False) else 0
         bypass = _should_bypass_stream_callback(hidden_states.device)
+        device_type = hidden_states.device.type
+        cuda_completion = not bypass and device_type == "cuda"
         if bypass:
             # Validated before the CPU work is collected, so a rejected stream can be retried.
             with _fallback_stream_scope(hidden_states.device, cuda_stream, "sync_forward"):
                 self.cpu_infer.sync(allow_pending)
-                return self.copy_forward_output_to_device(hidden_states)
+                output = self.copy_forward_output_to_device(hidden_states)
+            self._complete_inference_buffers(
+                cuda_stream, completed_event=None, allow_pending=allow_pending, device_type=device_type
+            )
+            return output
         else:
             if (
-                hidden_states.device.type == "npu"
+                device_type == "npu"
                 and not _uses_external_npu_report_subscriber()
                 and hasattr(kt_kernel_ext, "subscribe_ascend_stream")
             ):
                 kt_kernel_ext.subscribe_ascend_stream(int(cuda_stream))
-            if hidden_states.device.type == "npu":
+            if device_type == "npu":
                 # ACL host callbacks do not order the following H2D copy behind
                 # the WorkerPool drain.  Wait for the accelerator work that
                 # overlapped CPU MoE, then drain on the host before copying the
                 # completed pinned output back to the NPU.
                 _wait_device(hidden_states.device)
                 self.cpu_infer.sync(allow_pending)
-            elif hidden_states.device.type == "xpu":
+            elif device_type == "xpu":
                 # The drain barrier and the output copy behind it on the same (the caller's) stream.
                 scope, queue = _xpu_stream_scope(hidden_states.device, cuda_stream, "sync_forward")
                 with scope:
                     self.cpu_infer.sync_with_cuda_stream(queue, allow_pending)
-                    return self.copy_forward_output_to_device(hidden_states)
+                    output = self.copy_forward_output_to_device(hidden_states)
+                    xpu_events = getattr(getattr(torch, "xpu", None), "Event", None)
+                    completed = xpu_events() if xpu_events is not None else None
+                    if completed is not None:
+                        completed.record()
+                    else:
+                        torch.xpu.synchronize(hidden_states.device)
+                    self._complete_inference_buffers(
+                        queue,
+                        completed_event=completed,
+                        allow_pending=allow_pending,
+                        device_type=device_type,
+                        match_stream_entries=completed is None,
+                    )
+                    return output
             else:
                 self.cpu_infer.sync_with_cuda_stream(cuda_stream, allow_pending)
 
-        return self.copy_forward_output_to_device(hidden_states)
+        completed = None
+        if cuda_completion:
+            torch_stream = (
+                cuda_stream
+                if isinstance(cuda_stream, torch.cuda.Stream)
+                else torch.cuda.ExternalStream(cuda_stream, device=hidden_states.device)
+            )
+            with torch.cuda.stream(torch_stream):
+                output = self.copy_forward_output_to_device(hidden_states)
+                completed = torch.cuda.Event()
+                completed.record(torch_stream)
+        else:
+            output = self.copy_forward_output_to_device(hidden_states)
+        self._complete_inference_buffers(
+            cuda_stream,
+            completed_event=completed,
+            allow_pending=allow_pending,
+            device_type=device_type,
+            match_stream_entries=device_type == "npu",
+        )
+        return output
 
     def forward(
         self,
@@ -1369,6 +1562,7 @@ class BaseMoEWrapper(_MoEBase, ABC):
         This frees up memory by clearing the buffer cache. Useful when you want
         to reset the buffer state or free memory.
         """
+        BaseMoEWrapper._drain_inference_inflight()
         KExpertsCPUBuffer.capture_buffers.clear()
         KExpertsCPUBuffer.temp_bs = 0
         KExpertsCPUBuffer.temp_device = None
