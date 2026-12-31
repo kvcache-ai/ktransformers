@@ -21,7 +21,6 @@ from kt_kernel.cli.utils.input_validators import (
     prompt_int_list_with_retry,
 )
 
-
 console = Console()
 
 
@@ -673,6 +672,8 @@ def select_gpus_and_tp(
     def validate_tp_requirements(gpu_ids: List[int]) -> tuple[bool, Optional[str]]:
         """Validate TP requirements based on required_tp_size."""
         actual_count = len(gpu_ids)
+        if not gpu_ids or len(set(gpu_ids)) != actual_count:
+            return False, "Select at least one GPU and enter each GPU ID only once."
 
         if required_tp_size is not None:
             # Exact count required
