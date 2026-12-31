@@ -6,7 +6,7 @@ Utilities for kt_kernel package.
 
 from .amx import AMXMoEWrapper, NativeMoEWrapper
 from .llamafile import LlamafileMoEWrapper
-from .loader import SafeTensorLoader, GGUFLoader, CompressedSafeTensorLoader
+from .loader import SafeTensorLoader, GGUFLoader, CompressedSafeTensorLoader, UnsupportedQuantizationError
 
 __all__ = [
     "AMXMoEWrapper",
@@ -14,5 +14,6 @@ __all__ = [
     "LlamafileMoEWrapper",
     "SafeTensorLoader",
     "CompressedSafeTensorLoader",
+    "UnsupportedQuantizationError",
     "GGUFLoader",
 ]
