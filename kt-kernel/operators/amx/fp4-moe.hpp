@@ -785,14 +785,19 @@ class AMX_FP4_MOE_TP : public AMX_MOE_BASE<T, AMX_FP4_MOE_TP<T>> {
   using typename Base::input_t;
   using typename Base::output_t;
 
+  static const GeneralMOEConfig& validate_mxfp4_config(const GeneralMOEConfig& config) {
+    if (config.quant_config.group_size != 32 || config.quant_config.zero_point) {
+      throw std::runtime_error("MXFP4 AMX MoE only supports group_size == 32 without zero_point");
+    }
+    return config;
+  }
+
   AMX_FP4_MOE_TP() = default;
-  AMX_FP4_MOE_TP(GeneralMOEConfig config, int tp_part_idx_ = 0) : Base(config, tp_part_idx_) {}
+  AMX_FP4_MOE_TP(GeneralMOEConfig config, int tp_part_idx_ = 0)
+      : Base(validate_mxfp4_config(config), tp_part_idx_) {}
 
   void derived_init() {
-    auto& quant_config = config_.quant_config;
-    if (quant_config.group_size == 0 || quant_config.zero_point) {
-      throw std::runtime_error("MXFP4 MoE only supports KGroup FP4");
-    }
+    validate_mxfp4_config(config_);
     printf("Creating AMX_FP4_MOE_TP %d at numa %d\n", tp_part_idx, numa_node_of_cpu(sched_getcpu()));
   }
 
@@ -893,12 +898,10 @@ class AMX_FP4_MOE_TP : public AMX_MOE_BASE<T, AMX_FP4_MOE_TP<T>> {
   }
 
   void load_weights() {
-    auto& quant_config = config_.quant_config;
     const uint64_t* physical_to_logical_map = (const uint64_t*)config_.physical_to_logical_map;
     auto pool = config_.pool->get_subpool(tp_part_idx);
 
-    if (quant_config.group_size == 0 || quant_config.zero_point)
-      throw std::runtime_error("MXFP4 MoE only support KGroup FP4.");
+    validate_mxfp4_config(config_);
     if (config_.gate_scale == nullptr) throw std::runtime_error("MXFP4 MoE only support load native weight.");
 
     int nth = T::recommended_nth(config_.intermediate_size);
@@ -1135,6 +1138,7 @@ class TP_MOE<AMX_FP4_MOE_TP<K>> : public TP_MOE<AMX_MOE_BASE<K, AMX_FP4_MOE_TP<K
 
   void load_weights() override {
     auto& config = this->config;
+    AMX_FP4_MOE_TP<K>::validate_mxfp4_config(config);
     auto& tps = this->tps;
     auto& tp_count = this->tp_count;
     auto pool = config.pool;

@@ -339,19 +339,26 @@ def _select_rawint4_backend(group_size: Optional[int] = None):
     return None
 
 
-def _select_mxfp4_backend():
-    """Select MXFP4 backend: AMX/AVX-512 (preferred) > AVX2 (fallback).
+def _select_mxfp4_backend(group_size: Optional[int] = None):
+    """Select MXFP4 backend: AMX/AVX-512 (group_size=32 only) > AVX2 (fallback).
 
     Override with KT_MXFP4_BACKEND=avx2|amx.
-    Returns None if no MXFP4 backend is available.
+    Returns None if no compatible MXFP4 backend is available.
     """
     forced = os.getenv("KT_MXFP4_BACKEND", "").strip().lower()
+    amx_group_supported = group_size is None or group_size == 32
 
     if forced == "amx":
         if not _HAS_MXFP4_SUPPORT:
             raise RuntimeError(
                 "KT_MXFP4_BACKEND=amx requested, but AMXFP4_KGroup_MOE is not compiled in. "
                 "Recompile with AVX512F + AVX512BW + AVX512_BF16 enabled."
+            )
+        if not amx_group_supported:
+            raise RuntimeError(
+                f"KT_MXFP4_BACKEND=amx requested, but group_size={group_size} is unsupported. "
+                "AMXFP4_KGroup_MOE only supports group_size=32. "
+                "Unset KT_MXFP4_BACKEND or set KT_MXFP4_BACKEND=avx2."
             )
         return AMXFP4_KGroup_MOE
 
@@ -363,7 +370,7 @@ def _select_mxfp4_backend():
             )
         return AVX2MXFP4_MOE
 
-    if _HAS_MXFP4_SUPPORT:
+    if _HAS_MXFP4_SUPPORT and amx_group_supported:
         return AMXFP4_KGroup_MOE
     if _HAS_AVX2_MXFP4_SUPPORT:
         return AVX2MXFP4_MOE
@@ -1066,17 +1073,17 @@ class NativeMoEWrapper(BaseMoEWrapper):
             else:
                 self.moe = backend_cls(moe_config)
         elif self.method == "MXFP4":
-            # MXFP4: E2M1 nibble-packed weights, ue8m0/bf16 per-32 group scale
+            # MXFP4: E2M1 nibble-packed weights, ue8m0/bf16 group scale
             # (e.g. DeepSeek-V4-Flash routed experts)
             group_size = self.hidden_size // self.gate_scales[0].shape[1]
             moe_config.quant_config.bits = 4
             moe_config.quant_config.group_size = group_size
             moe_config.quant_config.zero_point = False
-            backend_cls = _select_mxfp4_backend()
+            backend_cls = _select_mxfp4_backend(group_size)
             if backend_cls is None:
                 raise RuntimeError(
-                    "No MXFP4 backend available after runtime selection. "
-                    "Compile with AVX512_BF16 (AMXFP4_KGroup_MOE) or AVX2 (AVX2MXFP4_MOE)."
+                    f"No MXFP4 backend available after runtime selection for group_size={group_size}. "
+                    "Compile with AVX512_BF16 (AMXFP4_KGroup_MOE, group_size=32 only) or AVX2 (AVX2MXFP4_MOE)."
                 )
             self.moe = backend_cls(moe_config)
         elif self.method == "NVFP4":
@@ -1094,18 +1101,11 @@ class NativeMoEWrapper(BaseMoEWrapper):
             moe_config.quant_config.bits = 4
             moe_config.quant_config.group_size = group_size
             moe_config.quant_config.zero_point = False
-            backend_cls = _select_mxfp4_backend()
+            backend_cls = _select_mxfp4_backend(group_size)
             if backend_cls is None:
                 raise RuntimeError(
-                    "No FP4 backend available for NVFP4 after runtime selection. "
-                    "Compile with AVX512_BF16 (AMXFP4_KGroup_MOE) or AVX2 (AVX2MXFP4_MOE)."
-                )
-            if backend_cls is not AVX2MXFP4_MOE:
-                # Only the AVX2 kernel has the group-16 path; the AMX FP4 kernel
-                # is built around a 32-value k-group.
-                raise RuntimeError(
-                    "NVFP4 (group_size 16) currently requires the AVX2 FP4 backend. "
-                    "Set KT_MXFP4_BACKEND=avx2, or extend the AMX kernel to group-16."
+                    f"No FP4 backend available for NVFP4 (group_size={group_size}) after runtime selection. "
+                    "Compile with AVX2 (AVX2MXFP4_MOE)."
                 )
             self.moe = backend_cls(moe_config)
         elif self.method == "MXFP8":
