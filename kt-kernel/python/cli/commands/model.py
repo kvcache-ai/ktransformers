@@ -2098,6 +2098,7 @@ def verify_model(
     from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn, MofNCompleteColumn
     from kt_kernel.cli.utils.user_model_registry import UserModelRegistry
     from kt_kernel.cli.utils.model_verifier import verify_model_integrity_with_progress, check_huggingface_connectivity
+    from kt_kernel.cli.utils.repo_detector import is_base_model_reference
 
     registry = UserModelRegistry()
 
@@ -2266,6 +2267,18 @@ def verify_model(
 
         if not selected_model.path_exists():
             print_error(t("model_verify_path_missing", path=selected_model.path))
+            console.print()
+            continue
+
+        if is_base_model_reference(selected_model.path, selected_model.repo_id):
+            print_warning(
+                f"Repository '{selected_model.repo_id}' is listed as base_model in the local README. "
+                "Refusing to verify or repair local weights against the base model."
+            )
+            console.print()
+            console.print(
+                f"  Update the model's repository with [cyan]kt model edit {selected_model.name}[/cyan] if needed."
+            )
             console.print()
             continue
 
