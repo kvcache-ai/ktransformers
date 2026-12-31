@@ -11,7 +11,7 @@ source "${_here}/dsv4_env.sh"
 
 if [ "${1:-}" = "chat" ]; then
   shift
-  exec "${DSV4_PYTHON}" - "${1:-${DSV4_PORT}}" <<'CHAT_PY'
+  _chat_py="$(cat <<'CHAT_PY'
 import json, sys, urllib.request
 
 PORT = sys.argv[1] if len(sys.argv) > 1 else "18080"
@@ -59,6 +59,8 @@ while True:
     print("\n")
     history.append({"role": "assistant", "content": "".join(parts)})
 CHAT_PY
+)"
+  exec "${DSV4_PYTHON}" -c "${_chat_py}" "${1:-${DSV4_PORT}}"
 fi
 
 LOG="${1:-${DSV4_LOG_DIR}/serve.log}"
