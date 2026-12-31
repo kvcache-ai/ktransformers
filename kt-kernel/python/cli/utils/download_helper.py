@@ -32,7 +32,7 @@ def list_remote_files_hf(repo_id: str, use_mirror: bool = False) -> List[Dict[st
 
             # Get file info
             file_path = item.path if hasattr(item, "path") else str(item)
-            file_size = item.size if hasattr(item, "size") else 0
+            file_size = item.size if hasattr(item, "size") and item.size is not None else 0
 
             result.append({"path": file_path, "size": file_size})
 
@@ -59,8 +59,10 @@ def list_remote_files_ms(repo_id: str) -> List[Dict[str, any]]:
 
     result = []
     for file_info in files_info:
-        file_path = file_info.get("Name", file_info.get("Path", ""))
-        file_size = file_info.get("Size", 0)
+        file_path = file_info.get("Name") or file_info.get("Path") or ""
+        file_size = file_info.get("Size")
+        if file_size is None:
+            file_size = 0
 
         result.append({"path": file_path, "size": file_size})
 
@@ -86,7 +88,7 @@ def filter_files_by_pattern(files: List[Dict[str, any]], pattern: str) -> List[D
 
 def calculate_total_size(files: List[Dict[str, any]]) -> int:
     """Calculate total size of files in bytes."""
-    return sum(f["size"] for f in files)
+    return sum(f.get("size") or 0 for f in files)
 
 
 def format_file_list_table(files: List[Dict[str, any]], max_display: int = 10):
