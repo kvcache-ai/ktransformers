@@ -489,7 +489,11 @@ def _handle_command(command: str, messages: list, temperature: float, max_tokens
         return True
 
     elif cmd in ["/clear", "/c"]:
-        messages.clear()
+        # Keep the --system prompt; it is session configuration, not history.
+        if messages and messages[0]["role"] == "system":
+            del messages[1:]
+        else:
+            messages.clear()
         console.print()
         print_success(t("chat_history_cleared"))
         console.print()
