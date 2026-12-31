@@ -359,6 +359,38 @@ effectively a fixed cost: across a 39× range of prompt length it moves only fro
 20.4 s. Decode is flat across context length because it is dominated by per-token host-side
 expert reads, not by KV growth.
 
+### Experimental Note: 4-bit (W4A8-SSZ) NPU-Resident Experts
+
+The default `serve.sh` workflow above uses **W8A8** NPU-resident experts (`K=32` on one die).
+On Ascend 910B4-1 (`CANN 9.0.0`), hardware **W4A8 INT4** (`npu_grouped_matmul`) has also been
+verified for NPU-resident routed experts in a 3-tier mixed-precision layout — keeping
+Attention, Shared Experts and streaming prefill in **W8A8**, CPU cold experts in native
+**MXFP4**, and quantizing only the `K` hot resident experts from the existing MXFP4 GGUF
+on-device via rotation-free 2-stage analytical SSZ (no separate W4A8 expert checkpoint is
+required).
+
+Measured on **2× Ascend 910B4-1 (64 GiB each) + dual Kunpeng 920 (128 cores, 4 NUMA)**,
+`TP=2 / EP=1 / --kt-cpuinfer 96`, MTP disabled, Non-Think (`temperature=1.0`, `top_p=1.0`,
+`max_tokens=2048`), with unbiased frequency placement and W8A8 streaming prefill enabled:
+
+| Resident Experts | Hit Rate | GPQA-Diamond (198q, c=16) | HMMT Feb 2026 (33q, c=12) | Real Decode Throughput | Peak HBM / die |
+|---|---:|---:|---:|---:|---:|
+| W8A8 `K=64` (baseline) | 24.74% (prefix) | 73.23% (145/198) | 24.24% (8/33) | 48.8 / 55.5 tok/s | 64.8 GiB |
+| **W4A8 `pc_ssz` `K=160`** | **87.87%** | 72.22% (143/198, `p=0.86`) | 21.21% (7/33, `p=1.00`) | **100.5 / 130.1 tok/s** (2.06×–2.34×) | **61.9 GiB** |
+| **W4A8 `g128_ssz` `K=144`** | **84.13%** | **75.25%** (149/198, `p=0.60`) | 18.18% (6/33, `p=0.63`) | 89.5 / 110.5 tok/s (1.83×–1.99×) | 62.5 GiB |
+
+*Notes and current boundaries:*
+
+- **Not yet bundled in `serve.sh`**: the results above were measured on `Pan-Boyi/sglang@ff46d660`
+  with an external `kt_resident_4bit` hook; upstream integration and tooling layout are tracked
+  in [#2363](https://github.com/kvcache-ai/ktransformers/issues/2363).
+- **Per-group W4A8 (`group_size=128`)** requires the `NPUW4A8Int8MoEMethod._process_scale`
+  shape fix (tracked upstream in `sgl-project/sglang#46270`).
+- **Streaming prefill compatibility**: keep `KT_DYNAMIC_RESIDENT=0` when using W4A8 resident
+  experts with `KT_PREFILL_STREAM=1` so the W8A8 streaming path does not overwrite W4A8 slots.
+- **Accuracy scope**: the 231-question comparison above covers Non-Think (`max_tokens=2048`);
+  long-CoT (Think High) evaluation for W4A8-SSZ is still pending.
+
 ## Troubleshooting
 
 | Symptom | Fix |
@@ -384,3 +416,4 @@ expert reads, not by KV growth.
 
 - [`kt-kernel/tools/ascend_dsv4/README.md`](../../kt-kernel/tools/ascend_dsv4/README.md) — script reference
 - [CANN recipes](https://gitcode.com/cann/cann-recipes-infer) — the upstream Ascend recipe this deployment follows
+- [4-bit W4A8-SSZ resident expert RFC & benchmark (#2363)](https://github.com/kvcache-ai/ktransformers/issues/2363) — hardware study on 2× Ascend 910B4-1
