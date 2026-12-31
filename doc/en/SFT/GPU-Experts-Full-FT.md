@@ -19,7 +19,7 @@ The examples use `zai-org/GLM-4.5-Air` in BF16 on a single server with **8 GPUs,
 
 Before starting, ensure you have:
 
-1. **A Linux x86-64 server** with glibc 2.35+, Python 3.11, a C++20-capable compiler, and eight NVIDIA GPUs supporting BF16. The scheduler was benchmarked on RTX 5090 and RTX 4090 servers with AVX512 or AMX CPUs.
+1. **A Linux x86-64 server** with glibc 2.35 or later, Python 3.11 or 3.12, a CPU with AVX-512 BF16 or AMX BF16, and eight NVIDIA GPUs with native BF16 support.
 2. **Sufficient host RAM and shared memory.** GLM-4.5-Air needs approximately **400 GB of shared memory for expert weights and gradients**, plus buffers and activations. The 5090 reference server has approximately 1.5 TiB RAM. A `/dev/shm` limit of 512 GiB is a starting point, provided enough physical RAM is available.
 3. **Persistent storage** for the original model, environment, and training output. Allow roughly 500 GiB for the BF16 model, one weight-only output, and working space; additional checkpoints need more.
 
@@ -36,7 +36,9 @@ For containers, configure shared memory when creating the container, for example
 
 ### Install the training environment
 
-Create a working directory on persistent storage. Run all commands below from this directory, in the same terminal.
+The [KTransformers 0.7.3 release](https://github.com/kvcache-ai/ktransformers/releases/tag/v0.7.3) includes on-demand GPU experts in the `kt-kernel` wheel. The `sft` extra installs the matching kernel, PyTorch and training packages. No source build is required.
+
+Create a fresh virtual environment on persistent storage. For Python 3.12, replace `python3.11` with `python3.12`. Run the rest of the tutorial from this directory in the same terminal.
 
 ```bash
 mkdir kt-gpu-experts-tutorial
@@ -47,49 +49,32 @@ unset PYTHONPATH PYTHONHOME
 export PYTHONNOUSERSITE=1
 
 python -m pip install --upgrade pip
-python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
-  torch==2.9.1 torchvision==0.24.1 torchaudio==2.9.1
-python -m pip install 'ktransformers[sft]==0.7.2'
-python -m pip install 'setuptools>=77' wheel 'cmake>=3.16,<4' pybind11 ninja
-```
-
-The SFT package installs the matching LLaMA-Factory, Transformers, Accelerate, PEFT, and TRL variants. Keep these versions together.
-
-**Install the current kernel from source.** The published `0.7.2` wheel predates on-demand GPU experts.
-
-On Debian/Ubuntu, install the build prerequisites if needed:
-
-```bash
-sudo apt-get update
-sudo apt-get install -y build-essential git pkg-config libhwloc-dev libnuma-dev
-```
-
-```bash
-git clone https://github.com/kvcache-ai/ktransformers.git
-git -C ktransformers submodule update --init --recursive \
-  third_party/llama.cpp third_party/pybind11
-
-CPUINFER_CPU_INSTRUCT=NATIVE CPUINFER_USE_CUDA=0 CPUINFER_PARALLEL=8 \
-  python -m pip install --no-deps --no-build-isolation --force-reinstall \
-  ./ktransformers/kt-kernel
+python -m pip install 'ktransformers[sft]==0.7.3'
 python -m pip check
 ```
 
-Build on the training server so `NATIVE` selects its CPU instructions. `CPUINFER_USE_CUDA=0` disables the extension's CUDA inference kernels; GPU expert training uses CUDA PyTorch. Install the `kt-kernel` subdirectory as shown to preserve the companion packages.
-
-Verify that the new modules and CUDA are available:
+Verify the package versions, GPU expert imports and native BF16 support on GPUs 0–7:
 
 ```bash
-python - <<'PY'
+CUDA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 python - <<'PY'
+from importlib.metadata import version
+
 import torch
 from kt_kernel.sft import gpu_offload, shm_hub
 from accelerate.utils.dataclasses import KTransformersPlugin
+
+for package in ('ktransformers', 'kt-kernel'):
+    installed = version(package)
+    print(package, installed)
+    assert installed == '0.7.3', f'Expected {package}==0.7.3, found {installed}'
 
 print('GPU experts:', gpu_offload.__file__)
 print('Shared-memory hub:', shm_hub.__file__)
 print('CUDA:', torch.version.cuda, 'GPUs:', torch.cuda.device_count())
 assert torch.cuda.is_available() and torch.cuda.device_count() >= 8
-assert torch.cuda.is_bf16_supported()
+for device in range(8):
+    with torch.cuda.device(device):
+        assert torch.cuda.is_bf16_supported(including_emulation=False), f'GPU {device} lacks native BF16'
 PY
 ```
 
@@ -228,7 +213,7 @@ Keep all KT settings in the training YAML. Accelerate handles GPU process launch
 
 KT enables on-demand GPU experts by default for BF16 Full training with legacy weights and non-reentrant GPU gradient checkpointing. Both CPU activation policies work. The job needs an initialized single-node process group with multiple CUDA ranks (`LOCAL_WORLD_SIZE=WORLD_SIZE`) and enough free shared memory for the weights, gradients and buffers. Other configurations keep their existing defaults, including LoRA and Hybrid.
 
-Leave both flags unset for automatic selection. Set `KT_GPU_EXPERTS=0` before launch to opt out. Setting either flag explicitly preserves manual control, including hub-only mode with `KT_SHM_HUB=1`. Use the same settings on every rank.
+Keep `gradient_accumulation_steps: 1` and leave `KT_SHM_HUB` and `KT_GPU_EXPERTS` unset for automatic selection. To measure a baseline with GPU experts disabled, uncomment the `export KT_GPU_EXPERTS=0` line below. For hub-only mode, set `KT_SHM_HUB=1` after the `unset` commands. Use the same settings on every rank.
 
 Launch training on GPUs 0–7:
 
@@ -239,7 +224,8 @@ unset KT_SHM_HUB KT_GPU_EXPERTS
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
 unset KT_GPU_EXPERTS_TOPK KT_GPU_EXPERTS_LAYERS
 unset FORCE_TORCHRUN USE_MCA USE_MEGATRON_BRIDGE USE_V1
-unset FSDP_ACTIVATION_CHECKPOINTING
+unset FSDP_ACTIVATION_CHECKPOINTING ACCELERATE_GRADIENT_ACCUMULATION_STEPS
+# export KT_GPU_EXPERTS=0
 
 export KT_SHM_TAG="glm-full-$(date +%Y%m%d-%H%M%S)-$$"
 export KT_RUN_DIR="$PWD/outputs/$KT_SHM_TAG"
@@ -307,7 +293,7 @@ The default scheduler coefficients were calibrated on the RTX 5090 reference ser
 
 **The GPU expert modules cannot be imported**
 
-Reinstall `./ktransformers/kt-kernel` in the active environment and repeat the import check. A source build can report the same version as the installed wheel.
+Run `python -m pip show ktransformers kt-kernel` and check that both packages are version `0.7.3` in the active virtual environment. If you previously installed a kernel from source, [install the training environment](#install-the-training-environment) in a fresh directory and repeat the checks.
 
 **No GPU expert activity appears**
 

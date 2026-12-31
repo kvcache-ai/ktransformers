@@ -126,6 +126,18 @@ python -m sglang.launch_server \
     --kt-gpu-prefill-token-threshold 512
 ```
 
+**How the dynamic update chooses experts**
+
+On backends that support full-GPU prefill, a batch with at least
+`--kt-gpu-prefill-token-threshold` tokens runs each MoE layer on the GPU.
+With `--kt-enable-dynamic-expert-update`, each layer keeps the experts that
+received the most tokens in that batch, up to its GPU expert budget.
+Decode and shorter prefills use that set until the next qualifying batch.
+
+Only the latest qualifying batch counts. For example, with the settings above,
+a 512-token prefill can update the placement, while a 511-token prefill keeps
+the current set. The MXFP4 prefill path skips dynamic updates.
+
 ### Key Parameters
 
 | Parameter | Description |
@@ -134,8 +146,8 @@ python -m sglang.launch_server \
 | `--kt-gpu-experts-ratio` | Ratio of total experts to place on GPU (0.0-1.0). If set, overrides `--kt-num-gpu-experts`. Example: 0.1 means 10% of all experts across all layers will be on GPU. |
 | `--kt-expert-placement-strategy` | Expert placement strategy: `frequency`, `uniform`, `front-loading`, or `random`. Default: `uniform`. |
 | `--init-expert-location` | Path to activation statistics file (`.pt`) for `frequency` strategy. |
-| `--kt-enable-dynamic-expert-update` | Enable dynamic expert update during inference. |
-| `--kt-gpu-prefill-token-threshold` | Token threshold for triggering dynamic expert redistribution during prefill. |
+| `--kt-enable-dynamic-expert-update` | Update GPU expert placement using routing counts from the latest eligible full-GPU prefill batch. |
+| `--kt-gpu-prefill-token-threshold` | Minimum batch token count for full-GPU prefill on supported backends. Set to `0` to disable this path. |
 | `--record-kt-gpu-expert-distribution` | Enable recording of GPU expert distribution for analysis. |
 | `--expert-distribution-recorder-mode` | Recording mode: `stat` (default), `stat_approx`, `per_pass`, or `per_token`. |
 
