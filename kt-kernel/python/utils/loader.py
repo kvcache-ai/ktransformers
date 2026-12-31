@@ -703,6 +703,10 @@ class BF16SafeTensorLoader(SafeTensorLoader):
         }
 
 
+class UnsupportedQuantizationError(ValueError):
+    """Raised when a checkpoint uses a quantization layout unsupported by the loader."""
+
+
 class CompressedSafeTensorLoader(SafeTensorLoader):
     """Loader for compressed SafeTensor layouts (RAWINT4 weights)."""
 
@@ -765,6 +769,18 @@ class CompressedSafeTensorLoader(SafeTensorLoader):
                 expert_idx += 1
             if expert_idx == 0:
                 raise ValueError(f"No experts found for key {experts_prefix}")
+
+        # Fail fast before loading weights: RAWINT4 kernels only support symmetric
+        # group quantization (fixed offset 8) and silently ignore zero points.
+        for exp_id in range(expert_idx):
+            for proj_name in ("gate", "up", "down"):
+                base = f"{experts_prefix}.{exp_id}.{proj_name}_proj"
+                for zp_suffix in ("weight_zero_point", "zero_point"):
+                    zp_key = f"{base}.{zp_suffix}"
+                    if self.has_tensor(zp_key):
+                        raise UnsupportedQuantizationError(
+                            f"RAWINT4 requires symmetric weights without zero-point tensors, found {zp_key}"
+                        )
 
         def load_projection(proj_name: str):
             weight_entries = []

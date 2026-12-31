@@ -12,6 +12,7 @@ from ..experts_base import BaseMoEWrapper
 from .loader import (
     SafeTensorLoader,
     CompressedSafeTensorLoader,
+    UnsupportedQuantizationError,
     FP8SafeTensorLoader,
     BF16SafeTensorLoader,
     GPTQSafeTensorLoader,
@@ -927,6 +928,8 @@ class NativeMoEWrapper(BaseMoEWrapper):
                 try:
                     weights = loader.load_experts(base_key)
                     break
+                except UnsupportedQuantizationError:
+                    raise
                 except (ValueError, KeyError):
                     continue
             if weights is None:
