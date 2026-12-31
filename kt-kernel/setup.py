@@ -1117,6 +1117,7 @@ setup(
         "kt_kernel.cli.completions",
         "kt_kernel.cli.config",
         "kt_kernel.cli.utils",
+        "kt_kernel.scripts",
     ],
     package_dir={
         "kt_kernel": "python",
@@ -1127,6 +1128,7 @@ setup(
         "kt_kernel.cli.completions": "python/cli/completions",
         "kt_kernel.cli.config": "python/cli/config",
         "kt_kernel.cli.utils": "python/cli/utils",
+        "kt_kernel.scripts": "scripts",
     },
     package_data={
         "kt_kernel.cli.completions": ["*.bash", "*.fish", "_kt"],
