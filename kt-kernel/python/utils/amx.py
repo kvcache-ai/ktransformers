@@ -897,6 +897,7 @@ class NativeMoEWrapper(BaseMoEWrapper):
         loader = self.loader
         if loader is None:
             loader = NativeMoEWrapper._create_loader(self.method, self.weight_path)
+        is_fp8_per_channel = self.method == "FP8" and bool(loader.is_per_channel())
 
         # On memory-constrained hosts the initial GPU checkpoint scan can
         # leave most shards in the page cache. Release clean, unmapped pages
@@ -1125,12 +1126,29 @@ class NativeMoEWrapper(BaseMoEWrapper):
             self.moe = backend_cls(moe_config)
         elif self.method == "FP8":
             moe_config.quant_config.bits = 8
-            moe_config.quant_config.group_size = 128
             moe_config.quant_config.zero_point = False
-            if _HAS_FP8_SUPPORT:
-                self.moe = AMXFP8_MOE(moe_config)
+            if is_fp8_per_channel:
+                if self.swiglu_limit != 0.0:
+                    raise ValueError(
+                        f"NativeMoEWrapper.load_weights: swiglu_limit="
+                        f"{self.swiglu_limit} with per-channel FP8; clamp is "
+                        f"only valid for block-wise FP8/MXFP4/MXFP8."
+                    )
+                if not _HAS_FP8_PERCHANNEL_SUPPORT:
+                    raise RuntimeError(
+                        "Detected per-channel FP8 scales, but FP8_PERCHANNEL backend is not available. "
+                        "Required ISA:\n"
+                        "  - AVX512F + AVX512BW + AVX512_BF16 + AVX512_VBMI\n"
+                        "Please recompile kt_kernel_ext with AVX512 + BF16 + VBMI enabled."
+                    )
+                moe_config.quant_config.per_channel = True
+                self.moe = AMXFP8PerChannel_MOE(moe_config)
             else:
-                self.moe = AVX2FP8_MOE(moe_config)
+                moe_config.quant_config.group_size = 128
+                if _HAS_FP8_SUPPORT:
+                    self.moe = AMXFP8_MOE(moe_config)
+                else:
+                    self.moe = AVX2FP8_MOE(moe_config)
         elif self.method == "FP8_PERCHANNEL":
             moe_config.quant_config.bits = 8
             moe_config.quant_config.per_channel = True
