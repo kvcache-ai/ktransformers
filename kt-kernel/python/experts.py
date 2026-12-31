@@ -241,8 +241,10 @@ class KTMoEWrapper:
                     f"swiglu_limit={swiglu_limit} is only supported by "
                     f"MXFP4_SFT/RAWINT4_SFT in SFT mode, got {method!r}"
                 )
-            if swiglu_alpha != 0.0 and method in _swiglu_clamp_methods:
-                raise ValueError("MXFP4_SFT/RAWINT4_SFT requires swiglu_alpha=0")
+            if swiglu_alpha != 0.0:
+                raise ValueError(
+                    f"SFT mode requires swiglu_alpha=0, got {swiglu_alpha} for {method!r}"
+                )
             return _create_sft_wrapper(
                 layer_idx=layer_idx,
                 num_experts=num_experts,

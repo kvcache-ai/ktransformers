@@ -460,5 +460,39 @@ def test_direct_ktmoewrapper_forwards_the_mxfp4_sft_contract(monkeypatch):
         )
 
 
+@pytest.mark.parametrize("method", ["AMXBF16_SFT", "AMXINT4_SFT"])
+@pytest.mark.parametrize("swiglu_alpha", [1.702, -1.0, float("nan"), float("inf")])
+def test_kt_moe_wrapper_rejects_nonzero_swiglu_alpha_for_all_sft_methods(
+    monkeypatch, method, swiglu_alpha
+):
+    experts = _load_experts_factory(monkeypatch)
+    called = False
+
+    def fake_create_sft_wrapper(**kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("_create_sft_wrapper should not be called")
+
+    monkeypatch.setattr(experts, "_create_sft_wrapper", fake_create_sft_wrapper)
+
+    with pytest.raises(ValueError, match="requires swiglu_alpha=0"):
+        experts.KTMoEWrapper(
+            layer_idx=0,
+            num_experts=8,
+            num_experts_per_tok=2,
+            hidden_size=128,
+            moe_intermediate_size=64,
+            gpu_experts_mask=None,
+            cpuinfer_threads=1,
+            threadpool_count=1,
+            weight_path="/models/test",
+            chunked_prefill_size=32,
+            mode="sft",
+            method=method,
+            swiglu_alpha=swiglu_alpha,
+        )
+    assert not called
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
