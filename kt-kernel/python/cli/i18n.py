@@ -455,6 +455,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "model_column_aliases": "Aliases",
         # Model management - new user registry system
         "model_no_registered_models": "No models registered yet.",
+        "model_missing_paths_found": "Found {count} model(s) with non-existent paths (registrations kept):",
+        "model_missing_paths_kept": "Registrations were kept. Use 'kt model refresh' to inspect or 'kt model remove <name>' to remove a model.",
         "model_scan_hint": "Scan for models: kt model scan",
         "model_add_hint": "Add a model: kt model add /path/to/model",
         "model_registered_models_title": "Registered Models",
@@ -1075,6 +1077,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "model_column_aliases": "别名",
         # Model management - new user registry system
         "model_no_registered_models": "尚未注册任何模型。",
+        "model_missing_paths_found": "发现 {count} 个路径不存在的模型（已保留注册信息）:",
+        "model_missing_paths_kept": "已保留注册信息。可运行 'kt model refresh' 查看，或用 'kt model remove <name>' 移除模型。",
         "model_scan_hint": "扫描模型: kt model scan",
         "model_add_hint": "添加模型: kt model add /path/to/model",
         "model_registered_models_title": "已注册的模型",
