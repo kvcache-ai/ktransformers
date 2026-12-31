@@ -4,6 +4,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -71,8 +72,8 @@ def test_exports_pin_preserves_runtime_and_dirty_source(source, tmp_path):
     assert project["project"]["dependencies"] == [
         f"kt-kernel=={version}",
         "torch==2.9.1",
-        "accelerate-kt==1.14.0.post3",
-        "transformers-kt==5.6.0.post5",
+        "accelerate-kt==1.14.0.post5",
+        "transformers-kt==5.6.0.post6",
         "other==1.0.dev20260928",
     ]
     assert (source / "python/pyproject.toml").read_text().count(".dev20260928") == 3
@@ -80,6 +81,18 @@ def test_exports_pin_preserves_runtime_and_dirty_source(source, tmp_path):
         "source_commit": module.PINNED_SGLANG,
         "kernel_version": version,
     }
+
+
+def test_release_pins_match_setup_sft_pair():
+    setup_text = (Path(__file__).resolve().parents[3] / "setup.py").read_text()
+    sft_block = re.search(r'"sft"\s*:\s*\[(.*?)\]', setup_text, re.S)
+    assert sft_block is not None
+    sft_pins = {
+        f"{name}=={version}"
+        for name, version in re.findall(r'"((?:accelerate|transformers)-kt)==([^"]+)"', sft_block.group(1))
+    }
+    assert len(sft_pins) == 2
+    assert sft_pins == set(module.RELEASE_PINS.values())
 
 
 def test_rejects_unknown_pin(source, tmp_path, monkeypatch):
