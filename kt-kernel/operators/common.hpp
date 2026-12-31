@@ -306,10 +306,13 @@ struct GeneralMOEConfig {
   int m_block = 4;
   int group_min_len = 0;
   int group_max_len = 0;
-  int gate_type;
-  int up_type;
-  int down_type;
-  int hidden_type;
+  // Default to the invalid sentinel: these ids select the ggml layout used by
+  // LLAMA_MOE_TP, so an unset field must fail loudly instead of reading
+  // uninitialised memory and dying later inside ggml.
+  int gate_type = GGML_TYPE_COUNT;
+  int up_type = GGML_TYPE_COUNT;
+  int down_type = GGML_TYPE_COUNT;
+  int hidden_type = GGML_TYPE_COUNT;
 
   int max_cache_depth = 1;
 
@@ -338,6 +341,58 @@ struct GeneralMOEConfig {
         intermediate_size(intermediate_size) {}
 
   int max_possible_qlen() { return std::max(max_len, group_max_len); }
+
+  static bool is_supported_llamafile_type(int type) {
+    switch (type) {
+      case GGML_TYPE_F32:
+      case GGML_TYPE_F16:
+      case GGML_TYPE_Q4_0:
+      case GGML_TYPE_Q4_1:
+      case GGML_TYPE_Q5_0:
+      case GGML_TYPE_Q5_1:
+      case GGML_TYPE_Q8_0:
+      case GGML_TYPE_Q8_1:
+      case GGML_TYPE_Q2_K:
+      case GGML_TYPE_Q3_K:
+      case GGML_TYPE_Q4_K:
+      case GGML_TYPE_Q5_K:
+      case GGML_TYPE_Q6_K:
+      case GGML_TYPE_Q8_K:
+      case GGML_TYPE_IQ2_XXS:
+      case GGML_TYPE_IQ2_XS:
+      case GGML_TYPE_IQ3_XXS:
+      case GGML_TYPE_IQ1_S:
+      case GGML_TYPE_IQ4_NL:
+      case GGML_TYPE_IQ3_S:
+      case GGML_TYPE_IQ2_S:
+      case GGML_TYPE_IQ4_XS:
+      case GGML_TYPE_I8:
+      case GGML_TYPE_I16:
+      case GGML_TYPE_I32:
+      case GGML_TYPE_I64:
+      case GGML_TYPE_F64:
+      case GGML_TYPE_IQ1_M:
+      case GGML_TYPE_BF16:
+      case 39:  // GGML_TYPE_MXFP4, added by kt-kernel's llama.cpp patch
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  void require_llamafile_types() const {
+    const struct {
+      const char* name;
+      int value;
+    } fields[] = {
+        {"gate_type", gate_type}, {"up_type", up_type}, {"down_type", down_type}, {"hidden_type", hidden_type}};
+    for (const auto& field : fields) {
+      if (field.value < 0 || field.value >= GGML_TYPE_COUNT || !is_supported_llamafile_type(field.value)) {
+        throw std::invalid_argument(std::string("GeneralMOEConfig::") + field.name +
+                                    " must be set to a supported ggml_type before constructing LLAMA_MOE_TP");
+      }
+    }
+  }
 };
 
 // SFT (Supervised Fine-Tuning) configuration for MoE with LoRA
