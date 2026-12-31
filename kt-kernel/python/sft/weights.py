@@ -766,16 +766,13 @@ def load_experts_from_checkpoint_files(
 
     t0 = time.time()
 
-    weight_map = None
-    base_dir = os.path.dirname(checkpoint_files[0])
-    if sharded_metadata is not None:
-        weight_map = sharded_metadata.get("weight_map", None)
+    tensor_files = _checkpoint_tensor_files(checkpoint_files, sharded_metadata)
 
     gate_name, up_name, down_name = moe_config.weight_names
     experts_prefix = f"{layers_prefix}.{layer_idx}.{moe_config.moe_layer_attr}.{moe_config.experts_attr}"
     fused_gate_up_key = f"{experts_prefix}.gate_up_proj"
     fused_down_key = f"{experts_prefix}.down_proj"
-    is_fused = weight_map is not None and fused_gate_up_key in weight_map
+    is_fused = fused_gate_up_key in tensor_files
 
     if is_fused:
         keys = [fused_gate_up_key, fused_down_key]
@@ -794,15 +791,11 @@ def load_experts_from_checkpoint_files(
     mapped_count = 0
     unmapped_count = 0
     for key in keys:
-        if weight_map is not None:
-            filename = weight_map.get(key)
-            if filename is None:
-                unmapped_count += 1
-                continue
-            mapped_count += 1
-            file_path = os.path.join(base_dir, filename)
-        else:
-            file_path = checkpoint_files[0]
+        file_path = tensor_files.get(key)
+        if file_path is None:
+            unmapped_count += 1
+            continue
+        mapped_count += 1
         keys_by_file.setdefault(file_path, []).append(key)
 
     print(
