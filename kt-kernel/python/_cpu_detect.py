@@ -5,7 +5,8 @@ This module automatically detects CPU capabilities and loads the best available
 kernel variant (AMX, AVX512, or AVX2) at runtime.
 
 Environment Variables:
-    KT_KERNEL_CPU_VARIANT: Override automatic detection ('amx', 'avx512', 'avx2')
+    KT_KERNEL_CPU_VARIANT: Override automatic detection
+        ('amx', 'avx512_bf16', 'avx512_vbmi', 'avx512_vnni', 'avx512_base', 'avx512', 'avx2')
     KT_KERNEL_DEBUG: Enable debug output ('1' to enable)
 
 Example:
@@ -67,9 +68,17 @@ def detect_cpu_features():
              'avx512_vnni', 'avx512_base', 'avx2'
     """
     # Check environment override
-    variant = os.environ.get("KT_KERNEL_CPU_VARIANT", "").lower()
-    valid_variants = ["amx", "avx512_bf16", "avx512_vbmi", "avx512_vnni", "avx512_base", "avx2"]
-    if variant in valid_variants:
+    raw_variant = os.environ.get("KT_KERNEL_CPU_VARIANT", "").strip()
+    if raw_variant:
+        variant = raw_variant.lower()
+        if variant == "avx512":
+            variant = "avx512_base"
+        valid_variants = ["amx", "avx512_bf16", "avx512_vbmi", "avx512_vnni", "avx512_base", "avx2"]
+        if variant not in valid_variants:
+            raise ValueError(
+                f"Invalid KT_KERNEL_CPU_VARIANT={raw_variant!r}; expected one of "
+                f"{valid_variants + ['avx512']}"
+            )
         if os.environ.get("KT_KERNEL_DEBUG") == "1":
             print(f"[kt-kernel] Using environment override: {variant}")
         return variant
