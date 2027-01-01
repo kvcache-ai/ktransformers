@@ -724,15 +724,20 @@ def _dequant_fp8_experts(
 
     Args:
         weights: list of [out, in] float8_e4m3fn tensors (one per expert)
-        scales: list of [out//bs_m, in//bs_n] scale_inv tensors (one per expert, may be None)
+        scales: list of [out//bs_m, in//bs_n] scale_inv tensors (one per expert)
         block_size: (bs_m, bs_n)
 
     Returns:
         Stacked BF16 tensor of shape [num_experts, out, in]
     """
-    has_scales = scales[0] is not None
-    if not has_scales:
-        return torch.stack(weights, dim=0).to(torch.bfloat16).cpu().contiguous()
+    if len(scales) != len(weights):
+        raise ValueError(f"FP8 expert scale count mismatch: got {len(scales)} scales for {len(weights)} weights")
+    missing_indices = [idx for idx, scale in enumerate(scales) if scale is None]
+    if missing_indices:
+        raise ValueError(
+            f"Missing FP8 weight_scale_inv tensor(s) for expert indices {missing_indices}; "
+            "cannot dequantize FP8 expert weights without scales"
+        )
 
     bs_m, bs_n = block_size
     n = len(weights)
@@ -888,10 +893,25 @@ def load_experts_from_checkpoint_files(
     if is_fp8:
         if block_size is None:
             block_size = (128, 128)
+        missing_scale_keys = [
+            f"{experts_prefix}.{expert_idx}.{proj_name}.weight_scale_inv"
+            for expert_idx in range(moe_config.expert_num)
+            for proj_name, scales in (
+                (gate_name, gate_scales),
+                (up_name, up_scales),
+                (down_name, down_scales),
+            )
+            if scales[expert_idx] is None
+        ]
+        if missing_scale_keys:
+            preview = ", ".join(missing_scale_keys[:3])
+            suffix = " ..." if len(missing_scale_keys) > 3 else ""
+            raise FileNotFoundError(
+                f"layer {layer_idx} has FP8 expert weights but is missing "
+                f"{len(missing_scale_keys)} weight_scale_inv tensor(s): {preview}{suffix}"
+            )
         print(
-            f"[kt_moe] Layer {layer_idx}: FP8 expert weights detected, "
-            f"dequantizing with block_size={block_size} "
-            f"(has_scales={gate_scales[0] is not None})",
+            f"[kt_moe] Layer {layer_idx}: FP8 expert weights detected, dequantizing with block_size={block_size}",
             flush=True,
         )
         gate_proj = _dequant_fp8_experts(gate_weights, gate_scales, block_size)
