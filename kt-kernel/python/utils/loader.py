@@ -927,7 +927,6 @@ class GGUFLoader:
             "expert_count",
             "expert.count",
             "moe.expert_count",
-            "expert_feed_forward_length",
         ]:
             key = f"{arch}.{key_suffix}"
             if key in self.metadata:
