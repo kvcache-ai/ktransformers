@@ -39,9 +39,9 @@ def _dequantize_tensor(
     weight = unpack_from_int32(weight_packed, 4, shape)
     if group_size > 0:
         scale = weight_scale.to(torch.float32)
-        if scale.dim() == 1:
-            scale = scale.unsqueeze(1)
-        scales = torch.repeat_interleave(scale, repeats=group_size, dim=1)
+        if scale.dim() < weight.dim():
+            scale = scale.unsqueeze(-1)
+        scales = torch.repeat_interleave(scale, repeats=group_size, dim=-1)
     else:
         scales = weight_scale.to(torch.float32)
     if scales.shape != weight.shape:
@@ -53,15 +53,26 @@ def _dequantize_tensor(
     return bf16.contiguous()
 
 
+_QUANTIZED_EXPERT_PROJECTIONS = (
+    "gate_proj",
+    "up_proj",
+    "gate_up_proj",
+    "down_proj",
+    "w1",
+    "w2",
+    "w3",
+    "w13",
+)
+_QUANTIZED_WEIGHT_SUFFIXES = ("weight_packed", "weight_scale", "weight_shape")
+
+
 def _is_quantized_weight_key(key: str) -> bool:
-    if ".mlp.experts." not in key or ".shared_experts." in key:
+    if ".experts." not in key or ".shared_experts." in key or ".shared_expert." in key:
         return False
-    suffixes = ("weight_packed", "weight_scale", "weight_shape")
-    for proj in ("gate_proj", "up_proj", "down_proj"):
-        for suffix in suffixes:
-            if key.endswith(f".{proj}.{suffix}"):
-                return True
-    return False
+    parts = key.split(".")
+    if len(parts) < 3 or "experts" not in parts[:-2]:
+        return False
+    return parts[-2] in _QUANTIZED_EXPERT_PROJECTIONS and parts[-1] in _QUANTIZED_WEIGHT_SUFFIXES
 
 
 def convert_file(
@@ -87,13 +98,11 @@ def convert_file(
                 continue
 
             parts = key.split(".")
-            try:
-                expert_idx = parts.index("experts")
-            except ValueError:
+            if "experts" not in parts[:-2]:
                 tensors[key] = tensor
                 continue
 
-            prefix = ".".join(parts[: expert_idx + 2])
+            prefix = ".".join(parts[:-2])
             project = parts[-2]
             suffix = parts[-1]
             expert_buffers[prefix][project][suffix] = tensor
@@ -104,7 +113,9 @@ def convert_file(
     }
 
     for prefix, components in expert_buffers.items():
-        for proj_name in ["gate_proj", "up_proj", "down_proj"]:
+        ordered_projs = [p for p in _QUANTIZED_EXPERT_PROJECTIONS if p in components]
+        ordered_projs.extend(p for p in components if p not in _QUANTIZED_EXPERT_PROJECTIONS)
+        for proj_name in ordered_projs:
             proj_data = components.get(proj_name, {})
             required = {"weight_packed", "weight_scale", "weight_shape"}
             if not required.issubset(proj_data.keys()):
