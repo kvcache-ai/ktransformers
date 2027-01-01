@@ -4,11 +4,13 @@ Quant command for kt-cli.
 Quantizes model weights for CPU inference.
 """
 
+import json
+import struct
 import subprocess
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Dict, Optional
 
 import typer
 
@@ -134,9 +136,8 @@ def quant(
             console.print("   Or: kt quant  (for interactive mode)")
             raise typer.Exit(1)
 
-        # Set defaults for optional parameters
+        # Set default quantization method
         method = method or QuantMethod.INT4
-        input_type = input_type or "fp8"
 
         console.print()
 
@@ -145,6 +146,12 @@ def quant(
         if input_path is None:
             print_error(t("quant_input_not_found", path=model))
             raise typer.Exit(1)
+
+        # Auto-detect checkpoint input dtype when --input-type is omitted
+        if input_type is not None and input_type.strip():
+            input_type = input_type.strip().lower()
+        else:
+            input_type = _detect_input_type(input_path)
 
         # Pre-quantization verification (only in non-interactive mode)
         # Interactive mode already did verification in interactive_quant_config()
@@ -237,7 +244,7 @@ def quant(
             source_size_gb = 0.0
 
         # Estimate quantized size
-        input_bits = {"fp8": 8, "fp16": 16, "bf16": 16}
+        input_bits = {"awq": 4, "fp8": 8, "fp16": 16, "bf16": 16}
         quant_bits = {"int4": 4, "int8": 8}
         input_bit = input_bits.get(input_type, 16)
         quant_bit = quant_bits.get(method.value, 4)
@@ -473,6 +480,124 @@ def quant(
         console.print()
         print_warning("Quantization interrupted.")
         raise typer.Exit(130)
+
+
+def _normalize_config_dtype(raw_dtype: Any) -> Optional[str]:
+    """Map config.json torch_dtype / dtype values to converter input_type."""
+    if not isinstance(raw_dtype, str):
+        return None
+    val = raw_dtype.strip().lower()
+    if val.startswith("torch."):
+        val = val[len("torch.") :]
+    if val in {"bfloat16", "bf16"}:
+        return "bf16"
+    if val in {"float16", "fp16", "half"}:
+        return "fp16"
+    if val in {"fp8", "float8", "float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "e4m3", "e5m2"}:
+        return "fp8"
+    return None
+
+
+def _detect_input_type_from_safetensors(input_path: Path) -> Optional[str]:
+    """Inspect .safetensors JSON headers to infer checkpoint weight dtype."""
+    saw_bf16 = False
+    saw_fp16 = False
+    try:
+        safetensor_files = sorted(p for p in input_path.glob("*.safetensors") if p.is_file())
+    except OSError:
+        return None
+
+    for sf_path in safetensor_files:
+        try:
+            with open(sf_path, "rb") as f:
+                len_bytes = f.read(8)
+                if len(len_bytes) < 8:
+                    continue
+                (header_len,) = struct.unpack("<Q", len_bytes)
+                if header_len == 0 or header_len > 64 * 1024 * 1024:
+                    continue
+                header = json.loads(f.read(header_len).decode("utf-8"))
+        except Exception:
+            continue
+
+        if not isinstance(header, dict):
+            continue
+
+        for key, meta in header.items():
+            if key == "__metadata__" or not isinstance(meta, dict):
+                continue
+            if key.endswith(".weight_scale_inv"):
+                return "fp8"
+            dtype = str(meta.get("dtype") or "").upper()
+            if dtype in {"F8_E4M3", "F8_E5M2"}:
+                return "fp8"
+            if key.endswith(".weight") or ".experts." in key:
+                if dtype == "BF16":
+                    saw_bf16 = True
+                elif dtype == "F16":
+                    saw_fp16 = True
+
+    if saw_bf16 and not saw_fp16:
+        return "bf16"
+    if saw_fp16 and not saw_bf16:
+        return "fp16"
+    if saw_bf16:
+        return "bf16"
+    return None
+
+
+def _detect_input_type(input_path: Path) -> str:
+    """Detect converter --input-type (fp8, fp16, bf16, awq) from a model directory."""
+    config_path = input_path / "config.json"
+    config: Optional[Dict[str, Any]] = None
+    if config_path.is_file():
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                config = loaded
+        except Exception:
+            config = None
+
+    if config is not None:
+        text_cfg = config.get("text_config")
+        cfg_scopes = [text_cfg, config] if isinstance(text_cfg, dict) else [config]
+
+        # 1. Check quantization_config first (FP8 checkpoints often keep torch_dtype="bfloat16")
+        for scope in (config, text_cfg) if isinstance(text_cfg, dict) else (config,):
+            quant_cfg = scope.get("quantization_config")
+            if not isinstance(quant_cfg, dict):
+                continue
+            quant_method = str(quant_cfg.get("quant_method") or quant_cfg.get("format") or "").strip().lower()
+            quant_fmt = str(quant_cfg.get("fmt") or "").strip().lower()
+            if quant_method == "awq" or "awq" in quant_method:
+                return "awq"
+            if (
+                quant_method == "fp8"
+                or "fp8" in quant_method
+                or "weight_block_size" in quant_cfg
+                or quant_fmt.startswith(("e4m3", "e5m2", "fp8", "float8"))
+            ):
+                return "fp8"
+
+        # 2. Check safetensors header before falling back to config dtype so actual weight
+        #    storage dtype wins when config.json omits quantization_config or dtype.
+        st_dtype = _detect_input_type_from_safetensors(input_path)
+        if st_dtype is not None:
+            return st_dtype
+
+        # 3. Check torch_dtype / dtype in config.json (and nested text_config)
+        for scope in cfg_scopes:
+            for field in ("torch_dtype", "dtype"):
+                detected = _normalize_config_dtype(scope.get(field))
+                if detected is not None:
+                    return detected
+    else:
+        st_dtype = _detect_input_type_from_safetensors(input_path)
+        if st_dtype is not None:
+            return st_dtype
+
+    return "bf16"
 
 
 def _resolve_input_path(model: str, settings) -> Optional[Path]:
