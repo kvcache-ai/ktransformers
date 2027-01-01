@@ -530,22 +530,25 @@ class AMX_MXFP8_MOE_TP : public AMX_MOE_BASE<T, AMX_MXFP8_MOE_TP<T>> {
   //
   // ue8m0 is an unsigned 8-bit exponent: value = 2^(byte - 127).
   // IEEE754 FP32 bit layout: [sign:1][exp:8][mantissa:23].
-  // Setting exp field = byte and mantissa = 0 gives 2^(byte - 127) directly.
-  // Edge case: byte=0 → 2^(-127) ≈ 5.9e-39, but (0 << 23) = 0.0f.
-  // In practice M3 weights don't have ue8m0=0 scales; we accept 0.0f here.
+  // Setting exp field = byte and mantissa = 0 gives 2^(byte - 127) for byte >= 1.
+  // OCP UE8M0 code 0 encodes 2^(-127), represented in FP32 as subnormal 0x00400000
+  // (matching MXFP4 scale decoding in fp4-moe.hpp; bits 23..30 remain 0 so
+  // fast_fp32_to_ue8m0 round-trips code 0 back to uint8_t(0)).
   // --------------------------------------------------------------------------
-  static inline void convert_ue8m0_to_fp32(float* __restrict dst,
-                                           const uint8_t* __restrict src,
-                                           size_t count) {
+  static inline void convert_ue8m0_to_fp32(float* __restrict dst, const uint8_t* __restrict src, size_t count) {
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i code0_bits = _mm256_set1_epi32(0x00400000);
     size_t i = 0;
     for (; i + 8 <= count; i += 8) {
       __m128i bytes = _mm_loadl_epi64((__m128i const*)(src + i));
       __m256i dwords = _mm256_cvtepu8_epi32(bytes);
-      __m256 floats = _mm256_castsi256_ps(_mm256_slli_epi32(dwords, 23));
+      __m256i zero_mask = _mm256_cmpeq_epi32(dwords, zero);
+      __m256i bits = _mm256_or_si256(_mm256_slli_epi32(dwords, 23), _mm256_and_si256(zero_mask, code0_bits));
+      __m256 floats = _mm256_castsi256_ps(bits);
       _mm256_storeu_ps(dst + i, floats);
     }
     for (; i < count; i++) {
-      uint32_t bits = static_cast<uint32_t>(src[i]) << 23;
+      uint32_t bits = src[i] == 0 ? 0x00400000u : (static_cast<uint32_t>(src[i]) << 23);
       std::memcpy(dst + i, &bits, sizeof(float));
     }
   }
