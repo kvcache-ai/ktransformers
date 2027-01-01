@@ -389,27 +389,34 @@ class FP8SafeTensorLoader(SafeTensorLoader):
 
     def _detect_format(self):
         """Auto-detect the MoE naming format and scale format by checking tensor keys."""
-        # Sample some tensor names to detect format
-        sample_keys = list(self.tensor_file_map.keys())[:1000]
+        all_keys = list(self.tensor_file_map.keys())
+        sample_keys = all_keys[:1000]
 
-        for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
-            # Check if any key matches this format pattern
-            # Look for pattern like: model.layers.0.{experts_path}.0.{gate_name}.weight
-            for key in sample_keys:
-                if ".experts." in key and f".{gate}.weight" in key:
-                    # Verify the path template matches
-                    if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
-                        self._detected_format = fmt_name
-                        print(f"[FP8SafeTensorLoader] Detected format: {fmt_name}")
-                        break
-                    elif "mlp.experts" in key and "block_sparse_moe" not in key and fmt_name == "deepseek":
-                        self._detected_format = fmt_name
-                        print(f"[FP8SafeTensorLoader] Detected format: {fmt_name}")
-                        break
-                    elif fmt_name == "mistral" and ".mlp.experts" not in key and ".block_sparse_moe.experts" not in key:
-                        self._detected_format = fmt_name
-                        print(f"[FP8SafeTensorLoader] Detected format: {fmt_name}")
-                        break
+        for keys_to_scan in (sample_keys, all_keys) if len(all_keys) > len(sample_keys) else (sample_keys,):
+            for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
+                # Check if any key matches this format pattern
+                # Look for pattern like: model.layers.0.{experts_path}.0.{gate_name}.weight
+                for key in keys_to_scan:
+                    if ".experts." in key and f".{gate}.weight" in key:
+                        # Verify the path template matches
+                        if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
+                            self._detected_format = fmt_name
+                            print(f"[FP8SafeTensorLoader] Detected format: {fmt_name}")
+                            break
+                        elif "mlp.experts" in key and "block_sparse_moe" not in key and fmt_name == "deepseek":
+                            self._detected_format = fmt_name
+                            print(f"[FP8SafeTensorLoader] Detected format: {fmt_name}")
+                            break
+                        elif (
+                            fmt_name == "mistral"
+                            and ".mlp.experts" not in key
+                            and ".block_sparse_moe.experts" not in key
+                        ):
+                            self._detected_format = fmt_name
+                            print(f"[FP8SafeTensorLoader] Detected format: {fmt_name}")
+                            break
+                if self._detected_format:
+                    break
             if self._detected_format:
                 break
 
@@ -418,38 +425,47 @@ class FP8SafeTensorLoader(SafeTensorLoader):
             self._detected_format = "deepseek"
             print("[FP8SafeTensorLoader] No MoE format detected, defaulting to: deepseek")
 
-        # Auto-detect scale suffix if not specified
-        if self._scale_suffix is None:
-            _, gate, _, _ = self.MOE_FORMATS[self._detected_format]
-            # Check for per-channel scale (weight_scale) vs block-wise (weight_scale_inv)
-            for key in sample_keys:
-                if f".{gate}.weight_scale_inv" in key:
-                    self._scale_suffix = "weight_scale_inv"
-                    self._is_per_channel = False
-                    print("[FP8SafeTensorLoader] Detected scale format: block-wise (weight_scale_inv)")
-                    if key.startswith("model.language_model.") and self._detected_format == "deepseek":
-                        # VL models(Qwen3.5): model.layers.{N} -> model.language_model.layers.{N}
-                        self._is_vl_model = True
-                        print("[FP8SafeTensorLoader] Detected VL model")
-                    return
-                elif f".{gate}.weight_scale" in key and "weight_scale_inv" not in key:
-                    self._scale_suffix = "weight_scale"
-                    # Some models (e.g., Mistral) use block-wise FP8 scales but keep
-                    # the key suffix as `weight_scale` (without `_inv`). Infer format
-                    # from scale tensor shape instead of suffix alone:
-                    # - per-channel: [N] or [N, 1]
-                    # - block-wise: [N_block, K_block] (both dims > 1)
-                    scale_tensor = self.load_tensor(key, device="cpu")
-                    if scale_tensor.dim() == 1:
-                        self._is_per_channel = True
-                    elif scale_tensor.dim() == 2 and scale_tensor.shape[1] == 1:
-                        self._is_per_channel = True
-                    else:
-                        self._is_per_channel = False
+        _, gate, _, _ = self.MOE_FORMATS[self._detected_format]
+        if self._detected_format == "deepseek" and any(
+            key.startswith("model.language_model.") and ".experts." in key and f".{gate}." in key for key in all_keys
+        ):
+            # VL models (e.g. Qwen3.5): model.layers.{N} -> model.language_model.layers.{N}
+            self._is_vl_model = True
+            print("[FP8SafeTensorLoader] Detected VL model")
 
-                    scale_kind = "per-channel" if self._is_per_channel else "block-wise"
-                    print(f"[FP8SafeTensorLoader] Detected scale format: {scale_kind} (weight_scale)")
-                    return
+        # Auto-detect scale suffix if not specified. Check weight_scale_inv across all keys
+        # before falling back to weight_scale so detection is independent of tensor-key order.
+        if self._scale_suffix is None:
+            inv_key = next((key for key in all_keys if f".{gate}.weight_scale_inv" in key), None)
+            if inv_key is not None:
+                self._scale_suffix = "weight_scale_inv"
+                self._is_per_channel = False
+                print("[FP8SafeTensorLoader] Detected scale format: block-wise (weight_scale_inv)")
+                return
+
+            scale_key = next(
+                (key for key in all_keys if f".{gate}.weight_scale" in key and "weight_scale_inv" not in key),
+                None,
+            )
+            if scale_key is not None:
+                self._scale_suffix = "weight_scale"
+                # Some models (e.g., Mistral) use block-wise FP8 scales but keep
+                # the key suffix as `weight_scale` (without `_inv`). Infer format
+                # from scale tensor shape instead of suffix alone:
+                # - per-channel: [N] or [N, 1]
+                # - block-wise: [N_block, K_block] (both dims > 1)
+                scale_tensor = self.load_tensor(scale_key, device="cpu")
+                if scale_tensor.dim() == 1:
+                    self._is_per_channel = True
+                elif scale_tensor.dim() == 2 and scale_tensor.shape[1] == 1:
+                    self._is_per_channel = True
+                else:
+                    self._is_per_channel = False
+
+                scale_kind = "per-channel" if self._is_per_channel else "block-wise"
+                print(f"[FP8SafeTensorLoader] Detected scale format: {scale_kind} (weight_scale)")
+                return
+
             # Default to weight_scale_inv
             self._scale_suffix = "weight_scale_inv"
             self._is_per_channel = False
@@ -571,46 +587,74 @@ class BF16SafeTensorLoader(SafeTensorLoader):
     def __init__(self, file_path: str):
         super().__init__(file_path)
         self._detected_format = None
+        self._is_vl_model = False
         self._detect_format()
 
     def _detect_format(self):
         """Auto-detect the MoE naming format by checking tensor keys."""
-        sample_keys = list(self.tensor_file_map.keys())[:1000]
+        all_keys = list(self.tensor_file_map.keys())
+        sample_keys = all_keys[:1000]
 
         # Check for packed format first (Qwen3.5 MoE style: all experts in one 3D tensor)
-        for key in sample_keys:
+        for key in all_keys:
             if key.endswith(".mlp.experts.gate_up_proj"):
                 self._detected_format = "packed"
                 print("[BF16SafeTensorLoader] Detected format: packed (Qwen3.5 MoE style)")
                 return
 
-        for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
-            for key in sample_keys:
-                if ".experts." in key and f".{gate}.weight" in key:
-                    if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
-                        self._detected_format = fmt_name
-                        print(f"[BF16SafeTensorLoader] Detected format: {fmt_name}")
-                        return
-                    elif "mlp.experts" in key and "block_sparse_moe" not in key and fmt_name == "deepseek":
-                        self._detected_format = fmt_name
-                        print(f"[BF16SafeTensorLoader] Detected format: {fmt_name}")
-                        return
-                    elif fmt_name == "mistral" and ".mlp.experts" not in key and ".block_sparse_moe.experts" not in key:
-                        self._detected_format = fmt_name
-                        print(f"[BF16SafeTensorLoader] Detected format: {fmt_name}")
-                        return
+        for keys_to_scan in (sample_keys, all_keys) if len(all_keys) > len(sample_keys) else (sample_keys,):
+            for fmt_name, (path_tpl, gate, up, down) in self.MOE_FORMATS.items():
+                for key in keys_to_scan:
+                    if ".experts." in key and f".{gate}.weight" in key:
+                        if "block_sparse_moe.experts" in key and fmt_name == "mixtral":
+                            self._detected_format = fmt_name
+                            print(f"[BF16SafeTensorLoader] Detected format: {fmt_name}")
+                            break
+                        elif "mlp.experts" in key and "block_sparse_moe" not in key and fmt_name == "deepseek":
+                            self._detected_format = fmt_name
+                            print(f"[BF16SafeTensorLoader] Detected format: {fmt_name}")
+                            break
+                        elif (
+                            fmt_name == "mistral"
+                            and ".mlp.experts" not in key
+                            and ".block_sparse_moe.experts" not in key
+                        ):
+                            self._detected_format = fmt_name
+                            print(f"[BF16SafeTensorLoader] Detected format: {fmt_name}")
+                            break
+                if self._detected_format:
+                    break
+            if self._detected_format:
+                break
 
-        self._detected_format = "deepseek"
-        print("[BF16SafeTensorLoader] No MoE format detected, defaulting to: deepseek")
+        if not self._detected_format:
+            self._detected_format = "deepseek"
+            print("[BF16SafeTensorLoader] No MoE format detected, defaulting to: deepseek")
+
+        _, gate, _, _ = self.MOE_FORMATS[self._detected_format]
+        if self._detected_format == "deepseek" and any(
+            key.startswith("model.language_model.") and ".experts." in key and f".{gate}." in key for key in all_keys
+        ):
+            self._is_vl_model = True
+            print("[BF16SafeTensorLoader] Detected VL model")
 
     def _get_experts_prefix_candidates(self, base_key: str) -> list[str]:
         """Get candidate experts prefixes based on detected format and base key variants."""
         path_tpl, _, _, _ = self.MOE_FORMATS[self._detected_format]
-        candidates = [path_tpl.format(base=base_key)]
+        effective_base = base_key
+        if getattr(self, "_is_vl_model", False):
+            effective_base = effective_base.replace("model.layers", "model.language_model.layers")
+        candidates = [path_tpl.format(base=effective_base)]
+
+        if not getattr(self, "_is_vl_model", False) and ".language_model." not in base_key:
+            parts = base_key.split(".", 1)
+            if len(parts) == 2 and parts[0] == "model":
+                alt_base = f"{parts[0]}.language_model.{parts[1]}"
+                candidates.append(path_tpl.format(base=alt_base))
 
         # Some model weights (e.g., Mistral native format) do not have "model." prefix.
-        if base_key.startswith("model."):
-            candidates.append(path_tpl.format(base=base_key[len("model.") :]))
+        if effective_base.startswith("model."):
+            candidates.append(path_tpl.format(base=effective_base[len("model.") :]))
 
         return list(dict.fromkeys(candidates))
 
