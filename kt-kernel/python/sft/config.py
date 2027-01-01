@@ -556,16 +556,16 @@ class KTConfig:
                 self.kt_expert_weight_format = "rawint4"
             elif backend_lower == MXFP4_BACKEND.lower():
                 self.kt_expert_weight_format = "mxfp4"
-            elif backend_lower == "amxbf16":
+            elif backend_lower in {"amxbf16", "amxbf16_skiplora"}:
                 self.kt_expert_weight_format = "bf16"
-        expected_backend = {
-            "bf16": "amxbf16",
-            "int8": INT8_BACKEND.lower(),
-            "fp8": FP8_BACKEND.lower(),
-            "rawint4": RAWINT4_BACKEND.lower(),
-            "mxfp4": MXFP4_BACKEND.lower(),
+        expected_backends = {
+            "bf16": {"amxbf16", "amxbf16_skiplora"},
+            "int8": {INT8_BACKEND.lower()},
+            "fp8": {FP8_BACKEND.lower()},
+            "rawint4": {RAWINT4_BACKEND.lower()},
+            "mxfp4": {MXFP4_BACKEND.lower()},
         }.get(self.kt_expert_weight_format)
-        if expected_backend is not None and backend_lower != expected_backend:
+        if expected_backends is not None and backend_lower not in expected_backends:
             source = "kt_backend" if explicit_backend else "ACCELERATE_KT_BACKEND"
             raise ValueError(
                 f"kt_expert_weight_format={self.kt_expert_weight_format!r} conflicts "
