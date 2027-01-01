@@ -1435,10 +1435,12 @@ def load_kt_model(
     expert_weight_format = getattr(cfg, "kt_expert_weight_format", None)
     native_fp8_experts = expert_weight_format == "fp8"
     native_rawint4_experts = expert_weight_format == "rawint4"
+    native_int8_experts = expert_weight_format == "int8"
     native_checkpoint_experts = native_fp8_experts or native_rawint4_experts or expert_weight_format == "mxfp4"
-    if native_checkpoint_experts:
-        # Native quantized kt_weight_path is raw-checkpoint provenance; KT owns
-        # and loads the routed experts without materializing them in Transformers.
+    authoritative_quantized_experts = native_checkpoint_experts or native_int8_experts
+    if authoritative_quantized_experts:
+        # Quantized kt_weight_path is authoritative; KT owns and loads the
+        # routed experts without materializing them in Transformers.
         cfg.kt_skip_expert_loading = True
 
     skip_expert_loading = getattr(cfg, "kt_skip_expert_loading", None)
@@ -1460,14 +1462,14 @@ def load_kt_model(
             trust_remote_code=trust_remote_code,
         )
         if checkpoint_files and all(f.endswith(".safetensors") for f in checkpoint_files):
-            if native_checkpoint_experts or getattr(cfg, "kt_weight_path", None) is None:
+            if authoritative_quantized_experts or getattr(cfg, "kt_weight_path", None) is None:
                 cfg.kt_skip_expert_loading = True
             else:
                 cfg.kt_skip_expert_loading = False
             cfg.kt_checkpoint_files = checkpoint_files
             cfg.kt_sharded_metadata = sharded_metadata
         else:
-            if not native_checkpoint_experts:
+            if not authoritative_quantized_experts:
                 cfg.kt_skip_expert_loading = False
 
     if native_checkpoint_experts:
@@ -1480,6 +1482,8 @@ def load_kt_model(
                 "safetensors checkpoint files; "
                 "no Transformers expert-materialization fallback is supported"
             )
+        cfg.kt_skip_expert_loading = True
+    elif native_int8_experts:
         cfg.kt_skip_expert_loading = True
 
     # Transformers consumes the resolved fields while from_pretrained runs;
