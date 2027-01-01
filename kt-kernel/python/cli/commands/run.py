@@ -255,7 +255,13 @@ def _run_impl(
         # Extract configuration from new format
         user_model_obj = config["model"]
         model = user_model_obj.id
-        resolved_model_path = Path(config["model_path"])
+        if model_path is not None:
+            if not model_path.exists():
+                print_error(f"Model path does not exist: {model_path}")
+                raise typer.Exit(1)
+            resolved_model_path = model_path
+        else:
+            resolved_model_path = Path(config["model_path"])
         resolved_weights_path = Path(config["weights_path"])
 
         # Extract parameters
@@ -332,10 +338,20 @@ def _run_impl(
         print_step(t("run_checking_model"))
 
         user_model_obj = None
-        resolved_model_path = model_path
+        if model_path is not None:
+            resolved_model_path = model_path
+            if not resolved_model_path.exists():
+                print_error(f"Model path does not exist: {resolved_model_path}")
+                raise typer.Exit(1)
+            print_info(t("run_model_path", path=str(resolved_model_path)))
 
-        # Check if model is a path
-        if Path(model).exists():
+            # Try to find in user registry by explicit path
+            user_model_obj = user_registry.find_by_path(str(resolved_model_path))
+            if user_model_obj:
+                print_info(f"Using registered model: {user_model_obj.name}")
+            else:
+                print_warning("Using unregistered model path. Consider adding it with 'kt model add'")
+        elif Path(model).exists():
             resolved_model_path = Path(model)
             print_info(t("run_model_path", path=str(resolved_model_path)))
 
