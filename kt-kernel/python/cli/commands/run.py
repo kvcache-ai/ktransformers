@@ -712,8 +712,8 @@ def _build_sglang_command(
     if disable_shared_experts_fusion:
         cmd.append("--disable-shared-experts-fusion")
 
-    # Add FP8 backend if using FP8 method
-    if "FP8" in kt_method.upper():
+    # Add FP8 backend if using blockwise FP8 method
+    if kt_method and kt_method.strip().upper() == "FP8":
         cmd.extend(["--fp8-gemm-backend", "triton"])
 
     # Add parsers if specified
