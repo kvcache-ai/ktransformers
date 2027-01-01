@@ -100,12 +100,16 @@ def configure_gpu_experts(
     _auto_gpu_experts = all(peers)
 
 
+def _env_bool(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
 def shm_hub_enabled() -> bool:
-    return _auto_gpu_experts or os.getenv("KT_SHM_HUB") == "1"
+    return _auto_gpu_experts or _env_bool("KT_SHM_HUB")
 
 
 def gpu_experts_enabled() -> bool:
-    return _auto_gpu_experts or os.getenv("KT_GPU_EXPERTS") == "1"
+    return _auto_gpu_experts or _env_bool("KT_GPU_EXPERTS")
 
 
 def _default_tag() -> str:
