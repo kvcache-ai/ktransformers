@@ -804,12 +804,6 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
                 loader.close_all_handles()
             return
 
-        kt_layer_dir = os.path.join(self.weight_path, f"_layer_{self.layer_idx}")
-        if os.path.isdir(kt_layer_dir):
-            kt_files = _glob.glob(os.path.join(kt_layer_dir, "_numa_0", "*.kt"))
-            if kt_files:
-                self._use_kt_direct_load = True
-                return
         if is_fp8_sft_method(self.method):
             raise RuntimeError(
                 "AMXFP8_SFT requires raw per-expert HF checkpoint tensors; "
@@ -821,6 +815,12 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
                 "legacy merged weight files are not supported"
             )
         if is_int8_sft_method(self.method):
+            kt_layer_dir = os.path.join(self.weight_path, f"_layer_{self.layer_idx}")
+            if os.path.isdir(kt_layer_dir):
+                kt_files = _glob.glob(os.path.join(kt_layer_dir, "_numa_0", "*.kt"))
+                if kt_files:
+                    self._use_kt_direct_load = True
+                    return
             raise RuntimeError(
                 f"INT8_SFT requires pre-quantized .kt files under "
                 f"{kt_layer_dir}/_numa_*/; merged safetensors and online "
@@ -831,6 +831,12 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             loader = BF16SafeTensorLoader(self.weight_path)
             base_key = f"model.layers.{self.layer_idx}"
         else:
+            kt_layer_dir = os.path.join(self.weight_path, f"_layer_{self.layer_idx}")
+            if os.path.isdir(kt_layer_dir):
+                kt_files = _glob.glob(os.path.join(kt_layer_dir, "_numa_0", "*.kt"))
+                if kt_files:
+                    self._use_kt_direct_load = True
+                    return
             loader = SafeTensorLoader(self.weight_path)
             base_key = f"blk.{self.layer_idx}"
 
