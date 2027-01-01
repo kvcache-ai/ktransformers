@@ -23,7 +23,6 @@ from kt_kernel.cli.utils.console import (
     prompt_choice,
 )
 
-
 # Common SHA256 status display mapping used across multiple commands
 SHA256_STATUS_MAP = {
     "not_checked": "[dim]Not Checked[/dim]",
@@ -51,35 +50,55 @@ def is_amx_weights(model_path) -> tuple[bool, int]:
         (is_amx, numa_count): Tuple where is_amx indicates AMX weights,
         and numa_count is the number of NUMA nodes (0 if not AMX).
     """
+    import json
     import re
     from pathlib import Path
     from safetensors import safe_open
 
     model_path = Path(model_path)
-    safetensors_files = sorted(model_path.glob("*.safetensors"))
-
-    if not safetensors_files:
-        return False, 0
+    safetensors_files = (
+        [model_path]
+        if model_path.is_file() and model_path.suffix == ".safetensors"
+        else sorted(model_path.glob("*.safetensors"))
+    )
 
     numa_indices = set()
     numa_pattern = re.compile(r"\.numa\.(\d+)\.")
 
-    # Check first 3 files for NUMA keys
-    for file_path in safetensors_files[:3]:
+    index_path = model_path / "model.safetensors.index.json" if model_path.is_dir() else None
+    if index_path is not None and index_path.is_file():
         try:
-            with safe_open(file_path, framework="pt", device="cpu") as f:
-                for key in f.keys():
+            with open(index_path, "r", encoding="utf-8") as idx_file:
+                weight_map = json.load(idx_file).get("weight_map", {})
+            if isinstance(weight_map, dict):
+                for key in weight_map.keys():
                     if ".numa." in key:
                         match = numa_pattern.search(key)
                         if match:
                             numa_indices.add(int(match.group(1)))
         except Exception:
-            continue
+            pass
+
+    if not numa_indices:
+        if not safetensors_files:
+            return False, 0
+
+        # Inspect all shard headers so .numa. keys beyond the first 3 shards are not missed
+        for file_path in safetensors_files:
+            try:
+                with safe_open(file_path, framework="pt", device="cpu") as f:
+                    for key in f.keys():
+                        if ".numa." in key:
+                            match = numa_pattern.search(key)
+                            if match:
+                                numa_indices.add(int(match.group(1)))
+            except Exception:
+                continue
 
     if not numa_indices:
         return False, 0
 
-    return True, len(numa_indices)
+    return True, max(numa_indices) + 1
 
 
 app = typer.Typer(
