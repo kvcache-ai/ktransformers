@@ -55,6 +55,34 @@ class TestModelScanner(unittest.TestCase):
 
                 self.assertEqual(models[directory][3], [f"nonempty.{suffix}"])
 
+    def test_mixed_gguf_and_safetensors_preserves_gguf_format(self):
+        with TemporaryDirectory() as gguf_only_dir:
+            root = Path(gguf_only_dir)
+            (root / "model.gguf").write_bytes(b"g" * 16)
+
+            models = scan_directory_for_models(gguf_only_dir, min_file_size_gb=0)
+
+            self.assertEqual(models[gguf_only_dir], ("gguf", 16, 1, ["model.gguf"]))
+
+        with TemporaryDirectory() as mixed_dir:
+            root = Path(mixed_dir)
+            (root / "config.json").write_text("{}")
+            (root / "model.gguf").write_bytes(b"g" * 16)
+            (root / "model.safetensors").write_bytes(b"s" * 32)
+
+            models = scan_directory_for_models(mixed_dir, min_file_size_gb=0)
+
+            self.assertEqual(models[mixed_dir], ("gguf", 16, 1, ["model.gguf"]))
+
+        with TemporaryDirectory() as safetensors_dir:
+            root = Path(safetensors_dir)
+            (root / "config.json").write_text("{}")
+            (root / "model.safetensors").write_bytes(b"s" * 32)
+
+            models = scan_directory_for_models(safetensors_dir, min_file_size_gb=0)
+
+            self.assertEqual(models[safetensors_dir], ("safetensors", 32, 1, ["model.safetensors"]))
+
 
 if __name__ == "__main__":
     unittest.main()
