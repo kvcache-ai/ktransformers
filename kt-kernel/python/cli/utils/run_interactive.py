@@ -406,6 +406,44 @@ def _configure_raw_inference(model: Any) -> Dict[str, Any]:
     }
 
 
+def _resolve_amx_quant_metadata(amx_model: Any) -> Tuple[Optional[str], Optional[int]]:
+    """Resolve AMX quantization method and NUMA count from UserModel or config.json."""
+    import json
+
+    method = getattr(amx_model, "amx_quant_method", None)
+    numa_count = getattr(amx_model, "amx_numa_nodes", None)
+    if method and numa_count is not None:
+        return str(method), int(numa_count)
+
+    model_path = getattr(amx_model, "path", None)
+    if model_path:
+        try:
+            config_path = Path(model_path) / "config.json"
+            if config_path.exists():
+                with open(config_path, "r", encoding="utf-8") as f:
+                    config = json.load(f)
+                amx_quant = config.get("amx_quantization", {})
+                if isinstance(amx_quant, dict) and amx_quant.get("converted", True) is not False:
+                    if not method and amx_quant.get("method"):
+                        method = str(amx_quant["method"])
+                    if numa_count is None and amx_quant.get("numa_count") is not None:
+                        numa_count = int(amx_quant["numa_count"])
+        except Exception:
+            pass
+
+    return (str(method) if method else None), numa_count
+
+
+def _format_amx_kt_method(method: Optional[str], default: str = "AMXINT4") -> str:
+    """Normalize an AMX quantization method string (e.g. 'int8' -> 'AMXINT8')."""
+    if not method:
+        return default
+    normalized = method.strip().upper()
+    if not normalized:
+        return default
+    return normalized if normalized.startswith("AMX") else f"AMX{normalized}"
+
+
 def _configure_amx_inference(model: Any) -> Optional[Dict[str, Any]]:
     """Configure AMX quantized inference."""
     from kt_kernel.cli.utils.user_model_registry import UserModelRegistry
@@ -437,11 +475,13 @@ def _configure_amx_inference(model: Any) -> Optional[Dict[str, Any]]:
 
     for i, m in enumerate(amx_models, 1):
         is_amx, numa = is_amx_weights(m.path)
-        method_str = m.amx_quant_method.upper() if m.amx_quant_method else "Unknown"
+        resolved_method, config_numa = _resolve_amx_quant_metadata(m)
+        display_method = _format_amx_kt_method(resolved_method, default="AMXUnknown")
+        display_numa = numa if numa is not None else config_numa
         match_indicator = "[green]★[/green]" if m.amx_source_model == model.name else " "
         console.print(f"  {match_indicator} [cyan][{i}][/cyan] {m.name}")
         console.print(
-            f"      [dim]Method: AMX{method_str}, NUMA: {numa}, Source: {m.amx_source_model or 'Unknown'}[/dim]"
+            f"      [dim]Method: {display_method}, NUMA: {display_numa}, Source: {m.amx_source_model or 'Unknown'}[/dim]"
         )
 
     console.print()
@@ -454,14 +494,15 @@ def _configure_amx_inference(model: Any) -> Optional[Dict[str, Any]]:
 
     selected_amx = amx_models[choice - 1]
     is_amx, numa = is_amx_weights(selected_amx.path)
-    kt_method = f"AMX{selected_amx.amx_quant_method.upper()}" if selected_amx.amx_quant_method else "AMXINT4"
+    resolved_method, config_numa = _resolve_amx_quant_metadata(selected_amx)
+    kt_method = _format_amx_kt_method(resolved_method, default="AMXINT4")
 
     return {
         "method": "amx",
         "kt_method": kt_method,
         "model_path": model.path,
         "weights_path": selected_amx.path,
-        "amx_numa_nodes": numa,
+        "amx_numa_nodes": numa if numa is not None else config_numa,
     }
 
 
