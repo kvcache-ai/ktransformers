@@ -828,16 +828,14 @@ class BaseMoEWrapper(_MoEBase, ABC):
             deferred_ids = expert_ids.clone()
             immediate_ids = torch.full_like(expert_ids, -1)
             return immediate_ids, deferred_ids
+        if protected_k == topk:
+            immediate_ids = expert_ids.clone()
+            deferred_ids = torch.full_like(expert_ids, -1)
+            return immediate_ids, deferred_ids
 
         topk_result = torch.topk(expert_scores, k=protected_k, dim=-1, largest=True, sorted=False)
-        protected_indices = topk_result.indices
-        protected_ids = torch.gather(expert_ids, -1, protected_indices)
-
-        protected_flag = torch.zeros((self.num_experts,), dtype=torch.int32, device=device)
-        protected_flag.scatter_(0, protected_ids.reshape(-1), 1)
-
-        protected_mask_flat = torch.gather(protected_flag, 0, expert_ids.reshape(-1)).ne(0)
-        protected_mask = protected_mask_flat.view(batch, topk)
+        protected_mask = torch.zeros((batch, topk), dtype=torch.bool, device=device)
+        protected_mask.scatter_(1, topk_result.indices, True)
 
         immediate_ids = expert_ids.clone().masked_fill(~protected_mask, -1)
         deferred_ids = expert_ids.clone().masked_fill(protected_mask, -1)
