@@ -303,12 +303,24 @@ def _select_rawint4_backend(group_size: Optional[int] = None):
     if forced == "amx":
         if not _HAS_RAWINT4_SUPPORT:
             raise RuntimeError("KT_RAWINT4_BACKEND=amx requested, but AMXInt4_KGroup_MOE is not compiled in.")
+        if group_size is not None and group_size != 32:
+            raise RuntimeError(
+                f"KT_RAWINT4_BACKEND=amx requested, but group_size={group_size} is unsupported. "
+                "AMXInt4_KGroup_MOE only supports group_size=32. "
+                "Unset KT_RAWINT4_BACKEND or set KT_RAWINT4_BACKEND=avx2."
+            )
         return AMXInt4_KGroup_MOE
 
     if forced in {"amx_blocked", "blocked"}:
         if not _HAS_RAWINT4_BLOCKED_SUPPORT:
             raise RuntimeError(
                 "KT_RAWINT4_BACKEND=amx_blocked requested, but AMXInt4_KGroupBlocked_MOE is not compiled in."
+            )
+        if group_size is not None and group_size != 32:
+            raise RuntimeError(
+                f"KT_RAWINT4_BACKEND={forced} requested, but group_size={group_size} is unsupported. "
+                "AMXInt4_KGroupBlocked_MOE only supports group_size=32. "
+                "Unset KT_RAWINT4_BACKEND or set KT_RAWINT4_BACKEND=avx2."
             )
         return AMXInt4_KGroupBlocked_MOE
 
@@ -330,7 +342,7 @@ def _select_rawint4_backend(group_size: Optional[int] = None):
             raise RuntimeError("KT_RAWINT4_BACKEND=avx2 requested, but AVX2RawInt4_MOE is not compiled in.")
         return AVX2RawInt4_MOE
 
-    if _HAS_RAWINT4_SUPPORT:
+    if _HAS_RAWINT4_SUPPORT and (group_size is None or group_size == 32):
         return AMXInt4_KGroup_MOE
     if _HAS_AVXVNNI256_RAW_INT4_SUPPORT and _HOST_HAS_AVX_VNNI and avxvnni_group_supported:
         return AVXVNNI256RawInt4_MOE
