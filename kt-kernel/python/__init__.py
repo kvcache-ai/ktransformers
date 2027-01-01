@@ -33,7 +33,8 @@ Example usage:
     >>> kt_kernel.synchronize_device("xpu")  # also raises a CPU task error from the XPU stream bridge
 
 Environment Variables:
-    KT_KERNEL_CPU_VARIANT: Override automatic detection ('amx', 'avx512', 'avx2')
+    KT_KERNEL_CPU_VARIANT: Override automatic detection
+        ('amx', 'avx512_bf16', 'avx512_vbmi', 'avx512_vnni', 'avx512_base', 'avx512', 'avx2')
     KT_KERNEL_DEBUG: Enable debug output ('1' to enable)
     KT_INT8_VNNI_BACKEND: Select the AVX512 INT8 backend ('auto', 'onednn', or 'native')
 """
