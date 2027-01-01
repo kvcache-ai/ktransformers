@@ -571,12 +571,28 @@ class KTConfig:
                 f"kt_expert_weight_format={self.kt_expert_weight_format!r} conflicts "
                 f"with {source}={self.kt_backend!r}"
             )
-        if self.kt_num_threads is None:
-            self.kt_num_threads = _env_int("ACCELERATE_KT_NUM_THREADS", 1)
         if self.kt_tp_enabled is None:
             self.kt_tp_enabled = _env_bool("ACCELERATE_KT_TP_ENABLED", False)
         if self.kt_threadpool_count is None:
             self.kt_threadpool_count = _env_int("ACCELERATE_KT_THREADPOOL_COUNT", 1)
+        if self.kt_threadpool_count < 1:
+            raise ValueError(
+                f"kt_threadpool_count must be positive, got {self.kt_threadpool_count}"
+            )
+        effective_tp_count = self.kt_threadpool_count if self.kt_tp_enabled else 1
+        if self.kt_num_threads is None:
+            self.kt_num_threads = _env_int(
+                "ACCELERATE_KT_NUM_THREADS", effective_tp_count
+            )
+        if self.kt_num_threads < 1:
+            raise ValueError(
+                f"kt_num_threads must be positive, got {self.kt_num_threads}"
+            )
+        if self.kt_num_threads < effective_tp_count:
+            raise ValueError(
+                f"kt_num_threads ({self.kt_num_threads}) must be >= effective "
+                f"kt_threadpool_count ({effective_tp_count})"
+            )
         if self.kt_weight_path is None:
             self.kt_weight_path = os.environ.get("ACCELERATE_KT_WEIGHT_PATH", None)
         if self.kt_non_expert_weight_path is None:

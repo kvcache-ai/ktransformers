@@ -290,11 +290,13 @@ def test_nested_mapping_only_accepts_outer_runtime_overrides():
     outer = SimpleNamespace(
         kt_config={
             "kt_backend": "AMXBF16",
-            "kt_num_threads": 0,
+            "kt_num_threads": 2,
+            "kt_num_gpu_experts": 0,
             "kt_skip_expert_loading": True,
         },
         kt_backend="FP8",
         kt_num_threads=12,
+        kt_num_gpu_experts=3,
         kt_checkpoint_files=checkpoint_files,
         kt_skip_expert_loading=False,
     )
@@ -305,7 +307,8 @@ def test_nested_mapping_only_accepts_outer_runtime_overrides():
         resolved = config.KTConfig.from_object(outer)
 
     assert resolved.kt_backend == "AMXBF16"
-    assert resolved.kt_num_threads == 0
+    assert resolved.kt_num_threads == 2
+    assert resolved.kt_num_gpu_experts == 0
     assert resolved.kt_checkpoint_files is checkpoint_files
     assert resolved.kt_skip_expert_loading is False
 
