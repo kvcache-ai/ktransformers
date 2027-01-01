@@ -17,6 +17,11 @@ For the original DeepSeek-R1/V3 setup, see the [DeepSeek-R1/V3 Tutorial](./Deeps
 
 Some preparation:
 
+- The `local_chat` / `ktransformers.server` examples in this document target CPU-GPU
+  heterogeneous inference and require at least one CUDA-capable GPU at runtime. For
+  CPU-only experiments, use the KT-Kernel CPU backends directly (for example `LLAMAFILE`
+  with GGUF weights; see the [llamafile operator guide](./operators/llamafile.md))
+  instead of these server commands.
 - CUDA 12.1 and above, if you didn't have it yet, you may install from [here](https://developer.nvidia.com/cuda-downloads).
 
   ```sh
