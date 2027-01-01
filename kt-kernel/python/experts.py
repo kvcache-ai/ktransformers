@@ -391,6 +391,12 @@ def _create_inference_wrapper(
             "FP8/MXFP4/MXFP8/LLAMAFILE weights — either unset the env or select a "
             "matching --kt-method."
         )
+    elif swiglu_alpha != 0.0:
+        raise ValueError(
+            f"swiglu_alpha={swiglu_alpha} is only supported on "
+            "method='FP8'/'MXFP4'/'MXFP8'/'LLAMAFILE', "
+            f"got method={method!r} (backend={backend_cls.__name__})."
+        )
     return backend_cls(
         layer_idx=layer_idx,
         num_experts=num_experts,
