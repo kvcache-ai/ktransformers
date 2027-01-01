@@ -440,6 +440,7 @@ def _run_impl(
         else:
             final_kt_numa_nodes = list(numa_nodes)
             final_numa_nodes = len(final_kt_numa_nodes)
+    gpu_experts_configured = gpu_experts is not None or settings.get("inference.gpu_experts") is not None
     final_gpu_experts = resolve(gpu_experts, "inference.gpu_experts", 1)
 
     # KT-kernel options
@@ -495,6 +496,7 @@ def _run_impl(
         settings=settings,
         extra_model_params=extra_params,
         extra_cli_args=extra_cli_args,
+        gpu_experts_configured=gpu_experts_configured,
     )
 
     # Prepare environment variables
@@ -628,6 +630,7 @@ def _build_sglang_command(
     settings,
     extra_model_params: Optional[dict] = None,  # New parameter for additional params
     extra_cli_args: Optional[list[str]] = None,  # Extra args from CLI to pass to sglang
+    gpu_experts_configured: bool = True,
 ) -> list[str]:
     """Build the SGLang launch command."""
     cmd = [
@@ -652,8 +655,8 @@ def _build_sglang_command(
     if weights_path:
         # Quantized model - always use kt-kernel
         use_kt_kernel = True
-    elif cpu_threads > 0 or gpu_experts > 1:
-        # CPU offloading configured - use kt-kernel
+    elif cpu_threads > 0 or (gpu_experts_configured and gpu_experts > 0):
+        # CPU offloading / explicit GPU expert split configured - use kt-kernel
         use_kt_kernel = True
 
     if use_kt_kernel:
