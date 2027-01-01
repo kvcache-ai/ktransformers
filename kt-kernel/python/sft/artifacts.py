@@ -780,6 +780,21 @@ def _config_value(config: Any, name: str, default: Any = None) -> Any:
     return getattr(config, name, default)
 
 
+def _config_bool(config: Any, name: str, default: bool = False) -> bool:
+    value = _config_value(config, name, default)
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"1", "true", "yes", "on"}:
+            return True
+        if normalized in {"0", "false", "no", "off", ""}:
+            return False
+    return bool(value)
+
+
 def _config_expert_weight_format(config: Any) -> str:
     weight_format = _config_value(config, "kt_expert_weight_format", None)
     if isinstance(weight_format, str) and weight_format.strip():
@@ -1017,10 +1032,16 @@ def resolve_kt_pretrained_artifacts(
         if isinstance(first_moe_layer, bool) or not isinstance(first_moe_layer, int) or first_moe_layer < 0:
             raise KTArtifactError("source first_k_dense_replace must be a non-negative integer")
         layer_indices = tuple(range(first_moe_layer, layer_count))
+        tp_enabled = _config_bool(kt_config, "kt_tp_enabled", False)
+        effective_numa_count = (
+            int(_config_value(kt_config, "kt_threadpool_count", 1) or 1)
+            if tp_enabled
+            else 1
+        )
         validated_routed = validate_persistent_int8_weights(
             weight_path,
             layer_indices=layer_indices,
-            numa_count=int(_config_value(kt_config, "kt_threadpool_count", 1) or 1),
+            numa_count=effective_numa_count,
             expert_num=int(source_config["n_routed_experts"]),
             hidden_size=int(source_config["hidden_size"]),
             intermediate_size=int(source_config["moe_intermediate_size"]),
