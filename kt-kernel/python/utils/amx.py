@@ -118,6 +118,19 @@ def _supports_avxvnni256_rawint4_group_size(group_size: Optional[int]) -> bool:
     return group_size > 0 and group_size % 32 == 0 and group_size <= _AVXVNNI256_RAW_INT4_MAX_GROUP_SIZE
 
 
+def _read_backend_env(env_name: str, valid_values: tuple[str, ...]) -> str:
+    raw = os.getenv(env_name, "").strip()
+    if not raw:
+        return ""
+    forced = raw.lower()
+    if forced == "auto":
+        return ""
+    if forced not in valid_values:
+        allowed = ", ".join(("auto",) + valid_values)
+        raise ValueError(f"Invalid {env_name}={raw!r}; expected one of: {allowed} (or unset).")
+    return forced
+
+
 def _select_sycl_int4_backend():
     """Keep the experimental XMX executor opt-in; never silently fall back."""
     profile = os.getenv("KT_SYCL_XMX_PROFILE")
@@ -243,7 +256,10 @@ def _validate_intel_npu_prefill(
 
 
 def _select_gptq_int4_backend(group_size: Optional[int] = None):
-    forced = os.getenv("KT_GPTQ_INT4_BACKEND", "").strip().lower()
+    forced = _read_backend_env(
+        "KT_GPTQ_INT4_BACKEND",
+        ("packed", "avxvnni-packed", "avxvnni256-packed", "avxvnni", "avxvnni256", "avx2"),
+    )
     avxvnni_group_supported = _supports_avxvnni256_gptq_int4_group_size(group_size)
     packed_group_supported = _supports_avxvnni256_packed_gptq_int4_group_size(group_size)
 
@@ -297,7 +313,10 @@ def _select_gptq_int4_backend(group_size: Optional[int] = None):
 
 
 def _select_rawint4_backend(group_size: Optional[int] = None):
-    forced = os.getenv("KT_RAWINT4_BACKEND", "").strip().lower()
+    forced = _read_backend_env(
+        "KT_RAWINT4_BACKEND",
+        ("amx", "amx_blocked", "blocked", "avxvnni", "avxvnni256", "avx2"),
+    )
     avxvnni_group_supported = _supports_avxvnni256_rawint4_group_size(group_size)
 
     if forced == "amx":
@@ -345,7 +364,7 @@ def _select_mxfp4_backend():
     Override with KT_MXFP4_BACKEND=avx2|amx.
     Returns None if no MXFP4 backend is available.
     """
-    forced = os.getenv("KT_MXFP4_BACKEND", "").strip().lower()
+    forced = _read_backend_env("KT_MXFP4_BACKEND", ("amx", "avx2"))
 
     if forced == "amx":
         if not _HAS_MXFP4_SUPPORT:
@@ -376,7 +395,7 @@ def _select_mxfp8_backend():
     Override with KT_MXFP8_BACKEND=avx2|amx.
     Returns None if no MXFP8 backend is available.
     """
-    forced = os.getenv("KT_MXFP8_BACKEND", "").strip().lower()
+    forced = _read_backend_env("KT_MXFP8_BACKEND", ("amx", "avx2"))
 
     if forced == "amx":
         if not _HAS_MXFP8_SUPPORT:
