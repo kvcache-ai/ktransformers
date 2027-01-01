@@ -576,6 +576,15 @@ def wrap_moe_layers_with_kt_wrapper(model: nn.Module, kt_plugin: Any) -> list[KT
         )
 
     threadpool_count = getattr(cfg, "kt_threadpool_count", 1) if getattr(cfg, "kt_tp_enabled", False) else 1
+    configured_num_threads = getattr(cfg, "kt_num_threads", 1)
+    if threadpool_count < 1:
+        raise KTAMXConfigError(f"kt_threadpool_count must be positive, got {threadpool_count}")
+    if configured_num_threads < 1:
+        raise KTAMXConfigError(f"kt_num_threads must be positive, got {configured_num_threads}")
+    if configured_num_threads < threadpool_count:
+        raise KTAMXConfigError(
+            f"kt_num_threads ({configured_num_threads}) must be >= effective kt_threadpool_count ({threadpool_count})"
+        )
     fp8_block_size = None
     if expert_weight_format == "fp8":
         fp8_block_size = _native_fp8_block_size(model.config)

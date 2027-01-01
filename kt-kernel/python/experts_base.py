@@ -638,6 +638,15 @@ class _MoEBase:
         Returns:
             CPUInfer singleton instance
         """
+        if threadpool_count <= 0:
+            raise ValueError(f"threadpool_count must be positive, got {threadpool_count}")
+        if cpuinfer_threads <= 0:
+            raise ValueError(f"cpuinfer_threads must be positive, got {cpuinfer_threads}")
+        if cpuinfer_threads < threadpool_count:
+            raise ValueError(
+                f"cpuinfer_threads ({cpuinfer_threads}) must be >= threadpool_count ({threadpool_count}) "
+                "so every worker subpool has at least one thread"
+            )
         if cls._cpu_infer_instance is None:
             try:
                 if torch.npu.is_available():  # type: ignore[attr-defined]
