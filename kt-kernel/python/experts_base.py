@@ -498,11 +498,14 @@ class KExpertsCPUBuffer:
     """
 
     capture_bs: List = list()
-    capture_buffers: Dict = dict()  # keyed by (batch size, device); the devices share the CPU tensors
+    capture_buffers: Dict = (
+        dict()  # keyed by (batch size, hidden size, num_experts_per_tok, dtype, device); devices share CPU tensors
+    )
     temp_bs: int = 0
     temp_device: Optional[torch.device] = None
     temp_buffer: tuple = tuple()
-    # Each device's latest new set, as (batch size, set), as temp_buffer was for all of them. Per device, so that a
+    _temp_key: Optional[Tuple[int, int, int, torch.dtype]] = None
+    # Each device's latest new set, as (shape_key, set), as temp_buffer was for all of them. Per device, so that a
     # forward on another device, of any size, never frees a set whose own forward is still in flight. temp_* only
     # remember the last hit.
     _temp_buffers: Dict = dict()
@@ -518,24 +521,26 @@ class KExpertsCPUBuffer:
         hidden_size = hidden_states.shape[-1]
         batch_size = hidden_states.shape[0]
         device = hidden_states.device
+        shape_key = (batch_size, hidden_size, num_experts_per_tok, hidden_states.dtype)
+        cache_key = (*shape_key, device)
 
-        # The CPU tensors are cached per batch size and shared by every device: a layer's deferred experts write
+        # The CPU tensors are cached per shape and shared by every device: a layer's deferred experts write
         # output_cpu[next_slot], and the next layer adds its own experts to it wherever it runs. output_gpu belongs
         # to one device, so each device gets its own. Otherwise a forward of the same size on another device would
         # get its output on the wrong device, copied on a queue its drain does not order.
-        cached = cls.capture_buffers.get((batch_size, device))
+        cached = cls.capture_buffers.get(cache_key)
         if cached is not None:
             return cached
-        if batch_size == cls.temp_bs and device == cls.temp_device:
+        if shape_key == cls._temp_key and device == cls.temp_device and cls.temp_buffer:
             return cls.temp_buffer
         latest = cls._temp_buffers.get(device)
-        if latest is not None and latest[0] == batch_size:
+        if latest is not None and latest[0] == shape_key:
             cur_buffer = latest[1]
         else:
-            same_size = [buf for bs, buf in cls._temp_buffers.values() if bs == batch_size]
-            same_size += [buf for (bs, _), buf in cls.capture_buffers.items() if bs == batch_size]
-            if same_size:
-                cpu_tensors = same_size[0][:-1]
+            same_shape = [buf for key, buf in cls._temp_buffers.values() if key == shape_key]
+            same_shape += [buf for key, buf in cls.capture_buffers.items() if key[:-1] == shape_key]
+            if same_shape:
+                cpu_tensors = same_shape[0][:-1]
             else:
                 cpu_tensors = cls._alloc_cpu_tensors(batch_size, hidden_size, num_experts_per_tok)
             output_gpu = [
@@ -544,10 +549,11 @@ class KExpertsCPUBuffer:
             ]
             cur_buffer = (*cpu_tensors, output_gpu)
             if batch_size in cls.capture_bs:
-                cls.capture_buffers[(batch_size, device)] = cur_buffer
-            cls._temp_buffers[device] = (batch_size, cur_buffer)
+                cls.capture_buffers[cache_key] = cur_buffer
+            cls._temp_buffers[device] = (shape_key, cur_buffer)
         cls.temp_bs = batch_size
         cls.temp_device = device
+        cls._temp_key = shape_key
         cls.temp_buffer = cur_buffer
         return cur_buffer
 
@@ -562,9 +568,9 @@ class KExpertsCPUBuffer:
         temp_buffer is always the latest set of temp_device, so _temp_buffers covers it.
         """
         cls.capture_bs = capture_bs
-        for device, (batch_size, buf) in cls._temp_buffers.items():
-            if batch_size in capture_bs:
-                cls.capture_buffers.setdefault((batch_size, device), buf)
+        for device, (shape_key, buf) in cls._temp_buffers.items():
+            if shape_key[0] in capture_bs:
+                cls.capture_buffers.setdefault((*shape_key, device), buf)
 
     @classmethod
     def _alloc_cpu_tensors(cls, batch_size, hidden_size, num_experts_per_tok):

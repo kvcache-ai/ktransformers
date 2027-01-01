@@ -1078,7 +1078,10 @@ def test_registering_a_capture_size_retains_the_sets_already_warmed_for_it(monke
     get("cpu", 3), get("meta", 5)  # forwards of other sizes on both devices
     assert get("cpu", 4) is warmed, "the warmed set was replaced after its size was registered"
     assert get("meta", 4) is warmed_other, "the other device's warmed set was replaced"
-    assert cache.capture_buffers == {(4, torch.device("cpu")): warmed, (4, torch.device("meta")): warmed_other}
+    assert cache.capture_buffers == {
+        (4, 8, 2, torch.float32, torch.device("cpu")): warmed,
+        (4, 8, 2, torch.float32, torch.device("meta")): warmed_other,
+    }
 
 
 @pytest.mark.cpu
