@@ -472,6 +472,8 @@ def scan_directory_for_models(directory: str, min_file_size_gb: float = 2.0) -> 
 
     # 3. Check each safetensors directory for config.json
     for dir_path, files in safetensors_dirs.items():
+        if dir_path in model_info:
+            continue
         if os.path.exists(os.path.join(dir_path, "config.json")):
             total_size = sum(size for _, size in files)
             model_info[dir_path] = ("safetensors", total_size, len(files), [name for name, _ in files])
