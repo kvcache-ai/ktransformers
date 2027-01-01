@@ -79,6 +79,12 @@ class LlamafileMoEWrapper(BaseMoEWrapper):
                 "Please recompile with Llamafile enabled."
             )
 
+        if isinstance(threadpool_count, bool) or not isinstance(threadpool_count, int) or threadpool_count <= 0:
+            raise ValueError(f"threadpool_count must be a positive integer, got {threadpool_count!r}")
+
+        if moe_intermediate_size <= 0:
+            raise ValueError(f"intermediate_size must be positive, got {moe_intermediate_size!r}")
+
         if not os.path.exists(weight_path):
             raise FileNotFoundError(f"GGUF weight path not found: {weight_path}")
 
