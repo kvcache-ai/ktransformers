@@ -169,10 +169,19 @@ def available_backends():
     return backends
 
 
+def avx2_cpu_infer(parts):
+    pool = kt_kernel_ext.WorkerPoolConfig()
+    pool.subpool_count = parts
+    pool.subpool_numa_map = [0] * parts
+    pool.subpool_thread_count = [2] * parts
+    return kt_kernel_ext.CPUInfer(pool)
+
+
 def run_backend_accuracy_test(backend_name, backend_cls, threshold, qlen_cases):
     torch.manual_seed(20260716)
     physical_to_logical_map = torch.tensor(range(expert_num), dtype=torch.int64).contiguous()
-    cpu_infer = kt_kernel_ext.CPUInfer(CPUINFER_PARAM)
+    # Keep the AVX2 split aligned regardless of the host's NUMA node count.
+    cpu_infer = avx2_cpu_infer(2) if backend_name == "AVX2GPTQInt4_MOE" else kt_kernel_ext.CPUInfer(CPUINFER_PARAM)
 
     with torch.inference_mode():
         gate_bf16 = (torch.randn((expert_num, intermediate_size, hidden_size), dtype=torch.float32) / 10.0).to(
@@ -297,6 +306,37 @@ def test_gptq_int4_accuracy():
             # dense prefill, and decode again to exercise scratch state changes.
             qlen_cases.extend([(32, True), (33, True), (40, True), (1, False)])
         run_backend_accuracy_test(backend_name, backend_cls, threshold, qlen_cases)
+
+
+AVX2_GROUP_CASES = [
+    (4, 256, 512, 1, "positive multiple of 8"),
+    (32, 256, 512, 1, None),
+    (12, 192, 384, 1, "positive multiple of 8"),
+    (128, 192, 512, 1, "hidden_size=192"),
+    # Two subpools split the down projection at 192, inside the second 128-value group.
+    (128, 256, 384, 2, "per-TP intermediate_size=192"),
+    (128, 256, 384, 1, None),
+    (8, 256, 384, 2, None),
+]
+
+
+@pytest.mark.parametrize("gs,hidden,intermediate,parts,error", AVX2_GROUP_CASES)
+def test_avx2_gptq_int4_group_alignment(gs, hidden, intermediate, parts, error):
+    if not hasattr(kt_kernel_ext.moe, "AVX2GPTQInt4_MOE"):
+        pytest.skip("AVX2 GPTQ INT4 backend not available")
+
+    cpu_infer = avx2_cpu_infer(parts)
+    config = kt_kernel_ext.moe.MOEConfig(2, 1, hidden, intermediate, 0)
+    config.max_len = 8
+    config.quant_config.bits = 4
+    config.quant_config.group_size = gs
+    config.pool = cpu_infer.backend_
+
+    if error is None:
+        kt_kernel_ext.moe.AVX2GPTQInt4_MOE(config)
+    else:
+        with pytest.raises(RuntimeError, match=error):
+            kt_kernel_ext.moe.AVX2GPTQInt4_MOE(config)
 
 
 def test_sycl_preflight_honors_oneapi_device_selector(monkeypatch):
@@ -679,5 +719,8 @@ if __name__ == "__main__":
     print("=" * 60)
     print("GPTQ INT4 MoE Accuracy Test")
     print("=" * 60)
+    if hasattr(kt_kernel_ext.moe, "AVX2GPTQInt4_MOE"):
+        for case in AVX2_GROUP_CASES:
+            test_avx2_gptq_int4_group_alignment(*case)
     test_gptq_int4_accuracy()
     print("PASSED")

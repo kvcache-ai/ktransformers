@@ -272,20 +272,35 @@ class AVX2_GPTQ_INT4_MOE_TP : public AVX2_MOE_BASE<T, AVX2_GPTQ_INT4_MOE_TP<T>> 
   using Base::up_bb_;
   using Base::up_bc_;
 
+  // Base::init sizes BufferB before derived_init. Each group must contain
+  // whole packed words, and each local projection must contain whole groups.
+  static const GeneralMOEConfig& checked_config(const GeneralMOEConfig& config) {
+    const int gs = config.quant_config.group_size;
+    if (gs <= 0 || gs % 8 != 0) {
+      throw std::runtime_error("AVX2 GPTQ INT4 requires group_size to be a positive multiple of 8, got " +
+                               std::to_string(gs));
+    }
+    if (config.hidden_size % gs != 0) {
+      throw std::runtime_error("AVX2 GPTQ INT4 hidden_size=" + std::to_string(config.hidden_size) +
+                               " must be divisible by group_size=" + std::to_string(gs));
+    }
+    if (config.intermediate_size % gs != 0) {
+      throw std::runtime_error("AVX2 GPTQ INT4 per-TP intermediate_size=" + std::to_string(config.intermediate_size) +
+                               " must be divisible by group_size=" + std::to_string(gs));
+    }
+    return config;
+  }
+
  public:
   using typename Base::input_t;
   using typename Base::output_t;
 
   AVX2_GPTQ_INT4_MOE_TP() = default;
-  AVX2_GPTQ_INT4_MOE_TP(GeneralMOEConfig config, int tp_part_idx_ = 0) : Base(config, tp_part_idx_) {}
+  AVX2_GPTQ_INT4_MOE_TP(GeneralMOEConfig config, int tp_part_idx_ = 0) : Base(checked_config(config), tp_part_idx_) {}
 
   void derived_init() {
-    auto& qc = config_.quant_config;
-    if (qc.group_size == 0) {
-      throw std::runtime_error("GPTQ INT4 requires group_size > 0");
-    }
-    printf("Created AVX2_GPTQ_INT4_MOE_TP %d at numa %d (group_size=%d)\n",
-           tp_part_idx, numa_node_of_cpu(sched_getcpu()), qc.group_size);
+    printf("Created AVX2_GPTQ_INT4_MOE_TP %d at numa %d (group_size=%d)\n", tp_part_idx,
+           numa_node_of_cpu(sched_getcpu()), config_.quant_config.group_size);
   }
 
   ~AVX2_GPTQ_INT4_MOE_TP() = default;
