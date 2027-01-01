@@ -824,6 +824,11 @@ def is_kt_supported_moe_model(model: Any) -> bool:
     return bool(model_types.intersection(kimi_types | _DEEPSEEK_V4_MODEL_TYPES))
 
 
+def _skip_expert_loading_enabled(kt_config: Any) -> bool:
+    value = _config_value(kt_config, "kt_skip_expert_loading", None)
+    return True if value is None else bool(value)
+
+
 def should_disable_kt_source_quantizer(
     kt_config: Any,
     model_config: Any,
@@ -850,7 +855,7 @@ def should_disable_kt_source_quantizer(
         # first-use preparation and full validation before any tensor is loaded.
         return True
     rawint4_requested = weight_format == "rawint4"
-    skip_loading = bool(_config_value(kt_config, "kt_skip_expert_loading", True))
+    skip_loading = _skip_expert_loading_enabled(kt_config)
     if not rawint4_requested or not skip_loading:
         return False
     if explicit_quantization_config is not None:
@@ -914,8 +919,8 @@ def validate_kt_prequantized_loading_info(
     """
 
     weight_format = _config_expert_weight_format(kt_config)
-    skip_loading = _config_value(kt_config, "kt_skip_expert_loading", True)
-    if weight_format not in {"int8", "fp8", "rawint4", "mxfp4"} or not bool(skip_loading):
+    skip_loading = _skip_expert_loading_enabled(kt_config)
+    if weight_format not in {"int8", "fp8", "rawint4", "mxfp4"} or not skip_loading:
         return
     config = getattr(model, "config", None)
     text_config = getattr(config, "text_config", None)
