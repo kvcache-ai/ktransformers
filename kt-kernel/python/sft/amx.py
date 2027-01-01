@@ -202,6 +202,10 @@ class AMXSFTMoEWrapper(BaseSFTMoEWrapper):
             self.group_size = 128
             self.zero_point = False
 
+        if is_int8_sft_method(method) or method == "AMXINT8_SFT_SkipLoRA":
+            if self._full_weight_grad:
+                raise ValueError("INT8 SFT supports frozen-base LoRA only; Full and Hybrid are not supported")
+
         if is_rawint4_sft_method(self.method):
             if self._full_weight_grad:
                 raise ValueError("RAWINT4 SFT supports frozen-base LoRA only")
