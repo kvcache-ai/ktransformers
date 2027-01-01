@@ -214,7 +214,7 @@ def _env_bool(key: str, default: bool) -> bool:
     value = os.environ.get(key, None)
     if value is None or value == "":
         return default
-    return value.lower() in ("1", "true", "yes")
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _available_cpu_ids() -> set[int]:
