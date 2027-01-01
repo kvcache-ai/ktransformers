@@ -513,38 +513,88 @@ class KExpertsCPUBuffer:
     # replacing temp_buffer must never invalidate a queued task's qlen pointer.
     _qlen_cache: Dict[Tuple[int, int], List[torch.Tensor]] = {}
 
+    @staticmethod
+    def _cpu_shape_matches(buf: tuple, batch_size: int, hidden_size: int, num_experts_per_tok: int) -> bool:
+        return (
+            len(buf) == 7
+            and bool(buf[0])
+            and bool(buf[1])
+            and buf[0][0].shape == (batch_size, hidden_size)
+            and buf[1][0].shape == (batch_size, num_experts_per_tok)
+        )
+
+    @classmethod
+    def _buffer_matches(
+        cls,
+        buf: tuple,
+        batch_size: int,
+        hidden_size: int,
+        num_experts_per_tok: int,
+        dtype: torch.dtype,
+    ) -> bool:
+        return (
+            cls._cpu_shape_matches(buf, batch_size, hidden_size, num_experts_per_tok)
+            and bool(buf[-1])
+            and buf[-1][0].shape == (batch_size, hidden_size)
+            and buf[-1][0].dtype == dtype
+        )
+
     @classmethod
     def get_buffer(cls, hidden_states: torch.Tensor, num_experts_per_tok):
         hidden_size = hidden_states.shape[-1]
         batch_size = hidden_states.shape[0]
         device = hidden_states.device
+        dtype = hidden_states.dtype
 
-        # The CPU tensors are cached per batch size and shared by every device: a layer's deferred experts write
-        # output_cpu[next_slot], and the next layer adds its own experts to it wherever it runs. output_gpu belongs
-        # to one device, so each device gets its own. Otherwise a forward of the same size on another device would
-        # get its output on the wrong device, copied on a queue its drain does not order.
+        # The CPU tensors are cached per (batch_size, hidden_size, num_experts_per_tok) and shared by every device:
+        # a layer's deferred experts write output_cpu[next_slot], and the next layer adds its own experts to it
+        # wherever it runs. output_gpu belongs to one device, so each device gets its own.
         cached = cls.capture_buffers.get((batch_size, device))
-        if cached is not None:
+        if cached is not None and cls._buffer_matches(cached, batch_size, hidden_size, num_experts_per_tok, dtype):
             return cached
-        if batch_size == cls.temp_bs and device == cls.temp_device:
+        shaped_cached = cls.capture_buffers.get((batch_size, device, hidden_size, num_experts_per_tok, dtype))
+        if shaped_cached is not None and cls._buffer_matches(
+            shaped_cached, batch_size, hidden_size, num_experts_per_tok, dtype
+        ):
+            return shaped_cached
+        if (
+            batch_size == cls.temp_bs
+            and device == cls.temp_device
+            and cls._buffer_matches(cls.temp_buffer, batch_size, hidden_size, num_experts_per_tok, dtype)
+        ):
             return cls.temp_buffer
         latest = cls._temp_buffers.get(device)
-        if latest is not None and latest[0] == batch_size:
+        if (
+            latest is not None
+            and latest[0] == batch_size
+            and cls._buffer_matches(latest[1], batch_size, hidden_size, num_experts_per_tok, dtype)
+        ):
             cur_buffer = latest[1]
         else:
-            same_size = [buf for bs, buf in cls._temp_buffers.values() if bs == batch_size]
-            same_size += [buf for (bs, _), buf in cls.capture_buffers.items() if bs == batch_size]
+            same_size = [
+                buf
+                for bs, buf in cls._temp_buffers.values()
+                if bs == batch_size and cls._cpu_shape_matches(buf, batch_size, hidden_size, num_experts_per_tok)
+            ]
+            same_size += [
+                buf
+                for key, buf in cls.capture_buffers.items()
+                if key[0] == batch_size and cls._cpu_shape_matches(buf, batch_size, hidden_size, num_experts_per_tok)
+            ]
             if same_size:
                 cpu_tensors = same_size[0][:-1]
             else:
                 cpu_tensors = cls._alloc_cpu_tensors(batch_size, hidden_size, num_experts_per_tok)
             output_gpu = [
-                torch.zeros((batch_size, hidden_size), device=hidden_states.device, dtype=hidden_states.dtype)
+                torch.zeros((batch_size, hidden_size), device=hidden_states.device, dtype=dtype)
                 for _ in range(cls.buffer_depth)
             ]
             cur_buffer = (*cpu_tensors, output_gpu)
             if batch_size in cls.capture_bs:
-                cls.capture_buffers[(batch_size, device)] = cur_buffer
+                if (batch_size, device) not in cls.capture_buffers:
+                    cls.capture_buffers[(batch_size, device)] = cur_buffer
+                else:
+                    cls.capture_buffers[(batch_size, device, hidden_size, num_experts_per_tok, dtype)] = cur_buffer
             cls._temp_buffers[device] = (batch_size, cur_buffer)
         cls.temp_bs = batch_size
         cls.temp_device = device
@@ -564,7 +614,15 @@ class KExpertsCPUBuffer:
         cls.capture_bs = capture_bs
         for device, (batch_size, buf) in cls._temp_buffers.items():
             if batch_size in capture_bs:
-                cls.capture_buffers.setdefault((batch_size, device), buf)
+                existing = cls.capture_buffers.get((batch_size, device))
+                if existing is None:
+                    cls.capture_buffers[(batch_size, device)] = buf
+                elif existing is not buf and len(buf) == 7 and buf[0] and buf[1] and buf[-1]:
+                    h = buf[0][0].shape[-1]
+                    k = buf[1][0].shape[-1]
+                    dt = buf[-1][0].dtype
+                    if not cls._buffer_matches(existing, batch_size, h, k, dt):
+                        cls.capture_buffers.setdefault((batch_size, device, h, k, dt), buf)
 
     @classmethod
     def _alloc_cpu_tensors(cls, batch_size, hidden_size, num_experts_per_tok):
