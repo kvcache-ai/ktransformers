@@ -76,6 +76,11 @@ def _should_bypass_stream_callback(device: torch.device) -> bool:
     """Return True iff we must use the synchronous submit/sync path."""
     if os.environ.get("KT_FORCE_SYNC_SUBMIT", "") == "1":
         return True
+    if device.type == "cpu":
+        # CPU tensors have no accelerator stream to attach a host callback to;
+        # submit_with_cuda_stream either raises AttributeError (CPU-only builds)
+        # or queues work on a stream callback that never fires.
+        return True
     if device.type == "npu" and not _uses_external_npu_report_subscriber():
         # Without a dispatcher thread, aclrtLaunchCallback tasks never fire and
         # submit_with_cuda_stream would hang forever. Degrade to sync instead.
