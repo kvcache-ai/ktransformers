@@ -265,19 +265,19 @@ class SafeTensorLoader:
         up_scales = [[] for _ in range(max_numa_id + 1)]
         gate_scales = [[] for _ in range(max_numa_id + 1)]
         down_scales = [[] for _ in range(max_numa_id + 1)]
-        # Check if backward weights exist
-        up_bwd_base_key = f"{base_key}.ffn_up_bwd_exps"
-        gate_bwd_base_key = f"{base_key}.ffn_gate_bwd_exps"
-        down_bwd_base_key = f"{base_key}.ffn_down_bwd_exps"
-        has_bwd = self.has_tensor(f"{gate_bwd_base_key}.{0}.numa.{0}.weight")
-
-        if has_bwd:
-            up_bwd_weights = [[] for _ in range(max_numa_id + 1)]
-            gate_bwd_weights = [[] for _ in range(max_numa_id + 1)]
-            down_bwd_weights = [[] for _ in range(max_numa_id + 1)]
-            up_bwd_scales = [[] for _ in range(max_numa_id + 1)]
-            gate_bwd_scales = [[] for _ in range(max_numa_id + 1)]
-            down_bwd_scales = [[] for _ in range(max_numa_id + 1)]
+        # Check which backward weights exist per projection
+        bwd_proj_specs = (
+            ("gate_bwd", f"{base_key}.ffn_gate_bwd_exps"),
+            ("up_bwd", f"{base_key}.ffn_up_bwd_exps"),
+            ("down_bwd", f"{base_key}.ffn_down_bwd_exps"),
+        )
+        present_bwd_projs = [
+            (proj_name, proj_base_key)
+            for proj_name, proj_base_key in bwd_proj_specs
+            if self.has_tensor(f"{proj_base_key}.{0}.numa.{0}.weight")
+        ]
+        bwd_weights = {proj_name: [[] for _ in range(max_numa_id + 1)] for proj_name, _ in present_bwd_projs}
+        bwd_scales = {proj_name: [[] for _ in range(max_numa_id + 1)] for proj_name, _ in present_bwd_projs}
 
         for numa_id in range(max_numa_id + 1):
             for expert_id in range(max_experts_count + 1):
@@ -302,25 +302,13 @@ class SafeTensorLoader:
                 gate_scales[numa_id].append(gate_scale_tensor)
                 down_scales[numa_id].append(down_scale_tensor)
 
-                # Load backward weights if available
-                if has_bwd:
-                    gate_bwd_weights[numa_id].append(
-                        self.load_tensor(f"{gate_bwd_base_key}.{expert_id}.numa.{numa_id}.weight", device).numpy()
+                # Load available backward weights per projection
+                for proj_name, proj_base_key in present_bwd_projs:
+                    bwd_weights[proj_name][numa_id].append(
+                        self.load_tensor(f"{proj_base_key}.{expert_id}.numa.{numa_id}.weight", device).numpy()
                     )
-                    up_bwd_weights[numa_id].append(
-                        self.load_tensor(f"{up_bwd_base_key}.{expert_id}.numa.{numa_id}.weight", device).numpy()
-                    )
-                    down_bwd_weights[numa_id].append(
-                        self.load_tensor(f"{down_bwd_base_key}.{expert_id}.numa.{numa_id}.weight", device).numpy()
-                    )
-                    gate_bwd_scales[numa_id].append(
-                        self.load_tensor(f"{gate_bwd_base_key}.{expert_id}.numa.{numa_id}.scale", device).numpy()
-                    )
-                    up_bwd_scales[numa_id].append(
-                        self.load_tensor(f"{up_bwd_base_key}.{expert_id}.numa.{numa_id}.scale", device).numpy()
-                    )
-                    down_bwd_scales[numa_id].append(
-                        self.load_tensor(f"{down_bwd_base_key}.{expert_id}.numa.{numa_id}.scale", device).numpy()
+                    bwd_scales[proj_name][numa_id].append(
+                        self.load_tensor(f"{proj_base_key}.{expert_id}.numa.{numa_id}.scale", device).numpy()
                     )
 
         result = {
@@ -331,13 +319,9 @@ class SafeTensorLoader:
             "gate_scale": gate_scales,
             "down_scale": down_scales,
         }
-        if has_bwd:
-            result["gate_bwd"] = gate_bwd_weights
-            result["up_bwd"] = up_bwd_weights
-            result["down_bwd"] = down_bwd_weights
-            result["gate_bwd_scale"] = gate_bwd_scales
-            result["up_bwd_scale"] = up_bwd_scales
-            result["down_bwd_scale"] = down_bwd_scales
+        for proj_name, _ in present_bwd_projs:
+            result[proj_name] = bwd_weights[proj_name]
+            result[f"{proj_name}_scale"] = bwd_scales[proj_name]
         return result
 
     def has_tensor(self, name: str):
