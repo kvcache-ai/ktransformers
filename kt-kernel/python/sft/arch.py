@@ -280,15 +280,19 @@ def move_non_experts_to_gpu(
     shared_experts_on_cpu: bool = False,
 ) -> None:
     """Move non-expert parameters to GPU after loading (experts stay on CPU)."""
+    config = getattr(model, "config", None)
     if moe_config is None:
-        config = getattr(model, "config", None)
         if config is None:
             raise KTAMXConfigError("Model config is required to infer MoE architecture.")
         moe_config = get_moe_arch_config(config)
 
     container, layers = _get_model_container_and_layers(model, purpose="placement")
 
-    v41_text = getattr(getattr(model, "config", None), "model_type", "") == "deepseek_v41_text"
+    text_config = getattr(config, "text_config", None)
+    v41_text = (
+        getattr(config, "model_type", "") == "deepseek_v41_text"
+        or getattr(text_config, "model_type", "") == "deepseek_v41_text"
+    )
     if shared_experts_on_cpu and not v41_text:
         raise KTAMXConfigError("CPU shared-expert placement requires the DeepSeek V4.1 text model")
     if v41_text:
