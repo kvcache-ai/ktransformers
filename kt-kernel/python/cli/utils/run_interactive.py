@@ -21,7 +21,6 @@ from kt_kernel.cli.utils.input_validators import (
     prompt_int_list_with_retry,
 )
 
-
 console = Console()
 
 
@@ -357,9 +356,9 @@ def _build_command_preview(model: Any, cfg: Dict[str, Any]) -> List[str]:
     lines.append(f"    --tensor-parallel-size {cfg.get('tp_size', '?')} \\")
     lines.append("    --enable-p2p-check \\")
 
-    # Add FP8 backend if using FP8
+    # Add FP8 backend if using blockwise FP8
     kt_method = cfg.get("kt_method", "")
-    if "FP8" in kt_method.upper():
+    if kt_method.strip().upper() == "FP8":
         lines.append("    --fp8-gemm-backend triton \\")
 
     # Add parsers if configured
