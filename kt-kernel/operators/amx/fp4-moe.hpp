@@ -117,6 +117,19 @@ struct GemmKernel224MXFP4SmallKGroup {
     const __m512i indices = _mm512_load_si512(static_cast<const void*>(natural_group_indices));
     return (__m512bh)_mm512_permutexvar_epi16(indices, (__m512i)activation);
   }
+
+  // Bit-exact paired 2-row decode preserving natural [lo[0..15], hi[0..15]] order.
+  // Sharing nibble masking/shifting across two rows halves ALU ops and reduces Port-5 shuffles.
+  __attribute__((always_inline)) static inline void mxfp4_to_bf16_32_natural_pair(__m256i packed01, __m512i lut512,
+                                                                                  __m512bh& d0, __m512bh& d1) {
+    const __m256i lo_mask = _mm256_set1_epi8(0x0F);
+    const __m256i lo = _mm256_and_si256(packed01, lo_mask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(packed01, 4), lo_mask);
+    const __m256i n0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+    const __m256i n1 = _mm256_permute2x128_si256(lo, hi, 0x31);
+    d0 = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(n0), lut512);
+    d1 = (__m512bh)_mm512_permutexvar_epi16(_mm512_cvtepu8_epi16(n1), lut512);
+  }
 #endif
 
   struct ActivationBF16 {
@@ -181,7 +194,6 @@ struct GemmKernel224MXFP4SmallKGroup {
   struct BufferA : public BufferABF16Impl<GemmKernel224MXFP4SmallKGroup> {
     using Base = BufferABF16Impl<GemmKernel224MXFP4SmallKGroup>;
     using Base::a;
-    using Base::get_submat;
     using Base::k;
     using Base::max_m;
     using Base::required_size;
@@ -190,13 +202,23 @@ struct GemmKernel224MXFP4SmallKGroup {
 
     BufferA(int max_m_, int k_, void* ptr) : Base(max_m_, k_, ptr) {}
 
+    // M_STEP == 1: store activations in flat row-major [max_m, k] layout so
+    // rows remain contiguous for arbitrarily large k > K_BLOCK across both
+    // decode (from_mat_natural / permute_activation) and prefill paths.
+    ggml_bf16_t* get_submat(int m_, int k_, int m_begin, int k_begin) {
+      assert(m_begin < m_ && k_begin < k_);
+      return a + static_cast<size_t>(m_begin) * k_ + k_begin;
+    }
+
     void set_data(void* ptr) {
       Base::set_data(ptr);
       natural_order = false;
     }
 
     void from_mat(int m, ggml_bf16_t* src, int ith, int nth) {
-      Base::from_mat(m, src, ith, nth);
+      assert(m <= max_m);
+      assert(ith == 0 && nth == 1);
+      std::memcpy(a, src, static_cast<size_t>(m) * k * sizeof(ggml_bf16_t));
       natural_order = false;
     }
 
@@ -274,28 +296,82 @@ struct GemmKernel224MXFP4SmallKGroup {
       return scale_e8 + static_cast<size_t>(n_begin) * k_group_count + k_group_idx;
     }
 
+    const uint8_t* get_scale_e8_group(int n_begin, int group_idx) const {
+      return scale_e8 + static_cast<size_t>(n_begin) * k_group_count + group_idx;
+    }
+
+    static inline void decode_e8_row(const uint8_t* __restrict source, float* __restrict destination,
+                                     int count) noexcept {
+      int group = 0;
+#if defined(__AVX512F__) && !defined(KT_ARM_SFT)
+      const __m512i code0 = _mm512_set1_epi32(0x00400000);
+      for (; group + 64 <= count; group += 64) {
+        const __m512i d0 = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + group)));
+        const __m512i d1 =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + group + 16)));
+        const __m512i d2 =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + group + 32)));
+        const __m512i d3 =
+            _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + group + 48)));
+        const __mmask16 nz0 = _mm512_test_epi32_mask(d0, d0);
+        const __mmask16 nz1 = _mm512_test_epi32_mask(d1, d1);
+        const __mmask16 nz2 = _mm512_test_epi32_mask(d2, d2);
+        const __mmask16 nz3 = _mm512_test_epi32_mask(d3, d3);
+        _mm512_storeu_ps(destination + group,
+                         _mm512_castsi512_ps(_mm512_mask_mov_epi32(code0, nz0, _mm512_slli_epi32(d0, 23))));
+        _mm512_storeu_ps(destination + group + 16,
+                         _mm512_castsi512_ps(_mm512_mask_mov_epi32(code0, nz1, _mm512_slli_epi32(d1, 23))));
+        _mm512_storeu_ps(destination + group + 32,
+                         _mm512_castsi512_ps(_mm512_mask_mov_epi32(code0, nz2, _mm512_slli_epi32(d2, 23))));
+        _mm512_storeu_ps(destination + group + 48,
+                         _mm512_castsi512_ps(_mm512_mask_mov_epi32(code0, nz3, _mm512_slli_epi32(d3, 23))));
+      }
+      for (; group + 16 <= count; group += 16) {
+        const __m512i d = _mm512_cvtepu8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(source + group)));
+        const __mmask16 nz = _mm512_test_epi32_mask(d, d);
+        _mm512_storeu_ps(destination + group,
+                         _mm512_castsi512_ps(_mm512_mask_mov_epi32(code0, nz, _mm512_slli_epi32(d, 23))));
+      }
+#endif
+      for (; group < count; ++group) {
+        const uint32_t bits = source[group] == 0 ? 0x00400000u : static_cast<uint32_t>(source[group]) << 23;
+        std::memcpy(destination + group, &bits, sizeof(bits));
+      }
+    }
+
+    struct LargeScaleScratchPool {
+      float* ptr = nullptr;
+      size_t slot_cap = 0;
+
+      ~LargeScaleScratchPool() { std::free(ptr); }
+
+      float* get_slot(unsigned idx, size_t needed) {
+        if (needed > slot_cap) {
+          size_t new_cap = (needed + 63u) & ~static_cast<size_t>(63u);
+          void* mem = nullptr;
+          if (posix_memalign(&mem, 64, 4 * new_cap * sizeof(float)) != 0 || mem == nullptr) {
+            throw std::bad_alloc();
+          }
+          std::free(ptr);
+          ptr = static_cast<float*>(mem);
+          slot_cap = new_cap;
+        }
+        return ptr + static_cast<size_t>(idx & 3u) * slot_cap;
+      }
+    };
+
     float* get_scale(int n_, int n_begin, int k_, int k_begin) {
       if (!scale_e8_valid) return Base::get_scale(n_, n_begin, k_, k_begin);
       constexpr int max_group_count = K_BLOCK / 32;
       const int group_count = k_ / k_group_size;
-      assert(group_count <= max_group_count);
-      alignas(64) thread_local float scratch[4][max_group_count];
+      alignas(64) thread_local float fast_scratch[4][max_group_count];
       thread_local unsigned slot = 0;
-      float* destination = scratch[slot++ & 3u];
+      thread_local LargeScaleScratchPool large_pool;
+      const unsigned cur_slot = slot++;
+      float* destination = (group_count <= max_group_count) ? fast_scratch[cur_slot & 3u]
+                                                            : large_pool.get_slot(cur_slot, static_cast<size_t>(group_count));
       const uint8_t* source = get_scale_e8(n_, n_begin, k_, k_begin);
-      int group = 0;
-      for (; group + 16 <= group_count; group += 16) {
-        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source + group));
-        const __m512i codes = _mm512_cvtepu8_epi32(packed);
-        __m512i bits = _mm512_slli_epi32(codes, 23);
-        const __mmask16 zero_codes = _mm512_cmpeq_epi32_mask(codes, _mm512_setzero_si512());
-        bits = _mm512_mask_mov_epi32(bits, zero_codes, _mm512_set1_epi32(0x00400000));
-        _mm512_store_ps(destination + group, _mm512_castsi512_ps(bits));
-      }
-      for (; group < group_count; ++group) {
-        const uint32_t bits = source[group] == 0 ? 0x00400000u : static_cast<uint32_t>(source[group]) << 23;
-        std::memcpy(destination + group, &bits, sizeof(bits));
-      }
+      decode_e8_row(source, destination, group_count);
       return destination;
     }
 
@@ -473,132 +549,147 @@ struct GemmKernel224MXFP4SmallKGroup {
   // Expand compact E8M0 exponents in vectors before entering the weight loop.
   // This preserves the reduced DRAM traffic without putting a byte load,
   // scalar shift and GPR-to-vector dependency on every dot product.
-  static void expand_e8_scales(const uint8_t* source, float* destination, int count) {
-    int group = 0;
-    for (; group + 16 <= count; group += 16) {
-      const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source + group));
-      const __m512i codes = _mm512_cvtepu8_epi32(packed);
-      __m512i bits = _mm512_slli_epi32(codes, 23);
-      const __mmask16 zero_codes = _mm512_cmpeq_epi32_mask(codes, _mm512_setzero_si512());
-      bits = _mm512_mask_mov_epi32(bits, zero_codes, _mm512_set1_epi32(0x00400000));
-      _mm512_store_ps(destination + group, _mm512_castsi512_ps(bits));
-    }
-    for (; group < count; ++group) {
-      const uint32_t bits = source[group] == 0 ? 0x00400000u : static_cast<uint32_t>(source[group]) << 23;
-      std::memcpy(destination + group, &bits, sizeof(bits));
-    }
+  __attribute__((always_inline)) static inline void expand_e8_scales(const uint8_t* __restrict source,
+                                                                     float* __restrict destination, int count) {
+    BufferB::decode_e8_row(source, destination, count);
   }
 
   // m=1/group32 decode fast path. BufferA must already be in natural order.
+  // Tiles K in bounded K_BLOCK chunks so stack scale_scratch stays fixed-size (3.5 KiB,
+  // L1d-resident) and strictly in-bounds for arbitrarily large 32-aligned hidden_size.
   template <bool E8_SCALE>
   static void fp4_mat_vec_kgroup_natural_impl(int n, int k, BufferA* ba, BufferB* bb, BufferC* bc, int ith, int nth) {
     auto [n_start, n_end] = split_range_n(n, ith, nth);
     if (n_start >= n_end) return;
+    constexpr int k_groups_per_block = K_BLOCK / 32;
     const int group_count = k / 32;
-    assert(group_count <= K_BLOCK / 32);
     const __m512bh* activation = reinterpret_cast<const __m512bh*>(ba->get_submat(1, k, 0, 0));
     float* output = bc->get_submat(1, n, 0, n_start);
-    alignas(64) float scale_scratch[4][K_BLOCK / 32];
+    alignas(64) float scale_scratch[4][k_groups_per_block];
+#if defined(__AVX512BF16__) && !defined(KT_ARM_SFT)
+    const __m512i lut512 = _mm512_castsi256_si512(_mm256_load_si256(reinterpret_cast<const __m256i*>(fp4_bf16)));
+#endif
 
     int ni = n_start;
     for (; ni + 4 <= n_end; ni += 4) {
-      const __m128i* w0 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 0, 0));
-      const __m128i* w1 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 1, 0));
-      const __m128i* w2 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 2, 0));
-      const __m128i* w3 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 3, 0));
-      const float* s0;
-      const float* s1;
-      const float* s2;
-      const float* s3;
-      if constexpr (E8_SCALE) {
-        expand_e8_scales(bb->get_scale_e8(n, ni + 0, k, 0), scale_scratch[0], group_count);
-        expand_e8_scales(bb->get_scale_e8(n, ni + 1, k, 0), scale_scratch[1], group_count);
-        expand_e8_scales(bb->get_scale_e8(n, ni + 2, k, 0), scale_scratch[2], group_count);
-        expand_e8_scales(bb->get_scale_e8(n, ni + 3, k, 0), scale_scratch[3], group_count);
-        s0 = scale_scratch[0];
-        s1 = scale_scratch[1];
-        s2 = scale_scratch[2];
-        s3 = scale_scratch[3];
-      } else {
-        s0 = bb->get_scale(n, ni + 0, k, 0);
-        s1 = bb->get_scale(n, ni + 1, k, 0);
-        s2 = bb->get_scale(n, ni + 2, k, 0);
-        s3 = bb->get_scale(n, ni + 3, k, 0);
-      }
       __m512 acc0 = _mm512_setzero_ps();
       __m512 acc1 = _mm512_setzero_ps();
       __m512 acc2 = _mm512_setzero_ps();
       __m512 acc3 = _mm512_setzero_ps();
-      auto accumulate_group = [&](int g) __attribute__((always_inline)) {
-        const __m512bh a = activation[g];
-        const __m512bh d0 = (__m512bh)mxfp4_to_bf16_32_natural(w0[g]);
-        const __m512bh d1 = (__m512bh)mxfp4_to_bf16_32_natural(w1[g]);
-        const __m512bh d2 = (__m512bh)mxfp4_to_bf16_32_natural(w2[g]);
-        const __m512bh d3 = (__m512bh)mxfp4_to_bf16_32_natural(w3[g]);
-        acc0 = _mm512_fmadd_ps(_mm512_set1_ps(s0[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d0), acc0);
-        acc1 = _mm512_fmadd_ps(_mm512_set1_ps(s1[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d1), acc1);
-        acc2 = _mm512_fmadd_ps(_mm512_set1_ps(s2[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d2), acc2);
-        acc3 = _mm512_fmadd_ps(_mm512_set1_ps(s3[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d3), acc3);
-      };
-      auto prefetch_group = [&](int g) __attribute__((always_inline)) {
+
+      for (int g_start = 0; g_start < group_count; g_start += k_groups_per_block) {
+        const int g_len = std::min(k_groups_per_block, group_count - g_start);
+        const int k_begin = g_start * 32;
+        const __m128i* w0 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 0, k_begin));
+        const __m128i* w1 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 1, k_begin));
+        const __m128i* w2 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 2, k_begin));
+        const __m128i* w3 = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni + 3, k_begin));
+        const __m512bh* a_blk = activation + g_start;
+        const float* s0;
+        const float* s1;
+        const float* s2;
+        const float* s3;
         if constexpr (E8_SCALE) {
-          constexpr int prefetch_groups = 40;
-          const int future = g + prefetch_groups;
-          if (future < group_count) {
-            _mm_prefetch(reinterpret_cast<const char*>(w0 + future), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(w1 + future), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(w2 + future), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(w3 + future), _MM_HINT_T0);
-          }
+          expand_e8_scales(bb->get_scale_e8_group(ni + 0, g_start), scale_scratch[0], g_len);
+          expand_e8_scales(bb->get_scale_e8_group(ni + 1, g_start), scale_scratch[1], g_len);
+          expand_e8_scales(bb->get_scale_e8_group(ni + 2, g_start), scale_scratch[2], g_len);
+          expand_e8_scales(bb->get_scale_e8_group(ni + 3, g_start), scale_scratch[3], g_len);
+          s0 = scale_scratch[0];
+          s1 = scale_scratch[1];
+          s2 = scale_scratch[2];
+          s3 = scale_scratch[3];
+        } else {
+          s0 = bb->get_scale(n, ni + 0, k, k_begin);
+          s1 = bb->get_scale(n, ni + 1, k, k_begin);
+          s2 = bb->get_scale(n, ni + 2, k, k_begin);
+          s3 = bb->get_scale(n, ni + 3, k, k_begin);
         }
-      };
-      int g = 0;
-      for (; g + 3 < group_count; g += 4) {
-        prefetch_group(g);
-        accumulate_group(g);
-        accumulate_group(g + 1);
-        accumulate_group(g + 2);
-        accumulate_group(g + 3);
-      }
-      for (; g < group_count; ++g) {
-        prefetch_group(g);
-        accumulate_group(g);
+        auto accumulate_group = [&](int g) __attribute__((always_inline)) {
+          const __m512bh a = a_blk[g];
+#if defined(__AVX512BF16__) && !defined(KT_ARM_SFT)
+          const __m256i w01 =
+              _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(w0 + g)), _mm_loadu_si128(w1 + g), 1);
+          const __m256i w23 =
+              _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128(w2 + g)), _mm_loadu_si128(w3 + g), 1);
+          __m512bh d0, d1, d2, d3;
+          mxfp4_to_bf16_32_natural_pair(w01, lut512, d0, d1);
+          mxfp4_to_bf16_32_natural_pair(w23, lut512, d2, d3);
+#else
+          const __m512bh d0 = (__m512bh)mxfp4_to_bf16_32_natural(w0[g]);
+          const __m512bh d1 = (__m512bh)mxfp4_to_bf16_32_natural(w1[g]);
+          const __m512bh d2 = (__m512bh)mxfp4_to_bf16_32_natural(w2[g]);
+          const __m512bh d3 = (__m512bh)mxfp4_to_bf16_32_natural(w3[g]);
+#endif
+          acc0 = _mm512_fmadd_ps(_mm512_set1_ps(s0[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d0), acc0);
+          acc1 = _mm512_fmadd_ps(_mm512_set1_ps(s1[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d1), acc1);
+          acc2 = _mm512_fmadd_ps(_mm512_set1_ps(s2[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d2), acc2);
+          acc3 = _mm512_fmadd_ps(_mm512_set1_ps(s3[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a, d3), acc3);
+        };
+        auto prefetch_group = [&](int g) __attribute__((always_inline)) {
+          if constexpr (E8_SCALE) {
+            constexpr int prefetch_groups = 40;
+            const int future = g + prefetch_groups;
+            if (future < g_len) {
+              _mm_prefetch(reinterpret_cast<const char*>(w0 + future), _MM_HINT_T0);
+              _mm_prefetch(reinterpret_cast<const char*>(w1 + future), _MM_HINT_T0);
+              _mm_prefetch(reinterpret_cast<const char*>(w2 + future), _MM_HINT_T0);
+              _mm_prefetch(reinterpret_cast<const char*>(w3 + future), _MM_HINT_T0);
+            }
+          }
+        };
+        int g = 0;
+        for (; g + 3 < g_len; g += 4) {
+          prefetch_group(g);
+          accumulate_group(g);
+          accumulate_group(g + 1);
+          accumulate_group(g + 2);
+          accumulate_group(g + 3);
+        }
+        for (; g < g_len; ++g) {
+          prefetch_group(g);
+          accumulate_group(g);
+        }
       }
       reduce4(acc0, acc1, acc2, acc3, output + (ni - n_start));
     }
 
     for (; ni < n_end; ++ni) {
-      const __m128i* w = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni, 0));
-      const float* scales;
-      if constexpr (E8_SCALE) {
-        expand_e8_scales(bb->get_scale_e8(n, ni, k, 0), scale_scratch[0], group_count);
-        scales = scale_scratch[0];
-      } else {
-        scales = bb->get_scale(n, ni, k, 0);
-      }
       __m512 acc = _mm512_setzero_ps();
-      auto accumulate_group = [&](int g) __attribute__((always_inline)) {
-        const __m512bh d = (__m512bh)mxfp4_to_bf16_32_natural(w[g]);
-        acc = _mm512_fmadd_ps(_mm512_set1_ps(scales[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), activation[g], d), acc);
-      };
-      auto prefetch_group = [&](int g) __attribute__((always_inline)) {
+      for (int g_start = 0; g_start < group_count; g_start += k_groups_per_block) {
+        const int g_len = std::min(k_groups_per_block, group_count - g_start);
+        const int k_begin = g_start * 32;
+        const __m128i* w = reinterpret_cast<const __m128i*>(bb->get_submat(n, k, ni, k_begin));
+        const __m512bh* a_blk = activation + g_start;
+        const float* scales;
         if constexpr (E8_SCALE) {
-          constexpr int prefetch_groups = 40;
-          const int future = g + prefetch_groups;
-          if (future < group_count) _mm_prefetch(reinterpret_cast<const char*>(w + future), _MM_HINT_T0);
+          expand_e8_scales(bb->get_scale_e8_group(ni, g_start), scale_scratch[0], g_len);
+          scales = scale_scratch[0];
+        } else {
+          scales = bb->get_scale(n, ni, k, k_begin);
         }
-      };
-      int g = 0;
-      for (; g + 3 < group_count; g += 4) {
-        prefetch_group(g);
-        accumulate_group(g);
-        accumulate_group(g + 1);
-        accumulate_group(g + 2);
-        accumulate_group(g + 3);
-      }
-      for (; g < group_count; ++g) {
-        prefetch_group(g);
-        accumulate_group(g);
+        auto accumulate_group = [&](int g) __attribute__((always_inline)) {
+          const __m512bh d = (__m512bh)mxfp4_to_bf16_32_natural(w[g]);
+          acc = _mm512_fmadd_ps(_mm512_set1_ps(scales[g]), _mm512_dpbf16_ps(_mm512_setzero_ps(), a_blk[g], d), acc);
+        };
+        auto prefetch_group = [&](int g) __attribute__((always_inline)) {
+          if constexpr (E8_SCALE) {
+            constexpr int prefetch_groups = 40;
+            const int future = g + prefetch_groups;
+            if (future < g_len) _mm_prefetch(reinterpret_cast<const char*>(w + future), _MM_HINT_T0);
+          }
+        };
+        int g = 0;
+        for (; g + 3 < g_len; g += 4) {
+          prefetch_group(g);
+          accumulate_group(g);
+          accumulate_group(g + 1);
+          accumulate_group(g + 2);
+          accumulate_group(g + 3);
+        }
+        for (; g < g_len; ++g) {
+          prefetch_group(g);
+          accumulate_group(g);
+        }
       }
       output[ni - n_start] = _mm512_reduce_add_ps(acc);
     }
