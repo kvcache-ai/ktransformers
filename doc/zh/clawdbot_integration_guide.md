@@ -177,7 +177,7 @@ kt run kimi-k2.5
 
 ## 相关链接
 
-- [KTransformers GitHub](https://github.com/KTransformers/ktransformers)
+- [KTransformers GitHub](https://github.com/kvcache-ai/ktransformers)
 - [Clawdbot 官网](https://openclaw.ai/)
 - [Clawdbot GitHub](https://github.com/clawdbot/clawdbot)
 - [飞书桥接插件](https://github.com/m1heng/clawdbot-feishu)
