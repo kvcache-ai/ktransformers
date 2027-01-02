@@ -2,7 +2,7 @@
 
 ## 📌 Overview
 
-We are pleased to announce that **KTransformers** now provides **experimental support for LLaMA 4 models** through the powerful `balance_serve` backend introduced in **v0.2.4**. This update is available under the dedicated development branch: [`support-llama4`](https://github.com/kvcache-ai/ktransformers/tree/support-llama4), specifically targeting the newly released **Meta LLaMA 4** model architecture.
+We are pleased to announce that **KTransformers** now provides **experimental support for LLaMA 4 models** through the powerful `balance_serve` backend introduced in **v0.2.4**. This update is available under the dedicated development branch: `support-llama4`, specifically targeting the newly released **Meta LLaMA 4** model architecture.
 
 ⚠️ This support is currently **not available on the main branch** due to dependencies on newer versions of `transformers`, and **compatibility limitations with inference of currently supported models**. Work is underway to integrate this into the mainline once broader stability and compatibility are validated.
 
@@ -75,8 +75,8 @@ USE_BALANCE_SERVE=1 USE_NUMA=1 bash ./install.sh
 ### 4. Use our custom config.json
 
 Currently, you need to copy the content of our custom config file into the `config.json` under your `--model_path`.  
-- Use [scout_config.json](https://github.com/kvcache-ai/ktransformers/blob/support-llama4/doc/en/scout_config.json) for the Llama-4-Scout-17B-16E model  
-- Use [maverick_config.json](https://github.com/kvcache-ai/ktransformers/blob/support-llama4/doc/en/maverick_config.json) for the Llama-4-Maverick-17B-128E model  
+- Use scout_config.json for the Llama-4-Scout-17B-16E model  
+- Use maverick_config.json for the Llama-4-Maverick-17B-128E model  
 
 Please make sure to replace the content of `config.json` with the appropriate one accordingly.
 
