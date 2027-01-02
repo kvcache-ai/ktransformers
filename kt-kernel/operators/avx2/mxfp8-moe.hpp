@@ -29,6 +29,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <cstring>
 
 #include "avx2_bf16_gemm.hpp"
 #include "avx2_bf16_utils.hpp"
@@ -241,14 +242,130 @@ struct GemmKernelAVX2MXFP8 {
 };
 
 // ============================================================================
-// gemm_mxfp8_kgroup — AVX2 MXFP8 GEMM (BF16 act × FP8 weight + per-K-group scale)
+// gemm_mxfp8_kgroup — 2D cache-blocked AVX2 MXFP8 GEMM
 //
 //   C[m, n] = sum_g scale[n, g] * sum_{i in group g} A[m, k_base+i] * dequant(B[n, k_base+i])
 //
-// Per output row (ni): one vector accumulator `row_acc` lives across all groups;
-// per group, do 4× FMA into a fresh `v` (8 lanes), then `row_acc += s[g] * v`
-// via broadcast+FMA. After all groups, hsum_avx2(row_acc) once for the scalar.
+// Optimizations over the naive ni -> mi -> g loop:
+//   1. Pre-convert BF16 activation tiles (K_TILE=512 -> 8 KiB for 4 rows) to
+//      L1d-resident FP32 once per K-tile instead of reconverting on every N-row.
+//   2. 2D cache blocking (N_TILE=128, K_TILE=512 -> 64 KiB weight panel) keeps
+//      decoded/streamed weights L2-resident across all M-tiles for m > 4.
+//   3. Register-blocked Mx2 (M=4 for prefill, M=1..3 for tails/decode) decodes
+//      each FP8 weight once per 4 tokens and breaks intra-group FMA chains.
 // ============================================================================
+static inline void bf16_to_fp32_tile(const ggml_bf16_t* src, float* dst, int len) {
+  int i = 0;
+  for (; i + 8 <= len; i += 8) {
+    _mm256_store_ps(dst + i, load_bf16_to_fp32(src + i));
+  }
+  for (; i < len; ++i) {
+    const uint32_t bits = static_cast<uint32_t>(src[i]) << 16;
+    std::memcpy(dst + i, &bits, sizeof(bits));
+  }
+}
+
+template <int M_ROWS>
+static inline void mxfp8_kernel_mx2(
+    const float a_fp32[M_ROWS][512], int g_len,
+    const uint8_t* w0, const uint8_t* w1,
+    const float* s0, const float* s1,
+    float* const c_rows[M_ROWS], int ni0, int ni1, bool first_k) {
+  __m256 r0[M_ROWS], r1[M_ROWS];
+#pragma GCC unroll 4
+  for (int r = 0; r < M_ROWS; ++r) {
+    r0[r] = _mm256_setzero_ps();
+    r1[r] = _mm256_setzero_ps();
+  }
+  for (int g = 0; g < g_len; ++g) {
+    __m256 d0[M_ROWS], d1[M_ROWS];
+#pragma GCC unroll 4
+    for (int r = 0; r < M_ROWS; ++r) {
+      d0[r] = _mm256_setzero_ps();
+      d1[r] = _mm256_setzero_ps();
+    }
+    const uint8_t* wp0 = w0 + g * 32;
+    const uint8_t* wp1 = w1 + g * 32;
+    for (int off = 0; off < 32; off += 8) {
+      const __m256 wf0 = fp8x8_to_fp32x8(wp0 + off);
+      const __m256 wf1 = fp8x8_to_fp32x8(wp1 + off);
+#pragma GCC unroll 4
+      for (int r = 0; r < M_ROWS; ++r) {
+        const __m256 av = _mm256_load_ps(a_fp32[r] + g * 32 + off);
+        d0[r] = _mm256_fmadd_ps(wf0, av, d0[r]);
+        d1[r] = _mm256_fmadd_ps(wf1, av, d1[r]);
+      }
+    }
+    const __m256 sv0 = _mm256_set1_ps(s0[g]);
+    const __m256 sv1 = _mm256_set1_ps(s1[g]);
+#pragma GCC unroll 4
+    for (int r = 0; r < M_ROWS; ++r) {
+      r0[r] = _mm256_fmadd_ps(sv0, d0[r], r0[r]);
+      r1[r] = _mm256_fmadd_ps(sv1, d1[r], r1[r]);
+    }
+  }
+#pragma GCC unroll 4
+  for (int r = 0; r < M_ROWS; ++r) {
+    const float v0 = hsum_avx2(r0[r]);
+    const float v1 = hsum_avx2(r1[r]);
+    if (first_k) {
+      c_rows[r][ni0] = v0;
+      c_rows[r][ni1] = v1;
+    } else {
+      c_rows[r][ni0] += v0;
+      c_rows[r][ni1] += v1;
+    }
+  }
+}
+
+static inline void mxfp8_kernel_4x1(
+    const float a_fp32[4][512], int g_len,
+    const uint8_t* w0, const float* s0,
+    float* c0, float* c1, float* c2, float* c3, int ni, bool first_k) {
+  __m256 r0 = _mm256_setzero_ps(), r1 = _mm256_setzero_ps();
+  __m256 r2 = _mm256_setzero_ps(), r3 = _mm256_setzero_ps();
+  for (int g = 0; g < g_len; ++g) {
+    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+    __m256 d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+    const uint8_t* wp0 = w0 + g * 32;
+    for (int off = 0; off < 32; off += 8) {
+      const __m256 wf0 = fp8x8_to_fp32x8(wp0 + off);
+      d0 = _mm256_fmadd_ps(wf0, _mm256_load_ps(a_fp32[0] + g * 32 + off), d0);
+      d1 = _mm256_fmadd_ps(wf0, _mm256_load_ps(a_fp32[1] + g * 32 + off), d1);
+      d2 = _mm256_fmadd_ps(wf0, _mm256_load_ps(a_fp32[2] + g * 32 + off), d2);
+      d3 = _mm256_fmadd_ps(wf0, _mm256_load_ps(a_fp32[3] + g * 32 + off), d3);
+    }
+    const __m256 sv0 = _mm256_set1_ps(s0[g]);
+    r0 = _mm256_fmadd_ps(sv0, d0, r0);
+    r1 = _mm256_fmadd_ps(sv0, d1, r1);
+    r2 = _mm256_fmadd_ps(sv0, d2, r2);
+    r3 = _mm256_fmadd_ps(sv0, d3, r3);
+  }
+  const float v0 = hsum_avx2(r0), v1 = hsum_avx2(r1);
+  const float v2 = hsum_avx2(r2), v3 = hsum_avx2(r3);
+  if (first_k) {
+    c0[ni] = v0; c1[ni] = v1; c2[ni] = v2; c3[ni] = v3;
+  } else {
+    c0[ni] += v0; c1[ni] += v1; c2[ni] += v2; c3[ni] += v3;
+  }
+}
+
+static inline void mxfp8_kernel_1x1(
+    const float* ap, int g_len, const uint8_t* w0, const float* s0,
+    float* c0, int ni, bool first_k) {
+  __m256 r0 = _mm256_setzero_ps();
+  for (int g = 0; g < g_len; ++g) {
+    const uint8_t* wp0 = w0 + g * 32;
+    __m256 v0a = _mm256_mul_ps(fp8x8_to_fp32x8(wp0 + 0), _mm256_load_ps(ap + g * 32 + 0));
+    __m256 v0b = _mm256_mul_ps(fp8x8_to_fp32x8(wp0 + 8), _mm256_load_ps(ap + g * 32 + 8));
+    v0a = _mm256_fmadd_ps(fp8x8_to_fp32x8(wp0 + 16), _mm256_load_ps(ap + g * 32 + 16), v0a);
+    v0b = _mm256_fmadd_ps(fp8x8_to_fp32x8(wp0 + 24), _mm256_load_ps(ap + g * 32 + 24), v0b);
+    r0 = _mm256_fmadd_ps(_mm256_set1_ps(s0[g]), _mm256_add_ps(v0a, v0b), r0);
+  }
+  if (first_k) c0[ni] = hsum_avx2(r0);
+  else         c0[ni] += hsum_avx2(r0);
+}
+
 static inline void gemm_mxfp8_kgroup(
     int m, int n, int k,
     GemmKernelAVX2MXFP8::BufferA& a,
@@ -259,33 +376,149 @@ static inline void gemm_mxfp8_kgroup(
   ensure_fp8_lut_initialized();  // idempotent; cheap after first call
 
   auto [n_start, n_end] = ::avx2::split_range(n, ith, nth);
-  if (n_start >= n_end) return;
-  const int kg_count = b.k_group_count;
+  if (m <= 0 || n_start >= n_end || k <= 0) return;
 
-  for (int ni = n_start; ni < n_end; ni++) {
-    const uint8_t* w_base = b.get_submat(ni, 0);
-    const float* s = b.get_scale(ni, 0);
+  constexpr int K_TILE = 512;  // 16 groups; 4 * 512 * 4B = 8 KiB FP32 A panel in L1d
+  constexpr int N_TILE = 128;  // 128 * 512 = 64 KiB weight panel in L2
+  alignas(32) float a_fp32[4][K_TILE];
 
-    for (int mi = 0; mi < m; mi++) {
-      const ggml_bf16_t* a_base = a.data + (size_t)mi * a.k;
-      __m256 row_acc = _mm256_setzero_ps();
-      const uint8_t* w = w_base;
-      const ggml_bf16_t* a_row = a_base;
-
-      for (int g = 0; g < kg_count; g++) {
-        // 4-chunk × 8-lane unroll: 32 elements per k-group
-        __m256 v = _mm256_setzero_ps();
-        v = _mm256_fmadd_ps(fp8x8_to_fp32x8(w +  0), load_bf16_to_fp32(a_row +  0), v);
-        v = _mm256_fmadd_ps(fp8x8_to_fp32x8(w +  8), load_bf16_to_fp32(a_row +  8), v);
-        v = _mm256_fmadd_ps(fp8x8_to_fp32x8(w + 16), load_bf16_to_fp32(a_row + 16), v);
-        v = _mm256_fmadd_ps(fp8x8_to_fp32x8(w + 24), load_bf16_to_fp32(a_row + 24), v);
-        // Defer hsum: broadcast scale, FMA into vector row accumulator.
-        // Math: hsum(Σ_g s[g] * v_g) = Σ_g s[g] * hsum(v_g) (hsum is linear).
-        row_acc = _mm256_fmadd_ps(_mm256_set1_ps(s[g]), v, row_acc);
-        w += 32;
-        a_row += 32;
+  // Single-token decode fast path: pre-convert A once per K_TILE, 2-row N unroll.
+  if (m == 1) {
+    for (int kb = 0; kb < k; kb += K_TILE) {
+      const int k_len = std::min(K_TILE, k - kb);
+      const int g_len = k_len / 32;
+      const bool first_k = (kb == 0);
+      bf16_to_fp32_tile(a.data + kb, a_fp32[0], k_len);
+      int ni = n_start;
+      for (; ni + 2 <= n_end; ni += 2) {
+        float* c_rows[1] = {c.data};
+        mxfp8_kernel_mx2<1>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                            b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
       }
-      c.data[mi * n + ni] = hsum_avx2(row_acc);
+      for (; ni < n_end; ++ni) {
+        mxfp8_kernel_1x1(a_fp32[0], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c.data, ni, first_k);
+      }
+    }
+    return;
+  }
+
+  // Small-batch (2 <= m <= 4): single M-tile -> convert A once per K_TILE, stream W once.
+  if (m <= 4) {
+    for (int kb = 0; kb < k; kb += K_TILE) {
+      const int k_len = std::min(K_TILE, k - kb);
+      const int g_len = k_len / 32;
+      const bool first_k = (kb == 0);
+      for (int r = 0; r < m; ++r) {
+        bf16_to_fp32_tile(a.data + static_cast<size_t>(r) * a.k + kb, a_fp32[r], k_len);
+      }
+      int ni = n_start;
+      if (m == 4) {
+        for (; ni + 2 <= n_end; ni += 2) {
+          float* c_rows[4] = {c.data, c.data + n, c.data + 2 * static_cast<size_t>(n),
+                              c.data + 3 * static_cast<size_t>(n)};
+          mxfp8_kernel_mx2<4>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                              b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_end; ++ni) {
+          mxfp8_kernel_4x1(a_fp32, g_len, b.get_submat(ni, kb), b.get_scale(ni, kb),
+                           c.data, c.data + n, c.data + 2 * static_cast<size_t>(n),
+                           c.data + 3 * static_cast<size_t>(n), ni, first_k);
+        }
+      } else if (m == 3) {
+        for (; ni + 2 <= n_end; ni += 2) {
+          float* c_rows[3] = {c.data, c.data + n, c.data + 2 * static_cast<size_t>(n)};
+          mxfp8_kernel_mx2<3>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                              b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_end; ++ni) {
+          mxfp8_kernel_1x1(a_fp32[0], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c.data, ni, first_k);
+          mxfp8_kernel_1x1(a_fp32[1], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c.data + n, ni, first_k);
+          mxfp8_kernel_1x1(a_fp32[2], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb),
+                           c.data + 2 * static_cast<size_t>(n), ni, first_k);
+        }
+      } else {  // m == 2
+        for (; ni + 2 <= n_end; ni += 2) {
+          float* c_rows[2] = {c.data, c.data + n};
+          mxfp8_kernel_mx2<2>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                              b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_end; ++ni) {
+          mxfp8_kernel_1x1(a_fp32[0], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c.data, ni, first_k);
+          mxfp8_kernel_1x1(a_fp32[1], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c.data + n, ni, first_k);
+        }
+      }
+    }
+    return;
+  }
+
+  // Batched / prefill path (m > 4): 2D (N_TILE, K_TILE) cache blocking so each
+  // 64 KiB weight panel stays L2-resident across all M-tiles.
+  for (int nb = n_start; nb < n_end; nb += N_TILE) {
+    const int n_lim = std::min(nb + N_TILE, n_end);
+    for (int kb = 0; kb < k; kb += K_TILE) {
+      const int k_len = std::min(K_TILE, k - kb);
+      const int g_len = k_len / 32;
+      const bool first_k = (kb == 0);
+      int mi = 0;
+      for (; mi + 4 <= m; mi += 4) {
+        for (int r = 0; r < 4; ++r) {
+          bf16_to_fp32_tile(a.data + static_cast<size_t>(mi + r) * a.k + kb, a_fp32[r], k_len);
+        }
+        float* c_rows[4] = {
+            c.data + static_cast<size_t>(mi + 0) * n,
+            c.data + static_cast<size_t>(mi + 1) * n,
+            c.data + static_cast<size_t>(mi + 2) * n,
+            c.data + static_cast<size_t>(mi + 3) * n,
+        };
+        int ni = nb;
+        for (; ni + 2 <= n_lim; ni += 2) {
+          mxfp8_kernel_mx2<4>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                              b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_lim; ++ni) {
+          mxfp8_kernel_4x1(a_fp32, g_len, b.get_submat(ni, kb), b.get_scale(ni, kb),
+                           c_rows[0], c_rows[1], c_rows[2], c_rows[3], ni, first_k);
+        }
+      }
+      const int rem = m - mi;
+      if (rem > 0) {
+        for (int r = 0; r < rem; ++r) {
+          bf16_to_fp32_tile(a.data + static_cast<size_t>(mi + r) * a.k + kb, a_fp32[r], k_len);
+        }
+        int ni = nb;
+        if (rem == 1) {
+          float* c_rows[1] = {c.data + static_cast<size_t>(mi) * n};
+          for (; ni + 2 <= n_lim; ni += 2) {
+            mxfp8_kernel_mx2<1>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                                b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
+          }
+          for (; ni < n_lim; ++ni) {
+            mxfp8_kernel_1x1(a_fp32[0], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c_rows[0], ni, first_k);
+          }
+        } else if (rem == 2) {
+          float* c_rows[2] = {c.data + static_cast<size_t>(mi) * n, c.data + static_cast<size_t>(mi + 1) * n};
+          for (; ni + 2 <= n_lim; ni += 2) {
+            mxfp8_kernel_mx2<2>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                                b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
+          }
+          for (; ni < n_lim; ++ni) {
+            mxfp8_kernel_1x1(a_fp32[0], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c_rows[0], ni, first_k);
+            mxfp8_kernel_1x1(a_fp32[1], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c_rows[1], ni, first_k);
+          }
+        } else {  // rem == 3
+          float* c_rows[3] = {c.data + static_cast<size_t>(mi) * n, c.data + static_cast<size_t>(mi + 1) * n,
+                              c.data + static_cast<size_t>(mi + 2) * n};
+          for (; ni + 2 <= n_lim; ni += 2) {
+            mxfp8_kernel_mx2<3>(a_fp32, g_len, b.get_submat(ni + 0, kb), b.get_submat(ni + 1, kb),
+                                b.get_scale(ni + 0, kb), b.get_scale(ni + 1, kb), c_rows, ni + 0, ni + 1, first_k);
+          }
+          for (; ni < n_lim; ++ni) {
+            mxfp8_kernel_1x1(a_fp32[0], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c_rows[0], ni, first_k);
+            mxfp8_kernel_1x1(a_fp32[1], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c_rows[1], ni, first_k);
+            mxfp8_kernel_1x1(a_fp32[2], g_len, b.get_submat(ni, kb), b.get_scale(ni, kb), c_rows[2], ni, first_k);
+          }
+        }
+      }
     }
   }
 }
