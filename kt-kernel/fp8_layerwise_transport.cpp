@@ -544,9 +544,20 @@ class FP8LayerwiseTransport::Impl {
     for (int slot = 0; slot < kFP8LayerwiseHostSlots; ++slot) {
       check_cuda(cudaEventCreateWithFlags(&slot_events_[slot], cudaEventDisableTiming), "cudaEventCreateWithFlags");
     }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && !defined(__HIP_PLATFORM_AMD__)
+    int driver_version = 0;
+    if (cudaDriverGetVersion(&driver_version) == cudaSuccess && driver_version >= 12080) {
+      use_batch_memcpy_ = true;
+    }
+#endif
   }
 
   void destroy_cuda_worker() noexcept {
+    if (copy_stream_ != nullptr) {
+      // Drain any pipelined H2D copies before tearing down the stream or letting
+      // callers reclaim host staging / GPU buffers on abort or shutdown.
+      cudaStreamSynchronize(copy_stream_);
+    }
     for (auto& event : slot_events_) {
       if (event != nullptr) {
         cudaEventDestroy(event);
@@ -559,32 +570,76 @@ class FP8LayerwiseTransport::Impl {
     }
   }
 
-  void copy_expert(int expert, int slot) {
-    const auto begin = Clock::now();
+  void enqueue_expert(int expert, int slot) {
+    std::array<void*, kFP8LayerwiseBufferKinds> dsts{};
+    std::array<void*, kFP8LayerwiseBufferKinds> srcs{};
     for (int kind = 0; kind < kFP8LayerwiseBufferKinds; ++kind) {
       if (expert_nbytes_[kind] > std::numeric_limits<std::uintptr_t>::max() / static_cast<std::size_t>(num_experts_)) {
         throw std::overflow_error("FP8 layerwise GPU expert offset overflows uintptr_t");
       }
-      const auto destination = local_gpu_ptrs_[kind] + static_cast<std::uintptr_t>(expert) * expert_nbytes_[kind];
-      const auto source = local_host_ptrs_[slot * kFP8LayerwiseBufferKinds + kind];
-      check_cuda(cudaMemcpyAsync(reinterpret_cast<void*>(destination), reinterpret_cast<const void*>(source),
-                                 expert_nbytes_[kind], cudaMemcpyHostToDevice, copy_stream_),
-                 "cudaMemcpyAsync(H2D)");
+      dsts[kind] = reinterpret_cast<void*>(local_gpu_ptrs_[kind] +
+                                           static_cast<std::uintptr_t>(expert) * expert_nbytes_[kind]);
+      srcs[kind] = reinterpret_cast<void*>(local_host_ptrs_[slot * kFP8LayerwiseBufferKinds + kind]);
+    }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && !defined(__HIP_PLATFORM_AMD__)
+    if (use_batch_memcpy_) {
+      cudaMemcpyAttributes attr{};
+      attr.srcAccessOrder = cudaMemcpySrcAccessOrderAny;
+      attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+      std::size_t attr_idx = 0;
+#if CUDART_VERSION >= 13000
+      check_cuda(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), expert_nbytes_.data(), kFP8LayerwiseBufferKinds,
+                                      &attr, &attr_idx, 1, copy_stream_),
+                 "cudaMemcpyBatchAsync(H2D)");
+#else
+      std::size_t fail_idx = 0;
+      check_cuda(cudaMemcpyBatchAsync(dsts.data(), srcs.data(), expert_nbytes_.data(), kFP8LayerwiseBufferKinds,
+                                      &attr, &attr_idx, 1, &fail_idx, copy_stream_),
+                 "cudaMemcpyBatchAsync(H2D)");
+#endif
+    } else
+#endif
+    {
+      for (int kind = 0; kind < kFP8LayerwiseBufferKinds; ++kind) {
+        check_cuda(cudaMemcpyAsync(dsts[kind], srcs[kind], expert_nbytes_[kind], cudaMemcpyHostToDevice, copy_stream_),
+                   "cudaMemcpyAsync(H2D)");
+      }
     }
     check_cuda(cudaEventRecord(slot_events_[slot], copy_stream_), "cudaEventRecord");
+    for (auto size : expert_nbytes_) local_bytes_ += size;
+  }
+
+  bool poll_and_ack_slot(int slot, std::array<std::uint64_t, kFP8LayerwiseHostSlots>& pending_ack,
+                         std::uint64_t& ack_count) {
+    const std::uint64_t seq = pending_ack[slot];
+    if (seq == 0) return false;
+    const auto status = cudaEventQuery(slot_events_[slot]);
+    if (status == cudaErrorNotReady) return false;
+    check_cuda(status, "cudaEventQuery");
+    pending_ack[slot] = 0;
+    ++ack_count;
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    store_release(control_->ack_sequence[rank_][slot], seq);
+    return true;
+  }
+
+  void reap_completed_slots(std::array<std::uint64_t, kFP8LayerwiseHostSlots>& pending_ack,
+                            std::uint64_t& ack_count) {
+    for (int s = 0; s < kFP8LayerwiseHostSlots; ++s) {
+      poll_and_ack_slot(s, pending_ack, ack_count);
+    }
+  }
+
+  void drain_slot(int slot, std::array<std::uint64_t, kFP8LayerwiseHostSlots>& pending_ack,
+                  std::uint64_t& ack_count) {
+    if (pending_ack[slot] == 0) return;
     wait_until(
         "the local H2D completion event",
         [&] {
-          const auto status = cudaEventQuery(slot_events_[slot]);
-          if (status == cudaSuccess) return true;
-          if (status == cudaErrorNotReady) return false;
-          check_cuda(status, "cudaEventQuery");
-          return false;
+          reap_completed_slots(pending_ack, ack_count);
+          return pending_ack[slot] == 0;
         },
-        [] { return std::uint64_t{0}; });
-    local_h2d_ns_ += static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - begin).count());
-    for (auto size : expert_nbytes_) local_bytes_ += size;
+        [&] { return ack_count; });
   }
 #endif
 
@@ -613,6 +668,10 @@ class FP8LayerwiseTransport::Impl {
         }
         local_h2d_ns_ = 0;
         local_bytes_ = 0;
+        std::array<std::uint64_t, kFP8LayerwiseHostSlots> pending_ack{};
+        std::uint64_t ack_count = 0;
+        bool h2d_started = false;
+        Clock::time_point h2d_begin{};
 
         for (int expert = 0; expert < expert_count; ++expert) {
           const int slot = expert % kFP8LayerwiseHostSlots;
@@ -620,6 +679,7 @@ class FP8LayerwiseTransport::Impl {
           wait_until(
               "the next expert generation",
               [&] {
+                reap_completed_slots(pending_ack, ack_count);
                 const auto active = load_acquire(control_->active_epoch);
                 if (active > epoch) poison_and_throw(kErrorProtocol, "active epoch advanced before consumer completed");
                 const auto sequence = load_acquire(control_->ready[slot].sequence);
@@ -631,12 +691,29 @@ class FP8LayerwiseTransport::Impl {
                 observed_sequence = sequence;
                 return true;
               },
-              [&] { return load_relaxed(control_->ready[slot].sequence); });
+              [&] { return fold_progress(load_relaxed(control_->ready[slot].sequence), ack_count); });
 
-          copy_expert(expert, slot);
+          // Producer waits for ack before reusing slot, so pending_ack[slot] is already 0,
+          // but drain defensively before enqueuing the next generation on this slot.
+          drain_slot(slot, pending_ack, ack_count);
+          if (!h2d_started) {
+            h2d_begin = Clock::now();
+            h2d_started = true;
+          }
+          enqueue_expert(expert, slot);
           last_ready_sequence_[slot] = observed_sequence;
-          __atomic_thread_fence(__ATOMIC_RELEASE);
-          store_release(control_->ack_sequence[rank_][slot], observed_sequence);
+          pending_ack[slot] = observed_sequence;
+          reap_completed_slots(pending_ack, ack_count);
+        }
+
+        // Drain all remaining in-flight slots in FIFO order before completing the epoch.
+        const int first_remaining = std::max(0, expert_count - kFP8LayerwiseHostSlots);
+        for (int idx = first_remaining; idx < expert_count; ++idx) {
+          drain_slot(idx % kFP8LayerwiseHostSlots, pending_ack, ack_count);
+        }
+        if (h2d_started) {
+          local_h2d_ns_ = static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - h2d_begin).count());
         }
 
         store_relaxed(control_->h2d_ns[rank_], local_h2d_ns_);
@@ -706,6 +783,7 @@ class FP8LayerwiseTransport::Impl {
 #if KT_FP8_LAYERWISE_HAS_CUDA
   cudaStream_t copy_stream_ = nullptr;
   std::array<cudaEvent_t, kFP8LayerwiseHostSlots> slot_events_{};
+  bool use_batch_memcpy_ = false;
 #endif
 };
 
