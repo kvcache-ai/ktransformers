@@ -360,11 +360,11 @@ class AMX_MOE_TP : public AMX_MOE_BASE<T, AMX_MOE_TP<T>> {
               uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
               int ith = task_id % nth;
               // gate part
-              gate_bb_[logical_expert_id]->from_mat(
+              gate_bb_[expert_idx]->from_mat(
                   (ggml_bf16_t*)config_.gate_proj + logical_expert_id * config_.intermediate_size * config_.hidden_size,
                   ith, nth);
               // up part
-              up_bb_[logical_expert_id]->from_mat(
+              up_bb_[expert_idx]->from_mat(
                   (ggml_bf16_t*)config_.up_proj + logical_expert_id * config_.intermediate_size * config_.hidden_size,
                   ith, nth);
             },
@@ -378,7 +378,7 @@ class AMX_MOE_TP : public AMX_MOE_BASE<T, AMX_MOE_TP<T>> {
               uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
               int ith = task_id % nth;
               // down part
-              down_bb_[logical_expert_id]->from_mat(
+              down_bb_[expert_idx]->from_mat(
                   (ggml_bf16_t*)config_.down_proj + logical_expert_id * config_.hidden_size * config_.intermediate_size,
                   ith, nth);
               // printf("load idown, expert %ld, ith %d, total nth %d\n", expert_idx, ith, nth);
@@ -394,20 +394,25 @@ class AMX_MOE_TP : public AMX_MOE_BASE<T, AMX_MOE_TP<T>> {
             config_.expert_num * mat_type_all, nullptr,
             [this, physical_to_logical_map, prefix](int task_id) {
               int64_t expert_idx = task_id / mat_type_all;
-              expert_idx = expert_map(physical_to_logical_map, expert_idx);
+              uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
+              for (int64_t prev = 0; prev < expert_idx; ++prev) {
+                if (expert_map(physical_to_logical_map, prev) == logical_expert_id) {
+                  return;
+                }
+              }
               uint8_t mat_class = task_id % mat_type_all;
               if (mat_class == 0) {  // the up matrix
                 size_t size = T::BufferB::required_size(config_.intermediate_size, config_.hidden_size);
                 size_t scale_size = config_.intermediate_size * sizeof(float);
-                write_weights(prefix, "_up_", (char*)up_bb_[expert_idx]->b, expert_idx, size, scale_size);
+                write_weights(prefix, "_up_", (char*)up_bb_[expert_idx]->b, logical_expert_id, size, scale_size);
               } else if (mat_class == 1) {
                 size_t size = T::BufferB::required_size(config_.intermediate_size, config_.hidden_size);
                 size_t scale_size = config_.intermediate_size * sizeof(float);
-                write_weights(prefix, "_gate_", (char*)gate_bb_[expert_idx]->b, expert_idx, size, scale_size);
+                write_weights(prefix, "_gate_", (char*)gate_bb_[expert_idx]->b, logical_expert_id, size, scale_size);
               } else if (mat_class == 2) {
                 size_t size = T::BufferB::required_size(config_.hidden_size, config_.intermediate_size);
                 size_t scale_size = config_.hidden_size * sizeof(float);
-                write_weights(prefix, "_down_", (char*)down_bb_[expert_idx]->b, expert_idx, size, scale_size);
+                write_weights(prefix, "_down_", (char*)down_bb_[expert_idx]->b, logical_expert_id, size, scale_size);
               }
             },
             nullptr);

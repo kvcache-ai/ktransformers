@@ -596,12 +596,12 @@ class AMX_AWQ_MOE_TP : public AMX_MOE_BASE<T, AMX_AWQ_MOE_TP<T>> {
               uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
               int ith = task_id % nth;
               // gate part
-              gate_bb_[logical_expert_id]->from_mat(
+              gate_bb_[expert_idx]->from_mat(
                   (ggml_bf16_t*)config_.gate_proj +
                       (logical_expert_id * config_.intermediate_size * config_.hidden_size),
                   ith, nth);
               // up part
-              up_bb_[logical_expert_id]->from_mat(
+              up_bb_[expert_idx]->from_mat(
                   (ggml_bf16_t*)config_.up_proj + (logical_expert_id * config_.intermediate_size * config_.hidden_size),
                   ith, nth);
             },
@@ -615,7 +615,7 @@ class AMX_AWQ_MOE_TP : public AMX_MOE_BASE<T, AMX_AWQ_MOE_TP<T>> {
               uint64_t logical_expert_id = expert_map(physical_to_logical_map, expert_idx);
               int ith = task_id % nth;
               // down part
-              down_bb_[logical_expert_id]->from_mat(
+              down_bb_[expert_idx]->from_mat(
                   (ggml_bf16_t*)config_.down_proj +
                       (logical_expert_id * config_.hidden_size * config_.intermediate_size),
                   ith, nth);
