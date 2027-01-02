@@ -58,7 +58,7 @@ class SafeTensorLoader(ModelLoader):
         if not os.path.exists(file_path):
             raise FileNotFoundError(f"Path not found: {file_path}")
         if os.path.isfile(file_path):
-            folder_path = os.path.dirname(file_path)
+            folder_path = os.path.dirname(os.path.abspath(file_path))
         else:
             folder_path = file_path
         self.file_handle_map = {}
@@ -285,8 +285,12 @@ class GGUFLoader(ModelLoader):
         # Check dir exist
         if not os.path.exists(gguf_path):
             raise FileNotFoundError(f"GGUF dir not found: {gguf_path}")
+        explicit_gguf_file = None
         if os.path.isfile(gguf_path):
-            gguf_path = os.path.dirname(gguf_path)
+            file_abs = os.path.abspath(gguf_path)
+            if file_abs.lower().endswith(".gguf"):
+                explicit_gguf_file = file_abs
+            gguf_path = os.path.dirname(file_abs)
 
         self.safetensor_loader = None
         
@@ -296,6 +300,13 @@ class GGUFLoader(ModelLoader):
         self.file_data_map = {}
         self.gguf_file_meta = {}
         self.tensor_device_map = {}
+
+        if explicit_gguf_file is not None:
+            with open(explicit_gguf_file, "rb") as f:
+                self.load_gguf(f)
+                if explicit_gguf_file not in self.file_data_map:
+                    self.file_data_map[explicit_gguf_file] = np.memmap(explicit_gguf_file, mode="r")
+            return
 
         if use_torch_npu:
             if quantize == "w8a8_dynamic":
@@ -552,12 +563,12 @@ class ModelLoaderFactory:
             
         # Normalize to directory path if a file was provided
         if os.path.isfile(path):
-            if path.endswith(".safetensors"):
+            if path.lower().endswith(".safetensors"):
                 return SafeTensorLoader(path)
-            elif path.endswith(".gguf"):
+            elif path.lower().endswith(".gguf"):
                 return GGUFLoader(path)
             else:
-                folder_path = os.path.dirname(path)
+                folder_path = os.path.dirname(os.path.abspath(path))
         else:
             folder_path = path
             
