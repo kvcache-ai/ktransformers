@@ -48,13 +48,520 @@ namespace sft_rawint4 {
 // under the worker pool.
 // ---------------------------------------------------------------------------
 
-// out[m, r] = scale * X[m, k](bf16, row stride ldx) @ A[r, k](bf16)^T
-static inline void sft_gemm_x_at(int m, int k, int r, const ggml_bf16_t* x, size_t ldx, const ggml_bf16_t* a,
-                                 float scale, float* out, int ith, int nth) {
+// Exact IEEE-754 upper/lower 16-bit LUTs for signed int4 (nibble - 8) in [-8, +7].
+alignas(64) static constexpr uint8_t kRawInt4Lo16[16] = {
+    0x00, 0xE0, 0xC0, 0xA0, 0x80, 0x40, 0x00, 0x80, 0x00, 0x80, 0x00, 0x40, 0x80, 0xA0, 0xC0, 0xE0};
+alignas(64) static constexpr uint8_t kRawInt4Hi16[16] = {
+    0xC1, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xBF, 0x00, 0x3F, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40};
+
+// Exact in-register AVX2 un-permute for the 32-lane vpshufb decode layout.
+static inline __attribute__((always_inline)) void store_kperm32_avx2(float* __restrict dst, __m256 w0, __m256 w1,
+                                                                     __m256 w2, __m256 w3) {
+  const __m256 lo02 = _mm256_unpacklo_ps(w0, w2);
+  const __m256 hi02 = _mm256_unpackhi_ps(w0, w2);
+  const __m256 lo13 = _mm256_unpacklo_ps(w1, w3);
+  const __m256 hi13 = _mm256_unpackhi_ps(w1, w3);
+  const __m256 p0 = _mm256_shuffle_ps(lo02, hi02, 0x88);
+  const __m256 p1 = _mm256_shuffle_ps(lo02, hi02, 0xDD);
+  const __m256 p2 = _mm256_shuffle_ps(lo13, hi13, 0x88);
+  const __m256 p3 = _mm256_shuffle_ps(lo13, hi13, 0xDD);
+  const __m256i pidx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  _mm256_storeu_ps(dst + 0, _mm256_permutevar8x32_ps(p0, pidx));
+  _mm256_storeu_ps(dst + 8, _mm256_permutevar8x32_ps(p2, pidx));
+  _mm256_storeu_ps(dst + 16, _mm256_permutevar8x32_ps(p1, pidx));
+  _mm256_storeu_ps(dst + 24, _mm256_permutevar8x32_ps(p3, pidx));
+}
+
+__attribute__((noinline, target("avx2,fma,f16c"))) static inline void decode_panel_split16(
+    int nc, int nb, int g, int group_count, size_t row_bytes, const uint8_t* __restrict wb,
+    const float* __restrict wd, float* __restrict wp0, float* __restrict wp1) {
+  const __m256i zero256 = _mm256_setzero_si256();
+  const __m128i nib_mask = _mm_set1_epi8(0x0F);
+  const size_t g_off = (size_t)g * 16;
+  const __m256i lut_lo256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)kRawInt4Lo16));
+  const __m256i lut_hi256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)kRawInt4Hi16));
+  const __m256i pidx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+  const uint8_t* bp = wb + (size_t)nb * row_bytes + g_off;
+  const float* dp = wd + (size_t)nb * group_count + g;
+  for (int r = 0; r < nc; r++, bp += row_bytes, dp += group_count) {
+    const __m256 sc = _mm256_set1_ps(dp[0]);
+    const __m128i raw = _mm_loadu_si128((const __m128i*)bp);
+    const __m256i v = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), nib_mask), _mm_and_si128(raw, nib_mask));
+    const __m256i bl = _mm256_shuffle_epi8(lut_lo256, v);
+    const __m256i bh = _mm256_shuffle_epi8(lut_hi256, v);
+    const __m256i u16a = _mm256_unpacklo_epi8(bl, bh);
+    const __m256i u16b = _mm256_unpackhi_epi8(bl, bh);
+    const __m256 w0 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16a)), sc);
+    const __m256 w1 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16a)), sc);
+    const __m256 w2 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16b)), sc);
+    const __m256 w3 = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16b)), sc);
+    const __m256 lo02 = _mm256_unpacklo_ps(w0, w2), hi02 = _mm256_unpackhi_ps(w0, w2);
+    const __m256 lo13 = _mm256_unpacklo_ps(w1, w3), hi13 = _mm256_unpackhi_ps(w1, w3);
+    const __m256 p0 = _mm256_shuffle_ps(lo02, hi02, 0x88), p1 = _mm256_shuffle_ps(lo02, hi02, 0xDD);
+    const __m256 p2 = _mm256_shuffle_ps(lo13, hi13, 0x88), p3 = _mm256_shuffle_ps(lo13, hi13, 0xDD);
+    _mm256_storeu_ps(wp0 + (size_t)r * 16 + 0, _mm256_permutevar8x32_ps(p0, pidx));
+    _mm256_storeu_ps(wp0 + (size_t)r * 16 + 8, _mm256_permutevar8x32_ps(p2, pidx));
+    _mm256_storeu_ps(wp1 + (size_t)r * 16 + 0, _mm256_permutevar8x32_ps(p1, pidx));
+    _mm256_storeu_ps(wp1 + (size_t)r * 16 + 8, _mm256_permutevar8x32_ps(p3, pidx));
+  }
+}
+
+template <bool Accum>
+__attribute__((noinline, target("avx2,fma,f16c"))) static void gemm_panel_8x16(int nc, int n, int ldx,
+                                                                               const float* __restrict dy,
+                                                                               const float* __restrict wp,
+                                                                               float* __restrict dx) {
+  __m256 a00 = Accum ? _mm256_loadu_ps(dx + 0 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a01 = Accum ? _mm256_loadu_ps(dx + 0 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a10 = Accum ? _mm256_loadu_ps(dx + 1 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a11 = Accum ? _mm256_loadu_ps(dx + 1 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a20 = Accum ? _mm256_loadu_ps(dx + 2 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a21 = Accum ? _mm256_loadu_ps(dx + 2 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a30 = Accum ? _mm256_loadu_ps(dx + 3 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a31 = Accum ? _mm256_loadu_ps(dx + 3 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a40 = Accum ? _mm256_loadu_ps(dx + 4 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a41 = Accum ? _mm256_loadu_ps(dx + 4 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a50 = Accum ? _mm256_loadu_ps(dx + 5 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a51 = Accum ? _mm256_loadu_ps(dx + 5 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a60 = Accum ? _mm256_loadu_ps(dx + 6 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a61 = Accum ? _mm256_loadu_ps(dx + 6 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a70 = Accum ? _mm256_loadu_ps(dx + 7 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a71 = Accum ? _mm256_loadu_ps(dx + 7 * ldx + 8) : _mm256_setzero_ps();
+  const float* y0 = dy + 0 * n;
+  const float* y1 = dy + 1 * n;
+  const float* y2 = dy + 2 * n;
+  const float* y3 = dy + 3 * n;
+  const float* y4 = dy + 4 * n;
+  const float* y5 = dy + 5 * n;
+  const float* y6 = dy + 6 * n;
+  const float* y7 = dy + 7 * n;
+  for (int r = 0; r < nc; r++) {
+    const __m256 w0 = _mm256_load_ps(wp + (size_t)r * 16 + 0);
+    const __m256 w1 = _mm256_load_ps(wp + (size_t)r * 16 + 8);
+    __m256 c;
+    c = _mm256_broadcast_ss(y0 + r); a00 = _mm256_fmadd_ps(c, w0, a00); a01 = _mm256_fmadd_ps(c, w1, a01);
+    c = _mm256_broadcast_ss(y1 + r); a10 = _mm256_fmadd_ps(c, w0, a10); a11 = _mm256_fmadd_ps(c, w1, a11);
+    c = _mm256_broadcast_ss(y2 + r); a20 = _mm256_fmadd_ps(c, w0, a20); a21 = _mm256_fmadd_ps(c, w1, a21);
+    c = _mm256_broadcast_ss(y3 + r); a30 = _mm256_fmadd_ps(c, w0, a30); a31 = _mm256_fmadd_ps(c, w1, a31);
+    c = _mm256_broadcast_ss(y4 + r); a40 = _mm256_fmadd_ps(c, w0, a40); a41 = _mm256_fmadd_ps(c, w1, a41);
+    c = _mm256_broadcast_ss(y5 + r); a50 = _mm256_fmadd_ps(c, w0, a50); a51 = _mm256_fmadd_ps(c, w1, a51);
+    c = _mm256_broadcast_ss(y6 + r); a60 = _mm256_fmadd_ps(c, w0, a60); a61 = _mm256_fmadd_ps(c, w1, a61);
+    c = _mm256_broadcast_ss(y7 + r); a70 = _mm256_fmadd_ps(c, w0, a70); a71 = _mm256_fmadd_ps(c, w1, a71);
+  }
+  _mm256_storeu_ps(dx + 0 * ldx + 0, a00); _mm256_storeu_ps(dx + 0 * ldx + 8, a01);
+  _mm256_storeu_ps(dx + 1 * ldx + 0, a10); _mm256_storeu_ps(dx + 1 * ldx + 8, a11);
+  _mm256_storeu_ps(dx + 2 * ldx + 0, a20); _mm256_storeu_ps(dx + 2 * ldx + 8, a21);
+  _mm256_storeu_ps(dx + 3 * ldx + 0, a30); _mm256_storeu_ps(dx + 3 * ldx + 8, a31);
+  _mm256_storeu_ps(dx + 4 * ldx + 0, a40); _mm256_storeu_ps(dx + 4 * ldx + 8, a41);
+  _mm256_storeu_ps(dx + 5 * ldx + 0, a50); _mm256_storeu_ps(dx + 5 * ldx + 8, a51);
+  _mm256_storeu_ps(dx + 6 * ldx + 0, a60); _mm256_storeu_ps(dx + 6 * ldx + 8, a61);
+  _mm256_storeu_ps(dx + 7 * ldx + 0, a70); _mm256_storeu_ps(dx + 7 * ldx + 8, a71);
+}
+
+template <bool Accum>
+__attribute__((noinline, target("avx2,fma,f16c"))) static void gemm_panel_4x16(int nc, int n, int ldx,
+                                                                               const float* __restrict dy,
+                                                                               const float* __restrict wp,
+                                                                               float* __restrict dx) {
+  __m256 a00 = Accum ? _mm256_loadu_ps(dx + 0 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a01 = Accum ? _mm256_loadu_ps(dx + 0 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a10 = Accum ? _mm256_loadu_ps(dx + 1 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a11 = Accum ? _mm256_loadu_ps(dx + 1 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a20 = Accum ? _mm256_loadu_ps(dx + 2 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a21 = Accum ? _mm256_loadu_ps(dx + 2 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a30 = Accum ? _mm256_loadu_ps(dx + 3 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a31 = Accum ? _mm256_loadu_ps(dx + 3 * ldx + 8) : _mm256_setzero_ps();
+  const float* y0 = dy + 0 * n;
+  const float* y1 = dy + 1 * n;
+  const float* y2 = dy + 2 * n;
+  const float* y3 = dy + 3 * n;
+  for (int r = 0; r < nc; r++) {
+    const __m256 w0 = _mm256_load_ps(wp + (size_t)r * 16 + 0);
+    const __m256 w1 = _mm256_load_ps(wp + (size_t)r * 16 + 8);
+    __m256 c;
+    c = _mm256_broadcast_ss(y0 + r); a00 = _mm256_fmadd_ps(c, w0, a00); a01 = _mm256_fmadd_ps(c, w1, a01);
+    c = _mm256_broadcast_ss(y1 + r); a10 = _mm256_fmadd_ps(c, w0, a10); a11 = _mm256_fmadd_ps(c, w1, a11);
+    c = _mm256_broadcast_ss(y2 + r); a20 = _mm256_fmadd_ps(c, w0, a20); a21 = _mm256_fmadd_ps(c, w1, a21);
+    c = _mm256_broadcast_ss(y3 + r); a30 = _mm256_fmadd_ps(c, w0, a30); a31 = _mm256_fmadd_ps(c, w1, a31);
+  }
+  _mm256_storeu_ps(dx + 0 * ldx + 0, a00); _mm256_storeu_ps(dx + 0 * ldx + 8, a01);
+  _mm256_storeu_ps(dx + 1 * ldx + 0, a10); _mm256_storeu_ps(dx + 1 * ldx + 8, a11);
+  _mm256_storeu_ps(dx + 2 * ldx + 0, a20); _mm256_storeu_ps(dx + 2 * ldx + 8, a21);
+  _mm256_storeu_ps(dx + 3 * ldx + 0, a30); _mm256_storeu_ps(dx + 3 * ldx + 8, a31);
+}
+
+template <bool Accum>
+__attribute__((noinline, target("avx2,fma,f16c"))) static void gemm_panel_2x16(int nc, int n, int ldx,
+                                                                               const float* __restrict dy,
+                                                                               const float* __restrict wp,
+                                                                               float* __restrict dx) {
+  __m256 a00 = Accum ? _mm256_loadu_ps(dx + 0 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a01 = Accum ? _mm256_loadu_ps(dx + 0 * ldx + 8) : _mm256_setzero_ps();
+  __m256 a10 = Accum ? _mm256_loadu_ps(dx + 1 * ldx + 0) : _mm256_setzero_ps();
+  __m256 a11 = Accum ? _mm256_loadu_ps(dx + 1 * ldx + 8) : _mm256_setzero_ps();
+  const float* y0 = dy;
+  const float* y1 = dy + n;
+  for (int r = 0; r < nc; r++) {
+    const __m256 w0 = _mm256_load_ps(wp + (size_t)r * 16 + 0);
+    const __m256 w1 = _mm256_load_ps(wp + (size_t)r * 16 + 8);
+    __m256 c0 = _mm256_broadcast_ss(y0 + r), c1 = _mm256_broadcast_ss(y1 + r);
+    a00 = _mm256_fmadd_ps(c0, w0, a00); a01 = _mm256_fmadd_ps(c0, w1, a01);
+    a10 = _mm256_fmadd_ps(c1, w0, a10); a11 = _mm256_fmadd_ps(c1, w1, a11);
+  }
+  _mm256_storeu_ps(dx + 0 * ldx + 0, a00); _mm256_storeu_ps(dx + 0 * ldx + 8, a01);
+  _mm256_storeu_ps(dx + 1 * ldx + 0, a10); _mm256_storeu_ps(dx + 1 * ldx + 8, a11);
+}
+
+template <bool Accum>
+__attribute__((noinline, target("avx2,fma,f16c"))) static void gemm_panel_1x16(int nc, const float* __restrict dy,
+                                                                               const float* __restrict wp,
+                                                                               float* __restrict dx) {
+  __m256 a0 = Accum ? _mm256_loadu_ps(dx + 0) : _mm256_setzero_ps();
+  __m256 a1 = Accum ? _mm256_loadu_ps(dx + 8) : _mm256_setzero_ps();
+  for (int r = 0; r < nc; r++) {
+    __m256 c = _mm256_broadcast_ss(dy + r);
+    a0 = _mm256_fmadd_ps(c, _mm256_load_ps(wp + (size_t)r * 16 + 0), a0);
+    a1 = _mm256_fmadd_ps(c, _mm256_load_ps(wp + (size_t)r * 16 + 8), a1);
+  }
+  _mm256_storeu_ps(dx + 0, a0);
+  _mm256_storeu_ps(dx + 8, a1);
+}
+
+template <bool Accum>
+__attribute__((noinline, target("avx2,fma,f16c"))) static void sft_dx_direct_m1_g2(
+    int n, int k, const float* __restrict dy, const uint8_t* __restrict wb, const float* __restrict wd,
+    float* __restrict dx, int g0, int g1) {
+  const int group_count = k / 32;
+  const size_t row_bytes = (size_t)k / 2;
+  const __m256i zero256 = _mm256_setzero_si256();
+  const __m128i nib_mask = _mm_set1_epi8(0x0F);
+  const __m256i lut_lo256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)kRawInt4Lo16));
+  const __m256i lut_hi256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)kRawInt4Hi16));
+  auto dec_fma = [&](const __m128i raw, float c_scalar, __m256& x0, __m256& x1, __m256& x2, __m256& x3) {
+    const __m256i v =
+        _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), nib_mask), _mm_and_si128(raw, nib_mask));
+    const __m256i bl = _mm256_shuffle_epi8(lut_lo256, v);
+    const __m256i bh = _mm256_shuffle_epi8(lut_hi256, v);
+    const __m256i u16a = _mm256_unpacklo_epi8(bl, bh), u16b = _mm256_unpackhi_epi8(bl, bh);
+    const __m256 c = _mm256_set1_ps(c_scalar);
+    x0 = _mm256_fmadd_ps(c, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16a)), x0);
+    x1 = _mm256_fmadd_ps(c, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16a)), x1);
+    x2 = _mm256_fmadd_ps(c, _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16b)), x2);
+    x3 = _mm256_fmadd_ps(c, _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16b)), x3);
+  };
+  auto store_row = [&](float* dst, __m256 v0, __m256 v1, __m256 v2, __m256 v3) {
+    if constexpr (Accum) {
+      alignas(32) float tmp[32];
+      store_kperm32_avx2(tmp, v0, v1, v2, v3);
+      for (int q = 0; q < 32; q += 8)
+        _mm256_storeu_ps(dst + q, _mm256_add_ps(_mm256_loadu_ps(dst + q), _mm256_load_ps(tmp + q)));
+    } else {
+      store_kperm32_avx2(dst, v0, v1, v2, v3);
+    }
+  };
+  int g = g0;
+  for (; g + 2 <= g1; g += 2) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    __m256 b0 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps(), b3 = _mm256_setzero_ps();
+    const uint8_t* bp = wb + (size_t)g * 16;
+    const float* dp = wd + g;
+    for (int ni = 0; ni < n; ni++, bp += row_bytes, dp += group_count) {
+      if (ni + 4 < n) _mm_prefetch((const char*)(bp + 4 * row_bytes), _MM_HINT_T0);
+      const float y = dy[ni];
+      const __m256i r01 = _mm256_loadu_si256((const __m256i*)bp);
+      dec_fma(_mm256_castsi256_si128(r01), y * dp[0], a0, a1, a2, a3);
+      dec_fma(_mm256_extracti128_si256(r01, 1), y * dp[1], b0, b1, b2, b3);
+    }
+    store_row(dx + (size_t)(g + 0) * 32, a0, a1, a2, a3);
+    store_row(dx + (size_t)(g + 1) * 32, b0, b1, b2, b3);
+  }
+  if (g < g1) {
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    const uint8_t* bp = wb + (size_t)g * 16;
+    const float* dp = wd + g;
+    for (int ni = 0; ni < n; ni++, bp += row_bytes, dp += group_count) {
+      if (ni + 4 < n) _mm_prefetch((const char*)(bp + 4 * row_bytes), _MM_HINT_T0);
+      dec_fma(_mm_loadu_si128((const __m128i*)bp), dy[ni] * dp[0], a0, a1, a2, a3);
+    }
+    store_row(dx + (size_t)g * 32, a0, a1, a2, a3);
+  }
+}
+
+template <int TB, bool Accum>
+__attribute__((noinline, target("avx2,fma,f16c"))) static void sft_dx_direct_tb(
+    int n, int k, const float* __restrict dy, const uint8_t* __restrict wb, const float* __restrict wd,
+    float* __restrict dx, int g0, int g1) {
+  const int group_count = k / 32;
+  const size_t row_bytes = (size_t)k / 2;
+  const __m256i zero256 = _mm256_setzero_si256();
+  const __m128i nib_mask = _mm_set1_epi8(0x0F);
+  const __m256i lut_lo256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)kRawInt4Lo16));
+  const __m256i lut_hi256 = _mm256_broadcastsi128_si256(_mm_load_si128((const __m128i*)kRawInt4Hi16));
+  for (int g = g0; g < g1; g++) {
+    if constexpr (TB == 8) {
+      alignas(32) float acc[8][32];
+      for (int t = 0; t < 8; t++) {
+        const __m256 z = _mm256_setzero_ps();
+        _mm256_store_ps(acc[t] + 0, z);
+        _mm256_store_ps(acc[t] + 8, z);
+        _mm256_store_ps(acc[t] + 16, z);
+        _mm256_store_ps(acc[t] + 24, z);
+      }
+      const uint8_t* bp = wb + (size_t)g * 16;
+      const float* dp = wd + g;
+      const float* yp = dy;
+      for (int ni = 0; ni < n; ni++, bp += row_bytes, dp += group_count, yp++) {
+        const __m128i raw = _mm_loadu_si128((const __m128i*)bp);
+        const __m256i v =
+            _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), nib_mask), _mm_and_si128(raw, nib_mask));
+        const __m256i bl = _mm256_shuffle_epi8(lut_lo256, v);
+        const __m256i bh = _mm256_shuffle_epi8(lut_hi256, v);
+        const __m256i u16a = _mm256_unpacklo_epi8(bl, bh), u16b = _mm256_unpackhi_epi8(bl, bh);
+        const __m256 w0 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16a));
+        const __m256 w1 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16a));
+        const __m256 w2 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16b));
+        const __m256 w3 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16b));
+        const float s = dp[0];
+        for (int t = 0; t < 8; t++) {
+          const __m256 c = _mm256_set1_ps(yp[(size_t)t * n] * s);
+          float* p = acc[t];
+          _mm256_store_ps(p + 0, _mm256_fmadd_ps(c, w0, _mm256_load_ps(p + 0)));
+          _mm256_store_ps(p + 8, _mm256_fmadd_ps(c, w1, _mm256_load_ps(p + 8)));
+          _mm256_store_ps(p + 16, _mm256_fmadd_ps(c, w2, _mm256_load_ps(p + 16)));
+          _mm256_store_ps(p + 24, _mm256_fmadd_ps(c, w3, _mm256_load_ps(p + 24)));
+        }
+      }
+      for (int t = 0; t < 8; t++) {
+        float* dst = dx + (size_t)t * k + (size_t)g * 32;
+        const __m256 v0 = _mm256_load_ps(acc[t] + 0), v1 = _mm256_load_ps(acc[t] + 8);
+        const __m256 v2 = _mm256_load_ps(acc[t] + 16), v3 = _mm256_load_ps(acc[t] + 24);
+        if constexpr (Accum) {
+          alignas(32) float tmp[32];
+          store_kperm32_avx2(tmp, v0, v1, v2, v3);
+          for (int q = 0; q < 32; q += 8)
+            _mm256_storeu_ps(dst + q, _mm256_add_ps(_mm256_loadu_ps(dst + q), _mm256_load_ps(tmp + q)));
+        } else {
+          store_kperm32_avx2(dst, v0, v1, v2, v3);
+        }
+      }
+      continue;
+    }
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps(), a22 = _mm256_setzero_ps(), a23 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps(), a32 = _mm256_setzero_ps(), a33 = _mm256_setzero_ps();
+    __m256 a40 = _mm256_setzero_ps(), a41 = _mm256_setzero_ps(), a42 = _mm256_setzero_ps(), a43 = _mm256_setzero_ps();
+    __m256 a50 = _mm256_setzero_ps(), a51 = _mm256_setzero_ps(), a52 = _mm256_setzero_ps(), a53 = _mm256_setzero_ps();
+    __m256 a60 = _mm256_setzero_ps(), a61 = _mm256_setzero_ps(), a62 = _mm256_setzero_ps(), a63 = _mm256_setzero_ps();
+    __m256 a70 = _mm256_setzero_ps(), a71 = _mm256_setzero_ps(), a72 = _mm256_setzero_ps(), a73 = _mm256_setzero_ps();
+    const uint8_t* bp = wb + (size_t)g * 16;
+    const float* dp = wd + g;
+    const float* yp = dy;
+    for (int ni = 0; ni < n; ni++, bp += row_bytes, dp += group_count, yp++) {
+      const __m128i raw = _mm_loadu_si128((const __m128i*)bp);
+      const __m256i v =
+          _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(raw, 4), nib_mask), _mm_and_si128(raw, nib_mask));
+      const __m256i bl = _mm256_shuffle_epi8(lut_lo256, v);
+      const __m256i bh = _mm256_shuffle_epi8(lut_hi256, v);
+      const __m256i u16a = _mm256_unpacklo_epi8(bl, bh), u16b = _mm256_unpackhi_epi8(bl, bh);
+      const __m256 w0 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16a));
+      const __m256 w1 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16a));
+      const __m256 w2 = _mm256_castsi256_ps(_mm256_unpacklo_epi16(zero256, u16b));
+      const __m256 w3 = _mm256_castsi256_ps(_mm256_unpackhi_epi16(zero256, u16b));
+      const float s = dp[0];
+      __m256 c;
+      c = _mm256_set1_ps(yp[0 * n] * s); a00 = _mm256_fmadd_ps(c, w0, a00); a01 = _mm256_fmadd_ps(c, w1, a01); a02 = _mm256_fmadd_ps(c, w2, a02); a03 = _mm256_fmadd_ps(c, w3, a03);
+      if constexpr (TB >= 2) { c = _mm256_set1_ps(yp[1 * n] * s); a10 = _mm256_fmadd_ps(c, w0, a10); a11 = _mm256_fmadd_ps(c, w1, a11); a12 = _mm256_fmadd_ps(c, w2, a12); a13 = _mm256_fmadd_ps(c, w3, a13); }
+      if constexpr (TB >= 3) { c = _mm256_set1_ps(yp[2 * n] * s); a20 = _mm256_fmadd_ps(c, w0, a20); a21 = _mm256_fmadd_ps(c, w1, a21); a22 = _mm256_fmadd_ps(c, w2, a22); a23 = _mm256_fmadd_ps(c, w3, a23); }
+      if constexpr (TB >= 4) { c = _mm256_set1_ps(yp[3 * n] * s); a30 = _mm256_fmadd_ps(c, w0, a30); a31 = _mm256_fmadd_ps(c, w1, a31); a32 = _mm256_fmadd_ps(c, w2, a32); a33 = _mm256_fmadd_ps(c, w3, a33); }
+      if constexpr (TB >= 5) { c = _mm256_set1_ps(yp[4 * n] * s); a40 = _mm256_fmadd_ps(c, w0, a40); a41 = _mm256_fmadd_ps(c, w1, a41); a42 = _mm256_fmadd_ps(c, w2, a42); a43 = _mm256_fmadd_ps(c, w3, a43); }
+      if constexpr (TB >= 6) { c = _mm256_set1_ps(yp[5 * n] * s); a50 = _mm256_fmadd_ps(c, w0, a50); a51 = _mm256_fmadd_ps(c, w1, a51); a52 = _mm256_fmadd_ps(c, w2, a52); a53 = _mm256_fmadd_ps(c, w3, a53); }
+      if constexpr (TB >= 7) { c = _mm256_set1_ps(yp[6 * n] * s); a60 = _mm256_fmadd_ps(c, w0, a60); a61 = _mm256_fmadd_ps(c, w1, a61); a62 = _mm256_fmadd_ps(c, w2, a62); a63 = _mm256_fmadd_ps(c, w3, a63); }
+      if constexpr (TB >= 8) { c = _mm256_set1_ps(yp[7 * n] * s); a70 = _mm256_fmadd_ps(c, w0, a70); a71 = _mm256_fmadd_ps(c, w1, a71); a72 = _mm256_fmadd_ps(c, w2, a72); a73 = _mm256_fmadd_ps(c, w3, a73); }
+    }
+    auto store_row = [&](float* dst, __m256 v0, __m256 v1, __m256 v2, __m256 v3) {
+      if constexpr (Accum) {
+        alignas(32) float tmp[32];
+        store_kperm32_avx2(tmp, v0, v1, v2, v3);
+        for (int q = 0; q < 32; q += 8)
+          _mm256_storeu_ps(dst + q, _mm256_add_ps(_mm256_loadu_ps(dst + q), _mm256_load_ps(tmp + q)));
+      } else {
+        store_kperm32_avx2(dst, v0, v1, v2, v3);
+      }
+    };
+    store_row(dx + 0 * k + g * 32, a00, a01, a02, a03);
+    if constexpr (TB >= 2) store_row(dx + 1 * k + g * 32, a10, a11, a12, a13);
+    if constexpr (TB >= 3) store_row(dx + 2 * k + g * 32, a20, a21, a22, a23);
+    if constexpr (TB >= 4) store_row(dx + 3 * k + g * 32, a30, a31, a32, a33);
+    if constexpr (TB >= 5) store_row(dx + 4 * k + g * 32, a40, a41, a42, a43);
+    if constexpr (TB >= 6) store_row(dx + 5 * k + g * 32, a50, a51, a52, a53);
+    if constexpr (TB >= 7) store_row(dx + 6 * k + g * 32, a60, a61, a62, a63);
+    if constexpr (TB >= 8) store_row(dx + 7 * k + g * 32, a70, a71, a72, a73);
+  }
+}
+
+template <bool Accum>
+static inline void sft_dx_rawint4_impl(int m, int n, int k, const float* __restrict dy, const uint8_t* __restrict wb,
+                                       const float* __restrict wd, float* __restrict dx, int g0, int g1) {
+  constexpr int NB = 128;
+  if (m == 1) {
+    sft_dx_direct_m1_g2<Accum>(n, k, dy, wb, wd, dx, g0, g1);
+    return;
+  }
+  if (m <= 8) {
+    switch (m) {
+      case 2: sft_dx_direct_tb<2, Accum>(n, k, dy, wb, wd, dx, g0, g1); return;
+      case 3: sft_dx_direct_tb<3, Accum>(n, k, dy, wb, wd, dx, g0, g1); return;
+      case 4: sft_dx_direct_tb<4, Accum>(n, k, dy, wb, wd, dx, g0, g1); return;
+      case 5: sft_dx_direct_tb<5, Accum>(n, k, dy, wb, wd, dx, g0, g1); return;
+      case 6: sft_dx_direct_tb<6, Accum>(n, k, dy, wb, wd, dx, g0, g1); return;
+      case 7: sft_dx_direct_tb<7, Accum>(n, k, dy, wb, wd, dx, g0, g1); return;
+      case 8: sft_dx_direct_tb<8, Accum>(n, k, dy, wb, wd, dx, g0, g1); return;
+      default: break;
+    }
+  }
+  const int group_count = k / 32;
+  const size_t row_bytes = (size_t)k / 2;
+  alignas(32) float wp0[NB * 16], wp1[NB * 16];
+  for (int g = g0; g < g1; g++) {
+    for (int nb = 0; nb < n; nb += NB) {
+      const int nc = std::min(NB, n - nb);
+      decode_panel_split16(nc, nb, g, group_count, row_bytes, wb, wd, wp0, wp1);
+      auto run_half = [&](float* wp, int col_off) {
+        int mb = 0;
+        if (nb == 0 && !Accum) {
+          for (; mb + 8 <= m; mb += 8)
+            gemm_panel_8x16<false>(nc, n, k, dy + (size_t)mb * n, wp, dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+          if (mb + 4 <= m) {
+            gemm_panel_4x16<false>(nc, n, k, dy + (size_t)mb * n, wp, dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+            mb += 4;
+          }
+          if (mb + 2 <= m) {
+            gemm_panel_2x16<false>(nc, n, k, dy + (size_t)mb * n, wp, dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+            mb += 2;
+          }
+          if (mb < m) {
+            gemm_panel_1x16<false>(nc, dy + (size_t)mb * n, wp, dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+          }
+        } else {
+          for (; mb + 8 <= m; mb += 8)
+            gemm_panel_8x16<true>(nc, n, k, dy + (size_t)mb * n + nb, wp,
+                                  dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+          if (mb + 4 <= m) {
+            gemm_panel_4x16<true>(nc, n, k, dy + (size_t)mb * n + nb, wp,
+                                  dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+            mb += 4;
+          }
+          if (mb + 2 <= m) {
+            gemm_panel_2x16<true>(nc, n, k, dy + (size_t)mb * n + nb, wp,
+                                  dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+            mb += 2;
+          }
+          if (mb < m) {
+            gemm_panel_1x16<true>(nc, dy + (size_t)mb * n + nb, wp, dx + (size_t)mb * k + (size_t)g * 32 + col_off);
+          }
+        }
+      };
+      run_half(wp0, 0);
+      run_half(wp1, 16);
+    }
+  }
+}
+
+// out[m, r] = scale * X[m, k](bf16, row stride ldx) @ A[r, k](bf16)^T; split over m
+static inline void sft_gemm_x_at(int m, int k, int r, const ggml_bf16_t* __restrict x, size_t ldx,
+                                 const ggml_bf16_t* __restrict a, float scale, float* __restrict out, int ith,
+                                 int nth) {
   auto [m0, m1] = split_range(m, ith, nth);
-  for (int mi = m0; mi < m1; mi++) {
+  int mi = m0;
+  for (; mi + 4 <= m1; mi += 4) {
+    const ggml_bf16_t* x0 = x + (size_t)(mi + 0) * ldx;
+    const ggml_bf16_t* x1 = x + (size_t)(mi + 1) * ldx;
+    const ggml_bf16_t* x2 = x + (size_t)(mi + 2) * ldx;
+    const ggml_bf16_t* x3 = x + (size_t)(mi + 3) * ldx;
+    int j = 0;
+    for (; j + 4 <= r; j += 4) {
+      const ggml_bf16_t* a0 = a + (size_t)(j + 0) * k;
+      const ggml_bf16_t* a1 = a + (size_t)(j + 1) * k;
+      const ggml_bf16_t* a2 = a + (size_t)(j + 2) * k;
+      const ggml_bf16_t* a3 = a + (size_t)(j + 3) * k;
+      __m256 c[4][4];
+      for (int p = 0; p < 4; p++)
+        for (int q = 0; q < 4; q++) c[p][q] = _mm256_setzero_ps();
+      int ki = 0;
+      for (; ki + 8 <= k; ki += 8) {
+        __m256 xv0 = load_bf16_to_fp32(x0 + ki), xv1 = load_bf16_to_fp32(x1 + ki);
+        __m256 xv2 = load_bf16_to_fp32(x2 + ki), xv3 = load_bf16_to_fp32(x3 + ki);
+        __m256 av0 = load_bf16_to_fp32(a0 + ki), av1 = load_bf16_to_fp32(a1 + ki);
+        __m256 av2 = load_bf16_to_fp32(a2 + ki), av3 = load_bf16_to_fp32(a3 + ki);
+        c[0][0] = _mm256_fmadd_ps(xv0, av0, c[0][0]); c[0][1] = _mm256_fmadd_ps(xv0, av1, c[0][1]);
+        c[0][2] = _mm256_fmadd_ps(xv0, av2, c[0][2]); c[0][3] = _mm256_fmadd_ps(xv0, av3, c[0][3]);
+        c[1][0] = _mm256_fmadd_ps(xv1, av0, c[1][0]); c[1][1] = _mm256_fmadd_ps(xv1, av1, c[1][1]);
+        c[1][2] = _mm256_fmadd_ps(xv1, av2, c[1][2]); c[1][3] = _mm256_fmadd_ps(xv1, av3, c[1][3]);
+        c[2][0] = _mm256_fmadd_ps(xv2, av0, c[2][0]); c[2][1] = _mm256_fmadd_ps(xv2, av1, c[2][1]);
+        c[2][2] = _mm256_fmadd_ps(xv2, av2, c[2][2]); c[2][3] = _mm256_fmadd_ps(xv2, av3, c[2][3]);
+        c[3][0] = _mm256_fmadd_ps(xv3, av0, c[3][0]); c[3][1] = _mm256_fmadd_ps(xv3, av1, c[3][1]);
+        c[3][2] = _mm256_fmadd_ps(xv3, av2, c[3][2]); c[3][3] = _mm256_fmadd_ps(xv3, av3, c[3][3]);
+      }
+      for (int p = 0; p < 4; p++)
+        for (int q = 0; q < 4; q++) {
+          float s = hsum_avx2(c[p][q]);
+          const ggml_bf16_t* xr = x + (size_t)(mi + p) * ldx;
+          const ggml_bf16_t* ar = a + (size_t)(j + q) * k;
+          for (int kt = ki; kt < k; kt++) s += GGML_BF16_TO_FP32(xr[kt]) * GGML_BF16_TO_FP32(ar[kt]);
+          out[(size_t)(mi + p) * r + (j + q)] = scale * s;
+        }
+    }
+    for (; j < r; j++) {
+      const ggml_bf16_t* ar = a + (size_t)j * k;
+      __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+      int ki = 0;
+      for (; ki + 8 <= k; ki += 8) {
+        __m256 av = load_bf16_to_fp32(ar + ki);
+        c0 = _mm256_fmadd_ps(load_bf16_to_fp32(x0 + ki), av, c0);
+        c1 = _mm256_fmadd_ps(load_bf16_to_fp32(x1 + ki), av, c1);
+        c2 = _mm256_fmadd_ps(load_bf16_to_fp32(x2 + ki), av, c2);
+        c3 = _mm256_fmadd_ps(load_bf16_to_fp32(x3 + ki), av, c3);
+      }
+      float s[4] = {hsum_avx2(c0), hsum_avx2(c1), hsum_avx2(c2), hsum_avx2(c3)};
+      for (; ki < k; ki++) {
+        float av = GGML_BF16_TO_FP32(ar[ki]);
+        s[0] += GGML_BF16_TO_FP32(x0[ki]) * av;
+        s[1] += GGML_BF16_TO_FP32(x1[ki]) * av;
+        s[2] += GGML_BF16_TO_FP32(x2[ki]) * av;
+        s[3] += GGML_BF16_TO_FP32(x3[ki]) * av;
+      }
+      for (int p = 0; p < 4; p++) out[(size_t)(mi + p) * r + j] = scale * s[p];
+    }
+  }
+  for (; mi < m1; mi++) {
     const ggml_bf16_t* xr = x + (size_t)mi * ldx;
-    for (int j = 0; j < r; j++) {
+    int j = 0;
+    for (; j + 4 <= r; j += 4) {
+      const ggml_bf16_t* a0 = a + (size_t)(j + 0) * k;
+      const ggml_bf16_t* a1 = a + (size_t)(j + 1) * k;
+      const ggml_bf16_t* a2 = a + (size_t)(j + 2) * k;
+      const ggml_bf16_t* a3 = a + (size_t)(j + 3) * k;
+      __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+      int ki = 0;
+      for (; ki + 8 <= k; ki += 8) {
+        __m256 xv = load_bf16_to_fp32(xr + ki);
+        c0 = _mm256_fmadd_ps(xv, load_bf16_to_fp32(a0 + ki), c0);
+        c1 = _mm256_fmadd_ps(xv, load_bf16_to_fp32(a1 + ki), c1);
+        c2 = _mm256_fmadd_ps(xv, load_bf16_to_fp32(a2 + ki), c2);
+        c3 = _mm256_fmadd_ps(xv, load_bf16_to_fp32(a3 + ki), c3);
+      }
+      float s[4] = {hsum_avx2(c0), hsum_avx2(c1), hsum_avx2(c2), hsum_avx2(c3)};
+      for (; ki < k; ki++) {
+        float xv = GGML_BF16_TO_FP32(xr[ki]);
+        s[0] += xv * GGML_BF16_TO_FP32(a0[ki]);
+        s[1] += xv * GGML_BF16_TO_FP32(a1[ki]);
+        s[2] += xv * GGML_BF16_TO_FP32(a2[ki]);
+        s[3] += xv * GGML_BF16_TO_FP32(a3[ki]);
+      }
+      for (int q = 0; q < 4; q++) out[(size_t)mi * r + (j + q)] = scale * s[q];
+    }
+    for (; j < r; j++) {
       const ggml_bf16_t* ar = a + (size_t)j * k;
       __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
       int ki = 0;
@@ -69,12 +576,99 @@ static inline void sft_gemm_x_at(int m, int k, int r, const ggml_bf16_t* x, size
   }
 }
 
-// out[m, r] = G[m, n](fp32) @ B[n, r](bf16)  computed as dot(G[i], Bt[j]) with Bt[r, n] fp32
-static inline void sft_gemm_g_bt(int m, int n, int r, const float* g, const float* bt, float* out, int ith, int nth) {
+// out[m, r] = G[m, n](fp32) @ B[n, r](bf16)  computed as dot(G[i], Bt[j]) with Bt[r, n] fp32; split over m
+static inline void sft_gemm_g_bt(int m, int n, int r, const float* __restrict g, const float* __restrict bt,
+                                 float* __restrict out, int ith, int nth) {
   auto [m0, m1] = split_range(m, ith, nth);
-  for (int mi = m0; mi < m1; mi++) {
+  int mi = m0;
+  for (; mi + 4 <= m1; mi += 4) {
+    const float* g0 = g + (size_t)(mi + 0) * n;
+    const float* g1 = g + (size_t)(mi + 1) * n;
+    const float* g2 = g + (size_t)(mi + 2) * n;
+    const float* g3 = g + (size_t)(mi + 3) * n;
+    int j = 0;
+    for (; j + 4 <= r; j += 4) {
+      const float* b0 = bt + (size_t)(j + 0) * n;
+      const float* b1 = bt + (size_t)(j + 1) * n;
+      const float* b2 = bt + (size_t)(j + 2) * n;
+      const float* b3 = bt + (size_t)(j + 3) * n;
+      __m256 c[4][4];
+      for (int p = 0; p < 4; p++)
+        for (int q = 0; q < 4; q++) c[p][q] = _mm256_setzero_ps();
+      int ni = 0;
+      for (; ni + 8 <= n; ni += 8) {
+        __m256 gv0 = _mm256_loadu_ps(g0 + ni), gv1 = _mm256_loadu_ps(g1 + ni);
+        __m256 gv2 = _mm256_loadu_ps(g2 + ni), gv3 = _mm256_loadu_ps(g3 + ni);
+        __m256 bv0 = _mm256_loadu_ps(b0 + ni), bv1 = _mm256_loadu_ps(b1 + ni);
+        __m256 bv2 = _mm256_loadu_ps(b2 + ni), bv3 = _mm256_loadu_ps(b3 + ni);
+        c[0][0] = _mm256_fmadd_ps(gv0, bv0, c[0][0]); c[0][1] = _mm256_fmadd_ps(gv0, bv1, c[0][1]);
+        c[0][2] = _mm256_fmadd_ps(gv0, bv2, c[0][2]); c[0][3] = _mm256_fmadd_ps(gv0, bv3, c[0][3]);
+        c[1][0] = _mm256_fmadd_ps(gv1, bv0, c[1][0]); c[1][1] = _mm256_fmadd_ps(gv1, bv1, c[1][1]);
+        c[1][2] = _mm256_fmadd_ps(gv1, bv2, c[1][2]); c[1][3] = _mm256_fmadd_ps(gv1, bv3, c[1][3]);
+        c[2][0] = _mm256_fmadd_ps(gv2, bv0, c[2][0]); c[2][1] = _mm256_fmadd_ps(gv2, bv1, c[2][1]);
+        c[2][2] = _mm256_fmadd_ps(gv2, bv2, c[2][2]); c[2][3] = _mm256_fmadd_ps(gv2, bv3, c[2][3]);
+        c[3][0] = _mm256_fmadd_ps(gv3, bv0, c[3][0]); c[3][1] = _mm256_fmadd_ps(gv3, bv1, c[3][1]);
+        c[3][2] = _mm256_fmadd_ps(gv3, bv2, c[3][2]); c[3][3] = _mm256_fmadd_ps(gv3, bv3, c[3][3]);
+      }
+      for (int p = 0; p < 4; p++)
+        for (int q = 0; q < 4; q++) {
+          float s = hsum_avx2(c[p][q]);
+          const float* gr = g + (size_t)(mi + p) * n;
+          const float* br = bt + (size_t)(j + q) * n;
+          for (int nt = ni; nt < n; nt++) s += gr[nt] * br[nt];
+          out[(size_t)(mi + p) * r + (j + q)] = s;
+        }
+    }
+    for (; j < r; j++) {
+      const float* br = bt + (size_t)j * n;
+      __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+      int ni = 0;
+      for (; ni + 8 <= n; ni += 8) {
+        __m256 bv = _mm256_loadu_ps(br + ni);
+        c0 = _mm256_fmadd_ps(_mm256_loadu_ps(g0 + ni), bv, c0);
+        c1 = _mm256_fmadd_ps(_mm256_loadu_ps(g1 + ni), bv, c1);
+        c2 = _mm256_fmadd_ps(_mm256_loadu_ps(g2 + ni), bv, c2);
+        c3 = _mm256_fmadd_ps(_mm256_loadu_ps(g3 + ni), bv, c3);
+      }
+      float s[4] = {hsum_avx2(c0), hsum_avx2(c1), hsum_avx2(c2), hsum_avx2(c3)};
+      for (; ni < n; ni++) {
+        float bv = br[ni];
+        s[0] += g0[ni] * bv;
+        s[1] += g1[ni] * bv;
+        s[2] += g2[ni] * bv;
+        s[3] += g3[ni] * bv;
+      }
+      for (int p = 0; p < 4; p++) out[(size_t)(mi + p) * r + j] = s[p];
+    }
+  }
+  for (; mi < m1; mi++) {
     const float* gr = g + (size_t)mi * n;
-    for (int j = 0; j < r; j++) {
+    int j = 0;
+    for (; j + 4 <= r; j += 4) {
+      const float* b0 = bt + (size_t)(j + 0) * n;
+      const float* b1 = bt + (size_t)(j + 1) * n;
+      const float* b2 = bt + (size_t)(j + 2) * n;
+      const float* b3 = bt + (size_t)(j + 3) * n;
+      __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
+      int ni = 0;
+      for (; ni + 8 <= n; ni += 8) {
+        __m256 gv = _mm256_loadu_ps(gr + ni);
+        c0 = _mm256_fmadd_ps(gv, _mm256_loadu_ps(b0 + ni), c0);
+        c1 = _mm256_fmadd_ps(gv, _mm256_loadu_ps(b1 + ni), c1);
+        c2 = _mm256_fmadd_ps(gv, _mm256_loadu_ps(b2 + ni), c2);
+        c3 = _mm256_fmadd_ps(gv, _mm256_loadu_ps(b3 + ni), c3);
+      }
+      float s[4] = {hsum_avx2(c0), hsum_avx2(c1), hsum_avx2(c2), hsum_avx2(c3)};
+      for (; ni < n; ni++) {
+        float gv = gr[ni];
+        s[0] += gv * b0[ni];
+        s[1] += gv * b1[ni];
+        s[2] += gv * b2[ni];
+        s[3] += gv * b3[ni];
+      }
+      for (int q = 0; q < 4; q++) out[(size_t)mi * r + (j + q)] = s[q];
+    }
+    for (; j < r; j++) {
       const float* br = bt + (size_t)j * n;
       __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps();
       int ni = 0;
@@ -90,10 +684,48 @@ static inline void sft_gemm_g_bt(int m, int n, int r, const float* g, const floa
 }
 
 // out[m, n](fp32) += scale * U[m, r](fp32) @ Bt[r, n](fp32); split over n
-static inline void sft_gemm_u_bt_acc(int m, int r, int n, const float* u, const float* bt, float scale, float* out,
-                                     int ith, int nth) {
+static inline void sft_gemm_u_bt_acc(int m, int r, int n, const float* __restrict u, const float* __restrict bt,
+                                     float scale, float* __restrict out, int ith, int nth) {
   auto [n0, n1] = split_range(n, ith, nth);
-  for (int mi = 0; mi < m; mi++) {
+  int mi = 0;
+  for (; mi + 4 <= m; mi += 4) {
+    const float* u0 = u + (size_t)(mi + 0) * r;
+    const float* u1 = u + (size_t)(mi + 1) * r;
+    const float* u2 = u + (size_t)(mi + 2) * r;
+    const float* u3 = u + (size_t)(mi + 3) * r;
+    float* o0 = out + (size_t)(mi + 0) * n;
+    float* o1 = out + (size_t)(mi + 1) * n;
+    float* o2 = out + (size_t)(mi + 2) * n;
+    float* o3 = out + (size_t)(mi + 3) * n;
+    int ni = n0;
+    for (; ni + 16 <= n1; ni += 16) {
+      __m256 a00 = _mm256_loadu_ps(o0 + ni), a01 = _mm256_loadu_ps(o0 + ni + 8);
+      __m256 a10 = _mm256_loadu_ps(o1 + ni), a11 = _mm256_loadu_ps(o1 + ni + 8);
+      __m256 a20 = _mm256_loadu_ps(o2 + ni), a21 = _mm256_loadu_ps(o2 + ni + 8);
+      __m256 a30 = _mm256_loadu_ps(o3 + ni), a31 = _mm256_loadu_ps(o3 + ni + 8);
+      for (int j = 0; j < r; j++) {
+        const float* br = bt + (size_t)j * n + ni;
+        const __m256 b0 = _mm256_loadu_ps(br), b1 = _mm256_loadu_ps(br + 8);
+        __m256 c0 = _mm256_set1_ps(scale * u0[j]); a00 = _mm256_fmadd_ps(c0, b0, a00); a01 = _mm256_fmadd_ps(c0, b1, a01);
+        __m256 c1 = _mm256_set1_ps(scale * u1[j]); a10 = _mm256_fmadd_ps(c1, b0, a10); a11 = _mm256_fmadd_ps(c1, b1, a11);
+        __m256 c2 = _mm256_set1_ps(scale * u2[j]); a20 = _mm256_fmadd_ps(c2, b0, a20); a21 = _mm256_fmadd_ps(c2, b1, a21);
+        __m256 c3 = _mm256_set1_ps(scale * u3[j]); a30 = _mm256_fmadd_ps(c3, b0, a30); a31 = _mm256_fmadd_ps(c3, b1, a31);
+      }
+      _mm256_storeu_ps(o0 + ni, a00); _mm256_storeu_ps(o0 + ni + 8, a01);
+      _mm256_storeu_ps(o1 + ni, a10); _mm256_storeu_ps(o1 + ni + 8, a11);
+      _mm256_storeu_ps(o2 + ni, a20); _mm256_storeu_ps(o2 + ni + 8, a21);
+      _mm256_storeu_ps(o3 + ni, a30); _mm256_storeu_ps(o3 + ni + 8, a31);
+    }
+    for (; ni < n1; ni++) {
+      for (int p = 0; p < 4; p++) {
+        const float* ur = u + (size_t)(mi + p) * r;
+        float s = out[(size_t)(mi + p) * n + ni];
+        for (int j = 0; j < r; j++) s += scale * ur[j] * bt[(size_t)j * n + ni];
+        out[(size_t)(mi + p) * n + ni] = s;
+      }
+    }
+  }
+  for (; mi < m; mi++) {
     const float* ur = u + (size_t)mi * r;
     float* orow = out + (size_t)mi * n;
     int ni = n0;
@@ -113,10 +745,48 @@ static inline void sft_gemm_u_bt_acc(int m, int r, int n, const float* u, const 
 }
 
 // out[m, k](fp32) += scale * V[m, r](fp32) @ A[r, k](bf16); split over k
-static inline void sft_gemm_v_a_acc(int m, int r, int k, const float* v, const ggml_bf16_t* a, float scale, float* out,
-                                    int ith, int nth) {
+static inline void sft_gemm_v_a_acc(int m, int r, int k, const float* __restrict v, const ggml_bf16_t* __restrict a,
+                                    float scale, float* __restrict out, int ith, int nth) {
   auto [k0, k1] = split_range(k, ith, nth);
-  for (int mi = 0; mi < m; mi++) {
+  int mi = 0;
+  for (; mi + 4 <= m; mi += 4) {
+    const float* v0 = v + (size_t)(mi + 0) * r;
+    const float* v1 = v + (size_t)(mi + 1) * r;
+    const float* v2 = v + (size_t)(mi + 2) * r;
+    const float* v3 = v + (size_t)(mi + 3) * r;
+    float* o0 = out + (size_t)(mi + 0) * k;
+    float* o1 = out + (size_t)(mi + 1) * k;
+    float* o2 = out + (size_t)(mi + 2) * k;
+    float* o3 = out + (size_t)(mi + 3) * k;
+    int ki = k0;
+    for (; ki + 16 <= k1; ki += 16) {
+      __m256 a00 = _mm256_loadu_ps(o0 + ki), a01 = _mm256_loadu_ps(o0 + ki + 8);
+      __m256 a10 = _mm256_loadu_ps(o1 + ki), a11 = _mm256_loadu_ps(o1 + ki + 8);
+      __m256 a20 = _mm256_loadu_ps(o2 + ki), a21 = _mm256_loadu_ps(o2 + ki + 8);
+      __m256 a30 = _mm256_loadu_ps(o3 + ki), a31 = _mm256_loadu_ps(o3 + ki + 8);
+      for (int j = 0; j < r; j++) {
+        const ggml_bf16_t* ar = a + (size_t)j * k + ki;
+        const __m256 b0 = load_bf16_to_fp32(ar), b1 = load_bf16_to_fp32(ar + 8);
+        __m256 c0 = _mm256_set1_ps(scale * v0[j]); a00 = _mm256_fmadd_ps(c0, b0, a00); a01 = _mm256_fmadd_ps(c0, b1, a01);
+        __m256 c1 = _mm256_set1_ps(scale * v1[j]); a10 = _mm256_fmadd_ps(c1, b0, a10); a11 = _mm256_fmadd_ps(c1, b1, a11);
+        __m256 c2 = _mm256_set1_ps(scale * v2[j]); a20 = _mm256_fmadd_ps(c2, b0, a20); a21 = _mm256_fmadd_ps(c2, b1, a21);
+        __m256 c3 = _mm256_set1_ps(scale * v3[j]); a30 = _mm256_fmadd_ps(c3, b0, a30); a31 = _mm256_fmadd_ps(c3, b1, a31);
+      }
+      _mm256_storeu_ps(o0 + ki, a00); _mm256_storeu_ps(o0 + ki + 8, a01);
+      _mm256_storeu_ps(o1 + ki, a10); _mm256_storeu_ps(o1 + ki + 8, a11);
+      _mm256_storeu_ps(o2 + ki, a20); _mm256_storeu_ps(o2 + ki + 8, a21);
+      _mm256_storeu_ps(o3 + ki, a30); _mm256_storeu_ps(o3 + ki + 8, a31);
+    }
+    for (; ki < k1; ki++) {
+      for (int p = 0; p < 4; p++) {
+        const float* vr = v + (size_t)(mi + p) * r;
+        float s = out[(size_t)(mi + p) * k + ki];
+        for (int j = 0; j < r; j++) s += scale * vr[j] * GGML_BF16_TO_FP32(a[(size_t)j * k + ki]);
+        out[(size_t)(mi + p) * k + ki] = s;
+      }
+    }
+  }
+  for (; mi < m; mi++) {
     const float* vr = v + (size_t)mi * r;
     float* orow = out + (size_t)mi * k;
     int ki = k0;
@@ -136,24 +806,142 @@ static inline void sft_gemm_v_a_acc(int m, int r, int k, const float* v, const g
 }
 
 // dB[n, r](fp32) += scale * G[m, n](fp32)^T @ U[m, r](fp32); split over n
-static inline void sft_gemm_gt_u_acc(int m, int n, int r, const float* g, const float* u, float scale, float* db,
-                                     int ith, int nth) {
+// 8x8 __m128 register-blocked SIMD (16 XMM accumulators) eliminates scalar inner loop.
+static inline void sft_gemm_gt_u_acc(int m, int n, int r, const float* __restrict g, const float* __restrict u,
+                                     float scale, float* __restrict db, int ith, int nth) {
   auto [n0, n1] = split_range(n, ith, nth);
-  for (int ni = n0; ni < n1; ni++) {
-    float* row = db + (size_t)ni * r;
-    for (int j = 0; j < r; j++) {
+  int j = 0;
+  for (; j + 8 <= r; j += 8) {
+    int ni = n0;
+    for (; ni + 8 <= n1; ni += 8) {
+      __m128 a00 = _mm_setzero_ps(), a01 = _mm_setzero_ps();
+      __m128 a10 = _mm_setzero_ps(), a11 = _mm_setzero_ps();
+      __m128 a20 = _mm_setzero_ps(), a21 = _mm_setzero_ps();
+      __m128 a30 = _mm_setzero_ps(), a31 = _mm_setzero_ps();
+      __m128 a40 = _mm_setzero_ps(), a41 = _mm_setzero_ps();
+      __m128 a50 = _mm_setzero_ps(), a51 = _mm_setzero_ps();
+      __m128 a60 = _mm_setzero_ps(), a61 = _mm_setzero_ps();
+      __m128 a70 = _mm_setzero_ps(), a71 = _mm_setzero_ps();
+      for (int mi = 0; mi < m; mi++) {
+        const float* gp = g + (size_t)mi * n + ni;
+        const __m128 g0 = _mm_loadu_ps(gp);
+        const __m128 g1 = _mm_loadu_ps(gp + 4);
+        const float* up = u + (size_t)mi * r + j;
+        const __m128 u0 = _mm_set1_ps(up[0]), u1 = _mm_set1_ps(up[1]);
+        const __m128 u2 = _mm_set1_ps(up[2]), u3 = _mm_set1_ps(up[3]);
+        const __m128 u4 = _mm_set1_ps(up[4]), u5 = _mm_set1_ps(up[5]);
+        const __m128 u6 = _mm_set1_ps(up[6]), u7 = _mm_set1_ps(up[7]);
+        a00 = _mm_fmadd_ps(g0, u0, a00); a01 = _mm_fmadd_ps(g1, u0, a01);
+        a10 = _mm_fmadd_ps(g0, u1, a10); a11 = _mm_fmadd_ps(g1, u1, a11);
+        a20 = _mm_fmadd_ps(g0, u2, a20); a21 = _mm_fmadd_ps(g1, u2, a21);
+        a30 = _mm_fmadd_ps(g0, u3, a30); a31 = _mm_fmadd_ps(g1, u3, a31);
+        a40 = _mm_fmadd_ps(g0, u4, a40); a41 = _mm_fmadd_ps(g1, u4, a41);
+        a50 = _mm_fmadd_ps(g0, u5, a50); a51 = _mm_fmadd_ps(g1, u5, a51);
+        a60 = _mm_fmadd_ps(g0, u6, a60); a61 = _mm_fmadd_ps(g1, u6, a61);
+        a70 = _mm_fmadd_ps(g0, u7, a70); a71 = _mm_fmadd_ps(g1, u7, a71);
+      }
+      _MM_TRANSPOSE4_PS(a00, a10, a20, a30);
+      _MM_TRANSPOSE4_PS(a01, a11, a21, a31);
+      _MM_TRANSPOSE4_PS(a40, a50, a60, a70);
+      _MM_TRANSPOSE4_PS(a41, a51, a61, a71);
+      const __m128 sc = _mm_set1_ps(scale);
+      auto add_scaled = [&](int d, __m128 v0, __m128 v1) {
+        float* p = db + (size_t)(ni + d) * r + j;
+        _mm_storeu_ps(p, _mm_fmadd_ps(sc, v0, _mm_loadu_ps(p)));
+        _mm_storeu_ps(p + 4, _mm_fmadd_ps(sc, v1, _mm_loadu_ps(p + 4)));
+      };
+      add_scaled(0, a00, a40); add_scaled(1, a10, a50);
+      add_scaled(2, a20, a60); add_scaled(3, a30, a70);
+      add_scaled(4, a01, a41); add_scaled(5, a11, a51);
+      add_scaled(6, a21, a61); add_scaled(7, a31, a71);
+    }
+    for (; ni < n1; ni++) {
+      __m256 acc = _mm256_setzero_ps();
+      for (int mi = 0; mi < m; mi++) {
+        acc = _mm256_fmadd_ps(_mm256_set1_ps(g[(size_t)mi * n + ni]), _mm256_loadu_ps(u + (size_t)mi * r + j), acc);
+      }
+      _mm256_storeu_ps(db + (size_t)ni * r + j,
+                       _mm256_fmadd_ps(_mm256_set1_ps(scale), acc, _mm256_loadu_ps(db + (size_t)ni * r + j)));
+    }
+  }
+  for (; j + 4 <= r; j += 4) {
+    int ni = n0;
+    for (; ni + 4 <= n1; ni += 4) {
+      __m128 a0 = _mm_setzero_ps(), a1 = _mm_setzero_ps(), a2 = _mm_setzero_ps(), a3 = _mm_setzero_ps();
+      for (int mi = 0; mi < m; mi++) {
+        const __m128 g0 = _mm_loadu_ps(g + (size_t)mi * n + ni);
+        const float* up = u + (size_t)mi * r + j;
+        a0 = _mm_fmadd_ps(g0, _mm_set1_ps(up[0]), a0);
+        a1 = _mm_fmadd_ps(g0, _mm_set1_ps(up[1]), a1);
+        a2 = _mm_fmadd_ps(g0, _mm_set1_ps(up[2]), a2);
+        a3 = _mm_fmadd_ps(g0, _mm_set1_ps(up[3]), a3);
+      }
+      _MM_TRANSPOSE4_PS(a0, a1, a2, a3);
+      const __m128 sc = _mm_set1_ps(scale);
+      _mm_storeu_ps(db + (size_t)(ni + 0) * r + j, _mm_fmadd_ps(sc, a0, _mm_loadu_ps(db + (size_t)(ni + 0) * r + j)));
+      _mm_storeu_ps(db + (size_t)(ni + 1) * r + j, _mm_fmadd_ps(sc, a1, _mm_loadu_ps(db + (size_t)(ni + 1) * r + j)));
+      _mm_storeu_ps(db + (size_t)(ni + 2) * r + j, _mm_fmadd_ps(sc, a2, _mm_loadu_ps(db + (size_t)(ni + 2) * r + j)));
+      _mm_storeu_ps(db + (size_t)(ni + 3) * r + j, _mm_fmadd_ps(sc, a3, _mm_loadu_ps(db + (size_t)(ni + 3) * r + j)));
+    }
+    for (; ni < n1; ni++) {
+      float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
+      for (int mi = 0; mi < m; mi++) {
+        float gv = g[(size_t)mi * n + ni];
+        const float* up = u + (size_t)mi * r + j;
+        s0 += gv * up[0]; s1 += gv * up[1]; s2 += gv * up[2]; s3 += gv * up[3];
+      }
+      float* p = db + (size_t)ni * r + j;
+      p[0] += scale * s0; p[1] += scale * s1; p[2] += scale * s2; p[3] += scale * s3;
+    }
+  }
+  for (; j < r; j++) {
+    for (int ni = n0; ni < n1; ni++) {
       float s = 0.f;
       for (int mi = 0; mi < m; mi++) s += g[(size_t)mi * n + ni] * u[(size_t)mi * r + j];
-      row[j] += scale * s;
+      db[(size_t)ni * r + j] += scale * s;
     }
   }
 }
 
 // dA[r, k](fp32) += scale * V[m, r](fp32)^T @ X[m, k](bf16, row stride ldx); split over k
-static inline void sft_gemm_vt_x_acc(int m, int r, int k, const float* v, const ggml_bf16_t* x, size_t ldx, float scale,
-                                     float* da, int ith, int nth) {
+static inline void sft_gemm_vt_x_acc(int m, int r, int k, const float* __restrict v, const ggml_bf16_t* __restrict x,
+                                     size_t ldx, float scale, float* __restrict da, int ith, int nth) {
   auto [k0, k1] = split_range(k, ith, nth);
-  for (int j = 0; j < r; j++) {
+  int j = 0;
+  for (; j + 4 <= r; j += 4) {
+    float* r0 = da + (size_t)(j + 0) * k;
+    float* r1 = da + (size_t)(j + 1) * k;
+    float* r2 = da + (size_t)(j + 2) * k;
+    float* r3 = da + (size_t)(j + 3) * k;
+    int ki = k0;
+    for (; ki + 16 <= k1; ki += 16) {
+      __m256 a00 = _mm256_loadu_ps(r0 + ki), a01 = _mm256_loadu_ps(r0 + ki + 8);
+      __m256 a10 = _mm256_loadu_ps(r1 + ki), a11 = _mm256_loadu_ps(r1 + ki + 8);
+      __m256 a20 = _mm256_loadu_ps(r2 + ki), a21 = _mm256_loadu_ps(r2 + ki + 8);
+      __m256 a30 = _mm256_loadu_ps(r3 + ki), a31 = _mm256_loadu_ps(r3 + ki + 8);
+      for (int mi = 0; mi < m; mi++) {
+        const float* vr = v + (size_t)mi * r + j;
+        const ggml_bf16_t* xr = x + (size_t)mi * ldx + ki;
+        const __m256 b0 = load_bf16_to_fp32(xr), b1 = load_bf16_to_fp32(xr + 8);
+        __m256 c0 = _mm256_set1_ps(scale * vr[0]); a00 = _mm256_fmadd_ps(c0, b0, a00); a01 = _mm256_fmadd_ps(c0, b1, a01);
+        __m256 c1 = _mm256_set1_ps(scale * vr[1]); a10 = _mm256_fmadd_ps(c1, b0, a10); a11 = _mm256_fmadd_ps(c1, b1, a11);
+        __m256 c2 = _mm256_set1_ps(scale * vr[2]); a20 = _mm256_fmadd_ps(c2, b0, a20); a21 = _mm256_fmadd_ps(c2, b1, a21);
+        __m256 c3 = _mm256_set1_ps(scale * vr[3]); a30 = _mm256_fmadd_ps(c3, b0, a30); a31 = _mm256_fmadd_ps(c3, b1, a31);
+      }
+      _mm256_storeu_ps(r0 + ki, a00); _mm256_storeu_ps(r0 + ki + 8, a01);
+      _mm256_storeu_ps(r1 + ki, a10); _mm256_storeu_ps(r1 + ki + 8, a11);
+      _mm256_storeu_ps(r2 + ki, a20); _mm256_storeu_ps(r2 + ki + 8, a21);
+      _mm256_storeu_ps(r3 + ki, a30); _mm256_storeu_ps(r3 + ki + 8, a31);
+    }
+    for (; ki < k1; ki++) {
+      for (int q = 0; q < 4; q++) {
+        float s = da[(size_t)(j + q) * k + ki];
+        for (int mi = 0; mi < m; mi++) s += scale * v[(size_t)mi * r + (j + q)] * GGML_BF16_TO_FP32(x[(size_t)mi * ldx + ki]);
+        da[(size_t)(j + q) * k + ki] = s;
+      }
+    }
+  }
+  for (; j < r; j++) {
     float* row = da + (size_t)j * k;
     int ki = k0;
     for (; ki + 8 <= k1; ki += 8) {
@@ -180,61 +968,25 @@ static inline void sft_transpose_b(int n, int r, const ggml_bf16_t* b, float* bt
 
 // ---------------------------------------------------------------------------
 // Base dX straight from the packed RAWINT4 forward weight:
-//   dX[m, k] = dY[m, n](fp32) @ W[n, k]   (W row-major packed signed int4,
+//   dX[m, k] (+)= dY[m, n](fp32) @ W[n, k]   (W row-major packed signed int4,
 //   dequantized as (nibble - 8) * group_scale)
-// Unlike MXFP4 the RAWINT4 nibbles are stored in linear k order (low nibble =
-// even column), so the decoded lanes already sit in column order and no
-// un-permute step is needed on store.  Each worker owns whole 32-column
-// groups of k; tokens are blocked by 8 like the MXFP4 kernel so one decoded
-// group feeds 8 x 4 accumulators.
+// Each worker owns whole 32-column groups of k. For m <= 4, a direct zero-spill
+// microkernel decodes via 16-byte LUTs and FMAs on the fly with an exact
+// in-register AVX2 un-permute. For m >= 5, each group is decoded into split L1d
+// panels (wp0[NB][16] + wp1[NB][16]) feeding zero-spill 8x16 / 4x16 / 2x16 / 1x16
+// AVX2 FMA microkernels.
 // ---------------------------------------------------------------------------
 static inline void sft_dx_rawint4(int m, int n, int k, const float* dy, GemmKernelAVX2RawInt4::BufferB& w, float* dx,
-                                  int ith, int nth) {
+                                  int ith, int nth, bool accumulate = false) {
   if (w.b == nullptr) throw std::runtime_error("sft_dx_rawint4: packed weight is null");
   if (w.k_group_size != 32 || (k % 32) != 0) throw std::runtime_error("sft_dx_rawint4 needs group-32 weights");
   const int group_count = k / 32;
   auto [g0, g1] = split_range(group_count, ith, nth);
-  if (g0 >= g1) return;
-  const size_t row_bytes = (size_t)k / 2;
-  constexpr int TB = 8;
-  alignas(32) float tmp[TB][32];
-
-  for (int mb = 0; mb < m; mb += TB) {
-    const int tcount = std::min(TB, m - mb);
-    for (int g = g0; g < g1; g++) {
-      __m256 acc[TB][4];
-      for (int t = 0; t < TB; t++)
-        for (int q = 0; q < 4; q++) acc[t][q] = _mm256_setzero_ps();
-      for (int ni = 0; ni < n; ni++) {
-        const uint8_t* w_row = w.b + (size_t)ni * row_bytes + (size_t)g * 16;
-        const float scale = w.d[(size_t)ni * group_count + g];
-        uint32_t p0, p1, p2, p3;
-        std::memcpy(&p0, w_row, sizeof(uint32_t));
-        std::memcpy(&p1, w_row + 4, sizeof(uint32_t));
-        std::memcpy(&p2, w_row + 8, sizeof(uint32_t));
-        std::memcpy(&p3, w_row + 12, sizeof(uint32_t));
-        const __m256 w0 = rawint4_dequant_8x4bit_unscaled(p0);
-        const __m256 w1 = rawint4_dequant_8x4bit_unscaled(p1);
-        const __m256 w2 = rawint4_dequant_8x4bit_unscaled(p2);
-        const __m256 w3 = rawint4_dequant_8x4bit_unscaled(p3);
-        for (int t = 0; t < tcount; t++) {
-          const __m256 c = _mm256_set1_ps(dy[(size_t)(mb + t) * n + ni] * scale);
-          acc[t][0] = _mm256_fmadd_ps(c, w0, acc[t][0]);
-          acc[t][1] = _mm256_fmadd_ps(c, w1, acc[t][1]);
-          acc[t][2] = _mm256_fmadd_ps(c, w2, acc[t][2]);
-          acc[t][3] = _mm256_fmadd_ps(c, w3, acc[t][3]);
-        }
-      }
-      // nibbles are already in linear column order inside the group
-      for (int t = 0; t < tcount; t++) {
-        _mm256_store_ps(tmp[t], acc[t][0]);
-        _mm256_store_ps(tmp[t] + 8, acc[t][1]);
-        _mm256_store_ps(tmp[t] + 16, acc[t][2]);
-        _mm256_store_ps(tmp[t] + 24, acc[t][3]);
-        float* dst = dx + (size_t)(mb + t) * k + (size_t)g * 32;
-        for (int j = 0; j < 32; j++) dst[j] = tmp[t][j];
-      }
-    }
+  if (m <= 0 || g0 >= g1) return;
+  if (accumulate) {
+    sft_dx_rawint4_impl<true>(m, n, k, dy, w.b, w.d, dx, g0, g1);
+  } else {
+    sft_dx_rawint4_impl<false>(m, n, k, dy, w.b, w.d, dx, g0, g1);
   }
 }
 
@@ -775,6 +1527,8 @@ class AVX2_SFT_RAWINT4_MOE_TP : public AVX2_RAW_INT4_MOE_TP<T> {
     {
       const float L = config_.swiglu_limit;
       const bool use_limit = L > 0.0f;
+      const __m256 vlim = _mm256_set1_ps(L), vnlim = _mm256_set1_ps(-L), vone = _mm256_set1_ps(1.f);
+      const __m256i vbit1 = _mm256_set1_epi32(1), vbit2 = _mm256_set1_epi32(2);
       pool->do_work_stealing_job(
           activated, nullptr,
           [&](int t) {
@@ -786,14 +1540,46 @@ class AVX2_SFT_RAWINT4_MOE_TP : public AVX2_RAW_INT4_MOE_TP<T> {
             const float* gh = gh_ + base;
             float* gg = gg_ + base;
             float* gu = gu_ + base;
-            for (size_t i = 0; i < total; i++) {
+            size_t i = 0;
+            if (use_limit) {
+              for (; i + 8 <= total; i += 8) {
+                const __m256 graw = load_bf16_to_fp32(g + i);
+                const __m256 uraw = load_bf16_to_fp32(u + i);
+                const __m256 gv = _mm256_min_ps(graw, vlim);
+                const __m256 uv = _mm256_min_ps(_mm256_max_ps(uraw, vnlim), vlim);
+                const __m256 ghv = _mm256_loadu_ps(gh + i);
+                const __m256 sig =
+                    _mm256_div_ps(vone, _mm256_add_ps(vone, exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), gv))));
+                const __m256 silu = _mm256_mul_ps(gv, sig);
+                const __m256 dsilu = _mm256_mul_ps(sig, _mm256_fmadd_ps(gv, _mm256_sub_ps(vone, sig), vone));
+                int32_t mbuf[8];
+                for (int q = 0; q < 8; ++q) mbuf[q] = cache.clamp_grad_mask[base + i + q];
+                const __m256i mv = _mm256_loadu_si256((const __m256i*)mbuf);
+                const __m256 gmask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(mv, vbit1), vbit1));
+                const __m256 umask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(mv, vbit2), vbit2));
+                _mm256_storeu_ps(gg + i, _mm256_and_ps(gmask, _mm256_mul_ps(_mm256_mul_ps(ghv, uv), dsilu)));
+                _mm256_storeu_ps(gu + i, _mm256_and_ps(umask, _mm256_mul_ps(ghv, silu)));
+              }
+            } else {
+              for (; i + 8 <= total; i += 8) {
+                const __m256 gv = load_bf16_to_fp32(g + i);
+                const __m256 uv = load_bf16_to_fp32(u + i);
+                const __m256 ghv = _mm256_loadu_ps(gh + i);
+                const __m256 sig =
+                    _mm256_div_ps(vone, _mm256_add_ps(vone, exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), gv))));
+                const __m256 silu = _mm256_mul_ps(gv, sig);
+                const __m256 dsilu = _mm256_mul_ps(sig, _mm256_fmadd_ps(gv, _mm256_sub_ps(vone, sig), vone));
+                _mm256_storeu_ps(gg + i, _mm256_mul_ps(_mm256_mul_ps(ghv, uv), dsilu));
+                _mm256_storeu_ps(gu + i, _mm256_mul_ps(ghv, silu));
+              }
+            }
+            for (; i < total; i++) {
               const float graw = GGML_BF16_TO_FP32(g[i]), uraw = GGML_BF16_TO_FP32(u[i]);
               const float gv = use_limit ? std::min(graw, L) : graw;
               const float uv = use_limit ? std::min(std::max(uraw, -L), L) : uraw;
               const float sig = sigmoid_scalar(gv);
               const float silu = gv * sig;
               const float dsilu = sig * (1.f + gv * (1.f - sig));
-              // Use the FP32 forward comparisons: BF16 rounding can move an out-of-range value onto the clamp boundary.
               const uint8_t mask = use_limit ? cache.clamp_grad_mask[base + i] : 3;
               gg[i] = (mask & 1) ? gh[i] * uv * dsilu : 0.f;
               gu[i] = (mask & 2) ? gh[i] * silu : 0.f;
@@ -813,12 +1599,7 @@ class AVX2_SFT_RAWINT4_MOE_TP : public AVX2_RAW_INT4_MOE_TP<T> {
             const int m = cache.local_num[e];
             float* gx = gx_ + (size_t)row_offset[e] * K;
             sft_rawint4::sft_dx_rawint4(m, N, K, gg_ + (size_t)row_offset[e] * N, *gate_bb_[e], gx, ith, nth);
-            sft_rawint4::sft_dx_rawint4(m, N, K, gu_ + (size_t)row_offset[e] * N, *up_bb_[e],
-                                        gx2_ + (size_t)row_offset[e] * K, ith, nth);
-            auto [g0, g1] = split_range(K / 32, ith, nth);  // the dX kernel's own column split
-            for (int mi = 0; mi < m; mi++)
-              for (int c = g0 * 32; c < g1 * 32; c++)
-                gx[(size_t)mi * K + c] += gx2_[((size_t)row_offset[e] + mi) * K + c];
+            sft_rawint4::sft_dx_rawint4(m, N, K, gu_ + (size_t)row_offset[e] * N, *up_bb_[e], gx, ith, nth, true);
           },
           nullptr);
       if (has_lora()) {
@@ -954,10 +1735,10 @@ class AVX2_SFT_RAWINT4_MOE_TP : public AVX2_RAW_INT4_MOE_TP<T> {
   float *u_gate_ = nullptr, *u_up_ = nullptr, *u_down_ = nullptr;
   size_t work_tokens_ = 0;
   // backward working buffers
-  std::vector<float> gy_s_, gh_s_, gg_s_, gu_s_, gx_s_, gx2_s_, v_s_, vg_s_, vu_s_, dbg_s_, dbu_s_, da_s_;
+  std::vector<float> gy_s_, gh_s_, gg_s_, gu_s_, gx_s_, v_s_, vg_s_, vu_s_, dbg_s_, dbu_s_, da_s_;
   std::vector<ggml_bf16_t> x_rows_s_;
-  float *gy_ = nullptr, *gh_ = nullptr, *gg_ = nullptr, *gu_ = nullptr, *gx_ = nullptr, *gx2_ = nullptr, *v_ = nullptr,
-        *vg_ = nullptr, *vu_ = nullptr, *dbg_tmp_ = nullptr, *dbu_tmp_ = nullptr, *da_tmp_ = nullptr;
+  float *gy_ = nullptr, *gh_ = nullptr, *gg_ = nullptr, *gu_ = nullptr, *gx_ = nullptr, *v_ = nullptr, *vg_ = nullptr,
+        *vu_ = nullptr, *dbg_tmp_ = nullptr, *dbu_tmp_ = nullptr, *da_tmp_ = nullptr;
   ggml_bf16_t* x_rows_ = nullptr;
   size_t bwd_tokens_ = 0;
   std::vector<ForwardCache> cache_stack_;
@@ -1067,7 +1848,6 @@ class AVX2_SFT_RAWINT4_MOE_TP : public AVX2_RAW_INT4_MOE_TP<T> {
     gg_s_.resize(tt * N);
     gu_s_.resize(tt * N);
     gx_s_.resize(tt * K);
-    gx2_s_.resize(tt * K);
     v_s_.resize(tt * r);
     vg_s_.resize(tt * r);
     vu_s_.resize(tt * r);
@@ -1082,7 +1862,6 @@ class AVX2_SFT_RAWINT4_MOE_TP : public AVX2_RAW_INT4_MOE_TP<T> {
     gg_ = gg_s_.data();
     gu_ = gu_s_.data();
     gx_ = gx_s_.data();
-    gx2_ = gx2_s_.data();
     v_ = v_s_.data();
     vg_ = vg_s_.data();
     vu_ = vu_s_.data();
