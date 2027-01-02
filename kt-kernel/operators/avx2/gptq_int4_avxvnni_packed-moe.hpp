@@ -56,16 +56,18 @@
 
 #if defined(__GNUC__) || defined(__clang__)
 #define KT_AVXVNNI256_PACKED_TARGET __attribute__((target("avx2,avxvnni,fma,f16c")))
+#define KT_AVXVNNI256_PACKED_INLINE __attribute__((target("avx2,avxvnni,fma,f16c"), always_inline))
 #else
 #define KT_AVXVNNI256_PACKED_TARGET
+#define KT_AVXVNNI256_PACKED_INLINE
 #endif
 
 namespace avxvnni_packed {
 
 static constexpr int MAX_SUPPORTED_GROUP_SIZE = 2048;
-static constexpr int MAX_TMP_ROW = 2048;  // staging threshold: k <= 2048 stages in L1 stack buffers, larger k in heap
+static constexpr int MAX_TMP_ROW = 2048;  // L1d group-tile budget (8 rows x 2048 B = 16 KiB)
 
-KT_AVXVNNI256_PACKED_TARGET
+KT_AVXVNNI256_PACKED_INLINE
 static inline float hmax_ps(__m256 v) {
   __m128 lo = _mm256_castps256_ps128(v);
   __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -78,7 +80,7 @@ static inline float hmax_ps(__m256 v) {
 // Unpack 4 consecutive int32 words (32 nibbles, GPTQ LSB-first) into one __m256i
 // of 32 s8 lanes = (nibble - 8), ready for dpbusd's b operand. No row-sum
 // accumulation here (the load-time c2 table carries it).
-KT_AVXVNNI256_PACKED_TARGET
+KT_AVXVNNI256_PACKED_INLINE
 static inline __m256i unpack_4words_to_s8_nosad(const int32_t* qwords) {
   const __m128i MASK = _mm_set1_epi8(0x0F);
   __m128i w = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qwords));
@@ -90,7 +92,7 @@ static inline __m256i unpack_4words_to_s8_nosad(const int32_t* qwords) {
   return _mm256_sub_epi8(nibs, _mm256_set1_epi8(8));
 }
 
-KT_AVXVNNI256_PACKED_TARGET
+KT_AVXVNNI256_PACKED_INLINE
 static inline float hsum_ps(__m256 v) {
   __m128 lo = _mm256_castps256_ps128(v);
   __m128 hi = _mm256_extractf128_ps(v, 1);
@@ -98,6 +100,20 @@ static inline float hsum_ps(__m256 v) {
   s = _mm_hadd_ps(s, s);
   s = _mm_hadd_ps(s, s);
   return _mm_cvtss_f32(s);
+}
+
+KT_AVXVNNI256_PACKED_INLINE
+static inline __m128i hsum4_epi32_packed(__m256i a0, __m256i a1, __m256i a2, __m256i a3) {
+  __m256i t0 = _mm256_unpacklo_epi32(a0, a1);
+  __m256i t1 = _mm256_unpackhi_epi32(a0, a1);
+  __m256i t2 = _mm256_unpacklo_epi32(a2, a3);
+  __m256i t3 = _mm256_unpackhi_epi32(a2, a3);
+  __m256i s01 = _mm256_add_epi32(t0, t1);
+  __m256i s23 = _mm256_add_epi32(t2, t3);
+  __m256i lo = _mm256_unpacklo_epi64(s01, s23);
+  __m256i hi = _mm256_unpackhi_epi64(s01, s23);
+  __m256i sum = _mm256_add_epi32(lo, hi);
+  return _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
 }
 
 // Per-group activation quantization for a bf16 source row (run once per
@@ -110,15 +126,20 @@ KT_AVXVNNI256_PACKED_TARGET
 static inline void quantize_bf16_to_u8_pg(const ggml_bf16_t* x, uint8_t* out_u8, float* scales_out, int k,
                                           int group_size) {
   const __m256 ABS_MASK = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+  const __m256i zero256 = _mm256_setzero_si256();
+  const __m256i zp = _mm256_set1_epi32(128);
+  const __m256i vmax_i32 = _mm256_set1_epi32(255);
+  const __m256i perm_idx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
   const int num_groups = k / group_size;
   for (int g = 0; g < num_groups; g++) {
     const ggml_bf16_t* sg = x + (int64_t)g * group_size;
-    float max_abs = 0.0f;
+    __m256 vmax = _mm256_setzero_ps();
     int i = 0;
     for (; i + 8 <= group_size; i += 8) {
       __m256 v = avx2::load_bf16_to_fp32(sg + i);
-      max_abs = std::max(max_abs, hmax_ps(_mm256_and_ps(v, ABS_MASK)));
+      vmax = _mm256_max_ps(vmax, _mm256_and_ps(v, ABS_MASK));
     }
+    float max_abs = hmax_ps(vmax);
     for (; i < group_size; i++) {
       max_abs = std::max(max_abs, std::fabs(GGML_BF16_TO_FP32(sg[i])));
     }
@@ -131,17 +152,22 @@ static inline void quantize_bf16_to_u8_pg(const ggml_bf16_t* x, uint8_t* out_u8,
     scales_out[g] = scale;
     const float inv = 1.0f / scale;
     const __m256 inv_v = _mm256_set1_ps(inv);
-    __m256i zp = _mm256_set1_epi32(128);
-    i = 0;
     uint8_t* dg = out_u8 + (int64_t)g * group_size;
+    auto quant8_i32 = [&](const ggml_bf16_t* p) -> __m256i {
+      __m256 v = avx2::load_bf16_to_fp32(p);
+      __m256 rounded = _mm256_round_ps(_mm256_mul_ps(v, inv_v), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+      __m256i vi = _mm256_add_epi32(_mm256_cvtps_epi32(rounded), zp);
+      return _mm256_min_epi32(_mm256_max_epi32(vi, zero256), vmax_i32);
+    };
+    i = 0;
+    for (; i + 32 <= group_size; i += 32) {
+      __m256i p01 = _mm256_packs_epi32(quant8_i32(sg + i), quant8_i32(sg + i + 8));
+      __m256i p23 = _mm256_packs_epi32(quant8_i32(sg + i + 16), quant8_i32(sg + i + 24));
+      __m256i pk = _mm256_permutevar8x32_epi32(_mm256_packus_epi16(p01, p23), perm_idx);
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dg + i), pk);
+    }
     for (; i + 8 <= group_size; i += 8) {
-      __m256 v = avx2::load_bf16_to_fp32(sg + i);
-      __m256 scaled = _mm256_mul_ps(v, inv_v);
-      __m256 rounded = _mm256_round_ps(scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-      __m256i vi = _mm256_cvtps_epi32(rounded);
-      vi = _mm256_add_epi32(vi, zp);
-      vi = _mm256_max_epi32(vi, _mm256_setzero_si256());
-      vi = _mm256_min_epi32(vi, _mm256_set1_epi32(255));
+      __m256i vi = quant8_i32(sg + i);
       __m128i lo32 = _mm256_castsi256_si128(vi);
       __m128i hi32 = _mm256_extracti128_si256(vi, 1);
       __m128i packed16 = _mm_packus_epi32(lo32, hi32);
@@ -157,22 +183,134 @@ static inline void quantize_bf16_to_u8_pg(const ggml_bf16_t* x, uint8_t* out_u8,
 
 constexpr int IKJ_N8_NR = 8;
 
-// Per-jb staging: unpack the 8 weight rows of one output block into tmp (8
-// rows of k bytes each, row stride tmp_stride) once, reused by all m
-// activation rows.
+// Unpack a K-group tile of 8 weight rows into L1d-resident w_tmp (8 x tmp_stride)
+// and gather the per-group scales/c2 into contiguous [16][8] tables.
 KT_AVXVNNI256_PACKED_TARGET
-static inline void unpack_jb_to_tmp(const int32_t* const* qwr, uint8_t* tmp_base, size_t tmp_stride, int num_groups,
-                                    int lanes_per_group, int group_size, int words_per_group) {
-  for (int j = 0; j < IKJ_N8_NR; j++) {
-    const int32_t* qwj = qwr[j];
-    uint8_t* tmpj = tmp_base + (size_t)j * tmp_stride;
-    for (int g_idx = 0; g_idx < num_groups; g_idx++) {
-      for (int lane = 0; lane < lanes_per_group; lane++) {
-        __m256i u = unpack_4words_to_s8_nosad(qwj + g_idx * words_per_group + lane * 4);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(tmpj + g_idx * group_size + lane * 32), u);
+static void unpack_8rows_tile(const int32_t* const qwr[IKJ_N8_NR], const float* const scr[IKJ_N8_NR],
+                              const float* const c2r[IKJ_N8_NR], int g_start, int gcnt, int words_per_group,
+                              int lanes_per_group, int group_size, uint8_t* w_tmp, size_t tmp_stride,
+                              float sc_buf[16][IKJ_N8_NR], float c2_buf[16][IKJ_N8_NR]) {
+  for (int j = 0; j < IKJ_N8_NR; ++j) {
+    const int32_t* src_base = qwr[j] + (size_t)g_start * words_per_group;
+    uint8_t* dst_base = w_tmp + (size_t)j * tmp_stride;
+    const float* s_src = scr[j] + g_start;
+    const float* c_src = c2r[j] + g_start;
+    for (int gi = 0; gi < gcnt; ++gi) {
+      sc_buf[gi][j] = s_src[gi];
+      c2_buf[gi][j] = c_src[gi];
+      const int32_t* src = src_base + (size_t)gi * words_per_group;
+      uint8_t* dst = dst_base + (size_t)gi * group_size;
+      for (int lane = 0; lane < lanes_per_group; ++lane) {
+        __m256i u = unpack_4words_to_s8_nosad(src + lane * 4);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(dst + lane * 32), u);
       }
     }
   }
+}
+
+// Single-token decode path: unpacks 8 weight rows on the fly in registers
+// without writing or reading an intermediate staging buffer.
+KT_AVXVNNI256_PACKED_TARGET
+static void uk_m1_fused(int num_groups, int lanes_per_group, int words_per_group, const int32_t* const qwr[IKJ_N8_NR],
+                        const float* const scr[IKJ_N8_NR], const float* const c2r[IKJ_N8_NR], const uint8_t* xm,
+                        const float* sxa, float* c_dst) {
+  __m256 fp0 = _mm256_setzero_ps(), fp1 = _mm256_setzero_ps(), fp2 = _mm256_setzero_ps(), fp3 = _mm256_setzero_ps();
+  __m256 fp4 = _mm256_setzero_ps(), fp5 = _mm256_setzero_ps(), fp6 = _mm256_setzero_ps(), fp7 = _mm256_setzero_ps();
+  float rc0 = 0.0f, rc1 = 0.0f, rc2 = 0.0f, rc3 = 0.0f, rc4 = 0.0f, rc5 = 0.0f, rc6 = 0.0f, rc7 = 0.0f;
+  for (int g = 0; g < num_groups; ++g) {
+    const float sg = sxa[g];
+    __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256();
+    __m256i acc2 = _mm256_setzero_si256(), acc3 = _mm256_setzero_si256();
+    __m256i acc4 = _mm256_setzero_si256(), acc5 = _mm256_setzero_si256();
+    __m256i acc6 = _mm256_setzero_si256(), acc7 = _mm256_setzero_si256();
+    const uint8_t* xg = xm + (size_t)g * (lanes_per_group * 32);
+    const int32_t* p0 = qwr[0] + (size_t)g * words_per_group;
+    const int32_t* p1 = qwr[1] + (size_t)g * words_per_group;
+    const int32_t* p2 = qwr[2] + (size_t)g * words_per_group;
+    const int32_t* p3 = qwr[3] + (size_t)g * words_per_group;
+    const int32_t* p4 = qwr[4] + (size_t)g * words_per_group;
+    const int32_t* p5 = qwr[5] + (size_t)g * words_per_group;
+    const int32_t* p6 = qwr[6] + (size_t)g * words_per_group;
+    const int32_t* p7 = qwr[7] + (size_t)g * words_per_group;
+    for (int lane = 0; lane < lanes_per_group; ++lane) {
+      const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg + lane * 32));
+      acc0 = _mm256_dpbusd_epi32(acc0, av, unpack_4words_to_s8_nosad(p0 + lane * 4));
+      acc1 = _mm256_dpbusd_epi32(acc1, av, unpack_4words_to_s8_nosad(p1 + lane * 4));
+      acc2 = _mm256_dpbusd_epi32(acc2, av, unpack_4words_to_s8_nosad(p2 + lane * 4));
+      acc3 = _mm256_dpbusd_epi32(acc3, av, unpack_4words_to_s8_nosad(p3 + lane * 4));
+      acc4 = _mm256_dpbusd_epi32(acc4, av, unpack_4words_to_s8_nosad(p4 + lane * 4));
+      acc5 = _mm256_dpbusd_epi32(acc5, av, unpack_4words_to_s8_nosad(p5 + lane * 4));
+      acc6 = _mm256_dpbusd_epi32(acc6, av, unpack_4words_to_s8_nosad(p6 + lane * 4));
+      acc7 = _mm256_dpbusd_epi32(acc7, av, unpack_4words_to_s8_nosad(p7 + lane * 4));
+    }
+    fp0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc0), _mm256_set1_ps(sg * scr[0][g]), fp0);
+    fp1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc1), _mm256_set1_ps(sg * scr[1][g]), fp1);
+    fp2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc2), _mm256_set1_ps(sg * scr[2][g]), fp2);
+    fp3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc3), _mm256_set1_ps(sg * scr[3][g]), fp3);
+    fp4 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc4), _mm256_set1_ps(sg * scr[4][g]), fp4);
+    fp5 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc5), _mm256_set1_ps(sg * scr[5][g]), fp5);
+    fp6 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc6), _mm256_set1_ps(sg * scr[6][g]), fp6);
+    fp7 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc7), _mm256_set1_ps(sg * scr[7][g]), fp7);
+    rc0 += sg * c2r[0][g];
+    rc1 += sg * c2r[1][g];
+    rc2 += sg * c2r[2][g];
+    rc3 += sg * c2r[3][g];
+    rc4 += sg * c2r[4][g];
+    rc5 += sg * c2r[5][g];
+    rc6 += sg * c2r[6][g];
+    rc7 += sg * c2r[7][g];
+  }
+  c_dst[0] = hsum_ps(fp0) - rc0;
+  c_dst[1] = hsum_ps(fp1) - rc1;
+  c_dst[2] = hsum_ps(fp2) - rc2;
+  c_dst[3] = hsum_ps(fp3) - rc3;
+  c_dst[4] = hsum_ps(fp4) - rc4;
+  c_dst[5] = hsum_ps(fp5) - rc5;
+  c_dst[6] = hsum_ps(fp6) - rc6;
+  c_dst[7] = hsum_ps(fp7) - rc7;
+}
+
+// Multi-token path: 1x8 L1d-tiled dpbusd with vectorized 8-way hsum and
+// contiguous pre-gathered scale/c2 FMA accumulation.
+KT_AVXVNNI256_PACKED_TARGET
+static void uk_1x8_packed(int g_start, int gcnt, int gs, int lanes_per_group, const uint8_t* w_tmp, size_t tmp_stride,
+                          const uint8_t* a_row, const float* sxa, const float sc_buf[16][IKJ_N8_NR],
+                          const float c2_buf[16][IKJ_N8_NR], float* c_dst, bool first_chunk) {
+  __m256 cv = first_chunk ? _mm256_setzero_ps() : _mm256_loadu_ps(c_dst);
+  const uint8_t* b0 = w_tmp + 0 * tmp_stride;
+  const uint8_t* b1 = w_tmp + 1 * tmp_stride;
+  const uint8_t* b2 = w_tmp + 2 * tmp_stride;
+  const uint8_t* b3 = w_tmp + 3 * tmp_stride;
+  const uint8_t* b4 = w_tmp + 4 * tmp_stride;
+  const uint8_t* b5 = w_tmp + 5 * tmp_stride;
+  const uint8_t* b6 = w_tmp + 6 * tmp_stride;
+  const uint8_t* b7 = w_tmp + 7 * tmp_stride;
+  for (int gi = 0; gi < gcnt; ++gi) {
+    const int g = g_start + gi;
+    const uint8_t* xg = a_row + (size_t)g * gs;
+    const int w_off = gi * gs;
+    __m256i a0 = _mm256_setzero_si256(), a1 = _mm256_setzero_si256(), a2 = _mm256_setzero_si256(),
+            a3 = _mm256_setzero_si256();
+    __m256i a4 = _mm256_setzero_si256(), a5 = _mm256_setzero_si256(), a6 = _mm256_setzero_si256(),
+            a7 = _mm256_setzero_si256();
+    for (int lane = 0; lane < lanes_per_group; ++lane) {
+      const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg + lane * 32));
+      const int lo = w_off + lane * 32;
+      a0 = _mm256_dpbusd_epi32(a0, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b0 + lo)));
+      a1 = _mm256_dpbusd_epi32(a1, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b1 + lo)));
+      a2 = _mm256_dpbusd_epi32(a2, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b2 + lo)));
+      a3 = _mm256_dpbusd_epi32(a3, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b3 + lo)));
+      a4 = _mm256_dpbusd_epi32(a4, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b4 + lo)));
+      a5 = _mm256_dpbusd_epi32(a5, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b5 + lo)));
+      a6 = _mm256_dpbusd_epi32(a6, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b6 + lo)));
+      a7 = _mm256_dpbusd_epi32(a7, av, _mm256_load_si256(reinterpret_cast<const __m256i*>(b7 + lo)));
+    }
+    const float sg = sxa[g];
+    const __m256i dots = _mm256_set_m128i(hsum4_epi32_packed(a4, a5, a6, a7), hsum4_epi32_packed(a0, a1, a2, a3));
+    cv = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dots), _mm256_mul_ps(_mm256_load_ps(sc_buf[gi]), _mm256_set1_ps(sg)),
+                         _mm256_fnmadd_ps(_mm256_set1_ps(sg), _mm256_load_ps(c2_buf[gi]), cv));
+  }
+  _mm256_storeu_ps(c_dst, cv);
 }
 
 // Split [0, n) into nth tasks at 8-column jb-block granularity instead of
@@ -301,26 +439,87 @@ struct GemmKernelAVXVNNI256PackedGPTQInt4 {
     // packed — a pure int32 copy, no format conversion). The c2 correction
     // table is computed per row: rowsum = sum(nibble) - 8*group_size over the
     // raw nibbles (int64), c2 = 128 * scale * rowsum.
+    KT_AVXVNNI256_PACKED_TARGET
     void from_mat(const uint32_t* src_qweight, const float* src_scales, int ith, int nth) {
       auto [n_start, n_end] = avx2::split_range(n, ith, nth);
       const int words_per_group = group_size / 8;
-      for (int ni = n_start; ni < n_end; ++ni) {
-        int32_t* dst_row = qweight + (size_t)ni * k_packed;
-        for (int w = 0; w < k_packed; ++w) {
-          dst_row[w] = (int32_t)src_qweight[(size_t)w * n + ni];
+      const __m128i nib_mask = _mm_set1_epi8(0x0F);
+      const __m128i zero128 = _mm_setzero_si128();
+      int ni = n_start;
+      for (; ni + 4 <= n_end; ni += 4) {
+        int32_t* dst0 = qweight + (size_t)(ni + 0) * k_packed;
+        int32_t* dst1 = qweight + (size_t)(ni + 1) * k_packed;
+        int32_t* dst2 = qweight + (size_t)(ni + 2) * k_packed;
+        int32_t* dst3 = qweight + (size_t)(ni + 3) * k_packed;
+        float* sc0 = scales + (size_t)(ni + 0) * num_groups;
+        float* sc1 = scales + (size_t)(ni + 1) * num_groups;
+        float* sc2 = scales + (size_t)(ni + 2) * num_groups;
+        float* sc3 = scales + (size_t)(ni + 3) * num_groups;
+        float* c20 = c2 + (size_t)(ni + 0) * num_groups;
+        float* c21 = c2 + (size_t)(ni + 1) * num_groups;
+        float* c22 = c2 + (size_t)(ni + 2) * num_groups;
+        float* c23 = c2 + (size_t)(ni + 3) * num_groups;
+        for (int g = 0; g < num_groups; ++g) {
+          __m128i s0 = zero128, s1 = zero128, s2 = zero128, s3 = zero128;
+          const int w_base = g * words_per_group;
+          // group_size is validated to be a positive multiple of 32, so
+          // words_per_group is always a multiple of 4.
+          for (int wr = 0; wr < words_per_group; wr += 4) {
+            const uint32_t* p = src_qweight + (size_t)(w_base + wr) * n + ni;
+            const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 0 * n));
+            const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 1 * n));
+            const __m128i r2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 2 * n));
+            const __m128i r3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 3 * n));
+            const __m128i t0 = _mm_unpacklo_epi32(r0, r1);
+            const __m128i t1 = _mm_unpackhi_epi32(r0, r1);
+            const __m128i t2 = _mm_unpacklo_epi32(r2, r3);
+            const __m128i t3 = _mm_unpackhi_epi32(r2, r3);
+            const __m128i d0 = _mm_unpacklo_epi64(t0, t2);
+            const __m128i d1 = _mm_unpackhi_epi64(t0, t2);
+            const __m128i d2 = _mm_unpacklo_epi64(t1, t3);
+            const __m128i d3 = _mm_unpackhi_epi64(t1, t3);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst0 + w_base + wr), d0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst1 + w_base + wr), d1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst2 + w_base + wr), d2);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst3 + w_base + wr), d3);
+            auto sum4_nibbles = [&](__m128i d) -> __m128i {
+              __m128i lo = _mm_and_si128(d, nib_mask);
+              __m128i hi = _mm_and_si128(_mm_srli_epi16(d, 4), nib_mask);
+              return _mm_add_epi64(_mm_sad_epu8(lo, zero128), _mm_sad_epu8(hi, zero128));
+            };
+            s0 = _mm_add_epi64(s0, sum4_nibbles(d0));
+            s1 = _mm_add_epi64(s1, sum4_nibbles(d1));
+            s2 = _mm_add_epi64(s2, sum4_nibbles(d2));
+            s3 = _mm_add_epi64(s3, sum4_nibbles(d3));
+          }
+          const int64_t nib0 = _mm_cvtsi128_si64(s0) + _mm_extract_epi64(s0, 1);
+          const int64_t nib1 = _mm_cvtsi128_si64(s1) + _mm_extract_epi64(s1, 1);
+          const int64_t nib2 = _mm_cvtsi128_si64(s2) + _mm_extract_epi64(s2, 1);
+          const int64_t nib3 = _mm_cvtsi128_si64(s3) + _mm_extract_epi64(s3, 1);
+          const float scv[4] = {src_scales[(size_t)g * n + ni + 0], src_scales[(size_t)g * n + ni + 1],
+                                src_scales[(size_t)g * n + ni + 2], src_scales[(size_t)g * n + ni + 3]};
+          const float bias = 8.0f * (float)group_size;
+          sc0[g] = scv[0]; c20[g] = 128.0f * scv[0] * ((float)nib0 - bias);
+          sc1[g] = scv[1]; c21[g] = 128.0f * scv[1] * ((float)nib1 - bias);
+          sc2[g] = scv[2]; c22[g] = 128.0f * scv[2] * ((float)nib2 - bias);
+          sc3[g] = scv[3]; c23[g] = 128.0f * scv[3] * ((float)nib3 - bias);
         }
+      }
+      for (; ni < n_end; ++ni) {
+        int32_t* dst_row = qweight + (size_t)ni * k_packed;
         float* sc_row = scales + (size_t)ni * num_groups;
         float* c2_row = c2 + (size_t)ni * num_groups;
-        int word = 0;
         for (int g = 0; g < num_groups; ++g) {
           int64_t nibble_sum = 0;
-          for (int wr = 0; wr < words_per_group; ++wr, ++word) {
-            const uint32_t packed = (uint32_t)dst_row[word];
+          const int w_base = g * words_per_group;
+          for (int wr = 0; wr < words_per_group; ++wr) {
+            const uint32_t packed = src_qweight[(size_t)(w_base + wr) * n + ni];
+            dst_row[w_base + wr] = (int32_t)packed;
             for (int nb = 0; nb < 8; ++nb) {
               nibble_sum += (packed >> (nb * 4)) & 0xF;
             }
           }
-          const int64_t rowsum = nibble_sum - 8 * (int64_t)group_size;  // sum(nibble - 8)
+          const int64_t rowsum = nibble_sum - 8 * (int64_t)group_size;
           const float sc = src_scales[(size_t)g * n + ni];
           sc_row[g] = sc;
           c2_row[g] = 128.0f * sc * (float)rowsum;
@@ -381,104 +580,54 @@ static inline void gemm_gptq_sym_int4_packed_avxvnni256(int m, int n, int k,
                                                         GemmKernelAVXVNNI256PackedGPTQInt4::BufferC& c, int ith,
                                                         int nth) {
   auto [n_start, n_end] = split_range_jb(n, ith, nth);
+  if (m <= 0 || n_start >= n_end) return;
   const int num_groups = b.num_groups;
   const int group_size = b.group_size;
   const int lanes_per_group = group_size / 32;
   const int words_per_group = group_size / 8;
 
-  // Weight staging scales with k: k <= MAX_TMP_ROW takes the fast stack path
-  // (16KB staging, L1-resident); larger k falls back to a per-thread grow-only
-  // heap buffer (L2-resident, one allocation per worker thread, reused across
-  // tasks — no per-task malloc), so no model dimension is hard-limited. The
-  // inner loops are identical for both paths. Activations arrive pre-quantized
-  // in BufferA (quantized once per expert projection at pack time — no
-  // per-block re-quantization).
-  alignas(64) uint8_t tmp_stack[IKJ_N8_NR][MAX_TMP_ROW];
-  const size_t tmp_stride = (k <= MAX_TMP_ROW) ? MAX_TMP_ROW : (size_t)k;
-  uint8_t* tmp_base;
-  if (k <= MAX_TMP_ROW) {
-    tmp_base = &tmp_stack[0][0];
-  } else {
-    static thread_local std::vector<uint8_t> heap_staging;
-    const size_t needed = IKJ_N8_NR * (size_t)k;
-    if (heap_staging.size() < needed) {
-      heap_staging.resize(needed);
+  if (m == 1) {
+    const int32_t* qwr[IKJ_N8_NR];
+    const float* scr[IKJ_N8_NR];
+    const float* c2r[IKJ_N8_NR];
+    for (int jb = n_start / IKJ_N8_NR; jb < n_end / IKJ_N8_NR; ++jb) {
+      const int j_blk = jb * IKJ_N8_NR;
+      for (int j = 0; j < IKJ_N8_NR; ++j) {
+        qwr[j] = b.qweight + (int64_t)(j_blk + j) * b.k_packed;
+        scr[j] = b.scales + (int64_t)(j_blk + j) * num_groups;
+        c2r[j] = b.c2 + (int64_t)(j_blk + j) * num_groups;
+      }
+      uk_m1_fused(num_groups, lanes_per_group, words_per_group, qwr, scr, c2r, a.data, a.scales, c.data + j_blk);
     }
-    tmp_base = heap_staging.data();
+    return;
   }
-  const int sx_stride = k / group_size;
+
+  // Group-tiled L1d staging (8 rows x <= 2048 B = 16 KiB on stack, zero heap
+  // allocation even when k > 2048).
+  const int g_tile = std::max(1, std::min(16, std::min(num_groups, MAX_TMP_ROW / group_size)));
+  const size_t tmp_stride = (size_t)g_tile * group_size;
+  alignas(64) uint8_t w_tmp[IKJ_N8_NR * MAX_TMP_ROW];
+  alignas(32) float sc_buf[16][IKJ_N8_NR];
+  alignas(32) float c2_buf[16][IKJ_N8_NR];
   const int32_t* qwr[IKJ_N8_NR];
   const float* scr[IKJ_N8_NR];
-  uint8_t* tmpj[IKJ_N8_NR];
+  const float* c2r[IKJ_N8_NR];
 
   for (int jb = n_start / IKJ_N8_NR; jb < n_end / IKJ_N8_NR; ++jb) {
     const int j_blk = jb * IKJ_N8_NR;
-    for (int j = 0; j < IKJ_N8_NR; j++) {
+    for (int j = 0; j < IKJ_N8_NR; ++j) {
       qwr[j] = b.qweight + (int64_t)(j_blk + j) * b.k_packed;
       scr[j] = b.scales + (int64_t)(j_blk + j) * num_groups;
-      tmpj[j] = tmp_base + (size_t)j * tmp_stride;
+      c2r[j] = b.c2 + (int64_t)(j_blk + j) * num_groups;
     }
-    unpack_jb_to_tmp(qwr, tmp_base, tmp_stride, num_groups, lanes_per_group, group_size, words_per_group);
-    for (int mi = 0; mi < m; ++mi) {
-      const float* sxa = a.scales + (size_t)mi * sx_stride;
-      const uint8_t* xm = a.data + (size_t)mi * k;
-      __m256 fp0 = _mm256_setzero_ps(), fp1 = _mm256_setzero_ps(), fp2 = _mm256_setzero_ps(), fp3 = _mm256_setzero_ps(),
-             fp4 = _mm256_setzero_ps(), fp5 = _mm256_setzero_ps(), fp6 = _mm256_setzero_ps(), fp7 = _mm256_setzero_ps();
-      float rc0 = 0.0f, rc1 = 0.0f, rc2 = 0.0f, rc3 = 0.0f, rc4 = 0.0f, rc5 = 0.0f, rc6 = 0.0f, rc7 = 0.0f;
-      for (int g = 0; g < num_groups; ++g) {
-        const float sg = sxa[g];
-        __m256i acc0 = _mm256_setzero_si256(), acc1 = _mm256_setzero_si256(), acc2 = _mm256_setzero_si256(),
-                acc3 = _mm256_setzero_si256(), acc4 = _mm256_setzero_si256(), acc5 = _mm256_setzero_si256(),
-                acc6 = _mm256_setzero_si256(), acc7 = _mm256_setzero_si256();
-        const uint8_t* xg = xm + g * group_size;
-        for (int lane = 0; lane < lanes_per_group; lane++) {
-          const __m256i av = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xg + lane * 32));
-          const __m256i b0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[0] + g * group_size + lane * 32));
-          acc0 = _mm256_dpbusd_epi32(acc0, av, b0);
-          const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[1] + g * group_size + lane * 32));
-          acc1 = _mm256_dpbusd_epi32(acc1, av, b1);
-          const __m256i b2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[2] + g * group_size + lane * 32));
-          acc2 = _mm256_dpbusd_epi32(acc2, av, b2);
-          const __m256i b3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[3] + g * group_size + lane * 32));
-          acc3 = _mm256_dpbusd_epi32(acc3, av, b3);
-          const __m256i b4 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[4] + g * group_size + lane * 32));
-          acc4 = _mm256_dpbusd_epi32(acc4, av, b4);
-          const __m256i b5 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[5] + g * group_size + lane * 32));
-          acc5 = _mm256_dpbusd_epi32(acc5, av, b5);
-          const __m256i b6 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[6] + g * group_size + lane * 32));
-          acc6 = _mm256_dpbusd_epi32(acc6, av, b6);
-          const __m256i b7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(tmpj[7] + g * group_size + lane * 32));
-          acc7 = _mm256_dpbusd_epi32(acc7, av, b7);
-        }
-        fp0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc0), _mm256_set1_ps(sg * scr[0][g]), fp0);
-        fp1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc1), _mm256_set1_ps(sg * scr[1][g]), fp1);
-        fp2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc2), _mm256_set1_ps(sg * scr[2][g]), fp2);
-        fp3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc3), _mm256_set1_ps(sg * scr[3][g]), fp3);
-        fp4 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc4), _mm256_set1_ps(sg * scr[4][g]), fp4);
-        fp5 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc5), _mm256_set1_ps(sg * scr[5][g]), fp5);
-        fp6 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc6), _mm256_set1_ps(sg * scr[6][g]), fp6);
-        fp7 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc7), _mm256_set1_ps(sg * scr[7][g]), fp7);
-        rc0 += sg * b.c2[(int64_t)(j_blk + 0) * num_groups + g];
-        rc1 += sg * b.c2[(int64_t)(j_blk + 1) * num_groups + g];
-        rc2 += sg * b.c2[(int64_t)(j_blk + 2) * num_groups + g];
-        rc3 += sg * b.c2[(int64_t)(j_blk + 3) * num_groups + g];
-        rc4 += sg * b.c2[(int64_t)(j_blk + 4) * num_groups + g];
-        rc5 += sg * b.c2[(int64_t)(j_blk + 5) * num_groups + g];
-        rc6 += sg * b.c2[(int64_t)(j_blk + 6) * num_groups + g];
-        rc7 += sg * b.c2[(int64_t)(j_blk + 7) * num_groups + g];
+    for (int gt = 0; gt < num_groups; gt += g_tile) {
+      const int gcnt = std::min(g_tile, num_groups - gt);
+      unpack_8rows_tile(qwr, scr, c2r, gt, gcnt, words_per_group, lanes_per_group, group_size, w_tmp, tmp_stride,
+                        sc_buf, c2_buf);
+      for (int mi = 0; mi < m; ++mi) {
+        uk_1x8_packed(gt, gcnt, group_size, lanes_per_group, w_tmp, tmp_stride, a.data + (size_t)mi * k,
+                      a.scales + (size_t)mi * num_groups, sc_buf, c2_buf, c.data + (size_t)mi * n + j_blk, gt == 0);
       }
-      // One hsum + correction per (row, column); task ranges are jb-block
-      // aligned (split_range_jb), so every block is full and stores are
-      // unconditional.
-      float* c_row = c.data + (size_t)mi * n;
-      c_row[j_blk + 0] = hsum_ps(fp0) - rc0;
-      c_row[j_blk + 1] = hsum_ps(fp1) - rc1;
-      c_row[j_blk + 2] = hsum_ps(fp2) - rc2;
-      c_row[j_blk + 3] = hsum_ps(fp3) - rc3;
-      c_row[j_blk + 4] = hsum_ps(fp4) - rc4;
-      c_row[j_blk + 5] = hsum_ps(fp5) - rc5;
-      c_row[j_blk + 6] = hsum_ps(fp6) - rc6;
-      c_row[j_blk + 7] = hsum_ps(fp7) - rc7;
     }
   }
 }
