@@ -619,6 +619,31 @@ class _MoEBase:
     """
 
     _cpu_infer_instance = None
+    _cpu_infer_config = None
+
+    @staticmethod
+    def _resolve_worker_pool_spec(
+        cpuinfer_threads: int,
+        threadpool_count: int,
+        numa_nodes=None,
+    ):
+        if threadpool_count <= 0:
+            raise ValueError(f"threadpool_count must be positive, got {threadpool_count}")
+        if cpuinfer_threads <= 0:
+            raise ValueError(f"cpuinfer_threads must be positive, got {cpuinfer_threads}")
+        if numa_nodes is not None:
+            if len(numa_nodes) != threadpool_count:
+                raise ValueError(
+                    f"numa_nodes length ({len(numa_nodes)}) must match " f"threadpool_count ({threadpool_count})"
+                )
+            subpool_numa_map = list(numa_nodes)
+        else:
+            subpool_numa_map = list(range(threadpool_count))
+        subpool_thread_count = [
+            cpuinfer_threads // threadpool_count + (1 if i < cpuinfer_threads % threadpool_count else 0)
+            for i in range(threadpool_count)
+        ]
+        return subpool_numa_map, subpool_thread_count
 
     @classmethod
     def _get_cpu_infer(
@@ -647,23 +672,24 @@ class _MoEBase:
             # The XPU stream bridge's atexit shutdown is registered by kt_kernel/__init__.py on import.
             worker_config = kt_kernel_ext.WorkerPoolConfig()
 
-            if numa_nodes is not None:
-                if len(numa_nodes) != threadpool_count:
-                    raise ValueError(
-                        f"numa_nodes length ({len(numa_nodes)}) must match " f"threadpool_count ({threadpool_count})"
-                    )
-                subpool_numa_map = list(numa_nodes)
-            else:
-                subpool_numa_map = list(range(threadpool_count))
-            subpool_thread_count = [
-                cpuinfer_threads // threadpool_count + (1 if i < cpuinfer_threads % threadpool_count else 0)
-                for i in range(threadpool_count)
-            ]
+            subpool_numa_map, subpool_thread_count = cls._resolve_worker_pool_spec(
+                cpuinfer_threads, threadpool_count, numa_nodes
+            )
 
             worker_config.subpool_count = threadpool_count
             worker_config.subpool_numa_map = subpool_numa_map
             worker_config.subpool_thread_count = subpool_thread_count
             cls._cpu_infer_instance = kt_kernel_ext.CPUInfer(worker_config)
+            cls._cpu_infer_config = (threadpool_count, tuple(subpool_numa_map), tuple(subpool_thread_count))
+        else:
+            subpool_numa_map, subpool_thread_count = cls._resolve_worker_pool_spec(
+                cpuinfer_threads, threadpool_count, numa_nodes
+            )
+            requested_config = (threadpool_count, tuple(subpool_numa_map), tuple(subpool_thread_count))
+            if cls._cpu_infer_config != requested_config:
+                cls._cpu_infer_instance = None
+                cls._cpu_infer_config = None
+                return cls._get_cpu_infer(cpuinfer_threads, threadpool_count, numa_nodes=numa_nodes)
 
         return cls._cpu_infer_instance
 
