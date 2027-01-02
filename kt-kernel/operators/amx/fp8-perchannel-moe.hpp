@@ -115,6 +115,7 @@ class AMX_FP8_PERCHANNEL_MOE_TP : public AMX_MOE_BASE<T, AMX_FP8_PERCHANNEL_MOE_
 
   // Fast memcpy for arbitrary sizes using AVX512
   static inline void fast_memcpy(void* __restrict dst, const void* __restrict src, size_t bytes) {
+#if defined(__AVX512F__)
     uint8_t* d = (uint8_t*)dst;
     const uint8_t* s = (const uint8_t*)src;
     size_t chunks = bytes / 64;
@@ -127,122 +128,258 @@ class AMX_FP8_PERCHANNEL_MOE_TP : public AMX_MOE_BASE<T, AMX_FP8_PERCHANNEL_MOE_
     if (bytes > 0) {
       std::memcpy(d, s, bytes);
     }
+#else
+    std::memcpy(dst, src, bytes);
+#endif
   }
 
   /**
    * @brief Unpack a single N_STEP x K_STEP block from packed BufferB format to n-major format
    *
    * This is the inverse of the packing done in BufferBFP8PerChannelImpl::from_mat.
-   * Optimized with AVX512 gather for efficient non-contiguous reads.
+   * Uses an in-register 64-bit transpose instead of vpgatherqq to eliminate gather latency.
    *
    * @param src Pointer to packed data (N_STEP * K_STEP bytes in packed layout)
    * @param dst Pointer to destination in n-major layout
    * @param dst_row_stride Row stride in destination buffer (number of columns in full matrix)
    */
-  static inline void unpack_nk_block(const uint8_t* src, uint8_t* dst, size_t dst_row_stride) {
-    // row_map[packed_i] gives the base row for packed index packed_i
+  static inline void unpack_nk_block(const uint8_t* __restrict src, uint8_t* __restrict dst, size_t dst_row_stride) {
     static constexpr int row_map[8] = {0, 16, 4, 20, 8, 24, 12, 28};
+#if defined(__AVX512VBMI__)
+    const __m512i z0 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 0));
+    const __m512i z1 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 64));
+    const __m512i z2 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 128));
+    const __m512i z3 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 192));
+    const __m512i z4 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 256));
+    const __m512i z5 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 320));
+    const __m512i z6 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 384));
+    const __m512i z7 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 448));
+
+    const __m512i z8 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 512));
+    const __m512i z9 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 576));
+    const __m512i z10 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 640));
+    const __m512i z11 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 704));
+    const __m512i z12 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 768));
+    const __m512i z13 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 832));
+    const __m512i z14 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 896));
+    const __m512i z15 = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 960));
+
+    const __m512i a0 = _mm512_unpacklo_epi64(z0, z1);
+    const __m512i a1 = _mm512_unpackhi_epi64(z0, z1);
+    const __m512i a2 = _mm512_unpacklo_epi64(z2, z3);
+    const __m512i a3 = _mm512_unpackhi_epi64(z2, z3);
+    const __m512i a4 = _mm512_unpacklo_epi64(z4, z5);
+    const __m512i a5 = _mm512_unpackhi_epi64(z4, z5);
+    const __m512i a6 = _mm512_unpacklo_epi64(z6, z7);
+    const __m512i a7 = _mm512_unpackhi_epi64(z6, z7);
+
+    const __m512i b0 = _mm512_unpacklo_epi64(z8, z9);
+    const __m512i b1 = _mm512_unpackhi_epi64(z8, z9);
+    const __m512i b2 = _mm512_unpacklo_epi64(z10, z11);
+    const __m512i b3 = _mm512_unpackhi_epi64(z10, z11);
+    const __m512i b4 = _mm512_unpacklo_epi64(z12, z13);
+    const __m512i b5 = _mm512_unpackhi_epi64(z12, z13);
+    const __m512i b6 = _mm512_unpacklo_epi64(z14, z15);
+    const __m512i b7 = _mm512_unpackhi_epi64(z14, z15);
+
+    alignas(64) static constexpr uint8_t kRowPerm[4][64] = {
+        {0,  1,  8,  9,  16, 17, 24, 25, 32,  33,  40,  41,  48,  49,  56,  57,
+         64, 65, 72, 73, 80, 81, 88, 89, 96,  97,  104, 105, 112, 113, 120, 121,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0},
+        {2,  3,  10, 11, 18, 19, 26, 27, 34,  35,  42,  43,  50,  51,  58,  59,
+         66, 67, 74, 75, 82, 83, 90, 91, 98,  99,  106, 107, 114, 115, 122, 123,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0},
+        {4,  5,  12, 13, 20, 21, 28, 29, 36,  37,  44,  45,  52,  53,  60,  61,
+         68, 69, 76, 77, 84, 85, 92, 93, 100, 101, 108, 109, 116, 117, 124, 125,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0},
+        {6,  7,  14, 15, 22, 23, 30, 31, 38,  39,  46,  47,  54,  55,  62,  63,
+         70, 71, 78, 79, 86, 87, 94, 95, 102, 103, 110, 111, 118, 119, 126, 127,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0,
+         0,  0,  0,  0,  0,  0,  0,  0,  0,   0,   0,   0,   0,   0,   0,   0},
+    };
+    const __m512i perm0 = _mm512_load_si512(kRowPerm[0]);
+    const __m512i perm1 = _mm512_load_si512(kRowPerm[1]);
+    const __m512i perm2 = _mm512_load_si512(kRowPerm[2]);
+    const __m512i perm3 = _mm512_load_si512(kRowPerm[3]);
+
+    auto emit_row4 = [&](__m512i v_lo, __m512i v_hi, int rb) {
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (size_t)(rb + 0) * dst_row_stride),
+                          _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_lo, perm0, v_hi)));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (size_t)(rb + 1) * dst_row_stride),
+                          _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_lo, perm1, v_hi)));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (size_t)(rb + 2) * dst_row_stride),
+                          _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_lo, perm2, v_hi)));
+      _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (size_t)(rb + 3) * dst_row_stride),
+                          _mm512_castsi512_si256(_mm512_permutex2var_epi8(v_lo, perm3, v_hi)));
+    };
+
+    {
+      const __m512i tl0 = _mm512_shuffle_i64x2(a0, a2, 0x88);
+      const __m512i tl1 = _mm512_shuffle_i64x2(a0, a2, 0xDD);
+      const __m512i tl2 = _mm512_shuffle_i64x2(a4, a6, 0x88);
+      const __m512i tl3 = _mm512_shuffle_i64x2(a4, a6, 0xDD);
+      const __m512i th0 = _mm512_shuffle_i64x2(b0, b2, 0x88);
+      const __m512i th1 = _mm512_shuffle_i64x2(b0, b2, 0xDD);
+      const __m512i th2 = _mm512_shuffle_i64x2(b4, b6, 0x88);
+      const __m512i th3 = _mm512_shuffle_i64x2(b4, b6, 0xDD);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0x88), _mm512_shuffle_i64x2(th0, th2, 0x88), row_map[0]);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0xDD), _mm512_shuffle_i64x2(th0, th2, 0xDD), row_map[4]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0x88), _mm512_shuffle_i64x2(th1, th3, 0x88), row_map[2]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0xDD), _mm512_shuffle_i64x2(th1, th3, 0xDD), row_map[6]);
+    }
+    {
+      const __m512i tl0 = _mm512_shuffle_i64x2(a1, a3, 0x88);
+      const __m512i tl1 = _mm512_shuffle_i64x2(a1, a3, 0xDD);
+      const __m512i tl2 = _mm512_shuffle_i64x2(a5, a7, 0x88);
+      const __m512i tl3 = _mm512_shuffle_i64x2(a5, a7, 0xDD);
+      const __m512i th0 = _mm512_shuffle_i64x2(b1, b3, 0x88);
+      const __m512i th1 = _mm512_shuffle_i64x2(b1, b3, 0xDD);
+      const __m512i th2 = _mm512_shuffle_i64x2(b5, b7, 0x88);
+      const __m512i th3 = _mm512_shuffle_i64x2(b5, b7, 0xDD);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0x88), _mm512_shuffle_i64x2(th0, th2, 0x88), row_map[1]);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0xDD), _mm512_shuffle_i64x2(th0, th2, 0xDD), row_map[5]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0x88), _mm512_shuffle_i64x2(th1, th3, 0x88), row_map[3]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0xDD), _mm512_shuffle_i64x2(th1, th3, 0xDD), row_map[7]);
+    }
+#elif defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    const __m512i a0 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 0)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 64)));
+    const __m512i a1 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 0)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 64)));
+    const __m512i a2 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 128)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 192)));
+    const __m512i a3 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 128)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 192)));
+    const __m512i a4 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 256)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 320)));
+    const __m512i a5 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 256)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 320)));
+    const __m512i a6 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 384)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 448)));
+    const __m512i a7 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 384)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 448)));
+
+    const __m512i b0 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 512)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 576)));
+    const __m512i b1 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 512)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 576)));
+    const __m512i b2 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 640)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 704)));
+    const __m512i b3 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 640)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 704)));
+    const __m512i b4 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 768)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 832)));
+    const __m512i b5 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 768)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 832)));
+    const __m512i b6 = _mm512_unpacklo_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 896)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 960)));
+    const __m512i b7 = _mm512_unpackhi_epi64(_mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 896)),
+                                             _mm512_loadu_si512(reinterpret_cast<const __m512i*>(src + 960)));
+
+    auto emit_row4 = [&](__m512i v_lo, __m512i v_hi, int rb) {
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 0) * dst_row_stride + 0),
+                       _mm512_cvtepi64_epi16(v_lo));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 0) * dst_row_stride + 16),
+                       _mm512_cvtepi64_epi16(v_hi));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 1) * dst_row_stride + 0),
+                       _mm512_cvtepi64_epi16(_mm512_srli_epi64(v_lo, 16)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 1) * dst_row_stride + 16),
+                       _mm512_cvtepi64_epi16(_mm512_srli_epi64(v_hi, 16)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 2) * dst_row_stride + 0),
+                       _mm512_cvtepi64_epi16(_mm512_srli_epi64(v_lo, 32)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 2) * dst_row_stride + 16),
+                       _mm512_cvtepi64_epi16(_mm512_srli_epi64(v_hi, 32)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 3) * dst_row_stride + 0),
+                       _mm512_cvtepi64_epi16(_mm512_srli_epi64(v_lo, 48)));
+      _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + (size_t)(rb + 3) * dst_row_stride + 16),
+                       _mm512_cvtepi64_epi16(_mm512_srli_epi64(v_hi, 48)));
+    };
+
+    {
+      const __m512i tl0 = _mm512_shuffle_i64x2(a0, a2, 0x88);
+      const __m512i tl1 = _mm512_shuffle_i64x2(a0, a2, 0xDD);
+      const __m512i tl2 = _mm512_shuffle_i64x2(a4, a6, 0x88);
+      const __m512i tl3 = _mm512_shuffle_i64x2(a4, a6, 0xDD);
+      const __m512i th0 = _mm512_shuffle_i64x2(b0, b2, 0x88);
+      const __m512i th1 = _mm512_shuffle_i64x2(b0, b2, 0xDD);
+      const __m512i th2 = _mm512_shuffle_i64x2(b4, b6, 0x88);
+      const __m512i th3 = _mm512_shuffle_i64x2(b4, b6, 0xDD);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0x88), _mm512_shuffle_i64x2(th0, th2, 0x88), row_map[0]);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0xDD), _mm512_shuffle_i64x2(th0, th2, 0xDD), row_map[4]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0x88), _mm512_shuffle_i64x2(th1, th3, 0x88), row_map[2]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0xDD), _mm512_shuffle_i64x2(th1, th3, 0xDD), row_map[6]);
+    }
+    {
+      const __m512i tl0 = _mm512_shuffle_i64x2(a1, a3, 0x88);
+      const __m512i tl1 = _mm512_shuffle_i64x2(a1, a3, 0xDD);
+      const __m512i tl2 = _mm512_shuffle_i64x2(a5, a7, 0x88);
+      const __m512i tl3 = _mm512_shuffle_i64x2(a5, a7, 0xDD);
+      const __m512i th0 = _mm512_shuffle_i64x2(b1, b3, 0x88);
+      const __m512i th1 = _mm512_shuffle_i64x2(b1, b3, 0xDD);
+      const __m512i th2 = _mm512_shuffle_i64x2(b5, b7, 0x88);
+      const __m512i th3 = _mm512_shuffle_i64x2(b5, b7, 0xDD);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0x88), _mm512_shuffle_i64x2(th0, th2, 0x88), row_map[1]);
+      emit_row4(_mm512_shuffle_i64x2(tl0, tl2, 0xDD), _mm512_shuffle_i64x2(th0, th2, 0xDD), row_map[5]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0x88), _mm512_shuffle_i64x2(th1, th3, 0x88), row_map[3]);
+      emit_row4(_mm512_shuffle_i64x2(tl1, tl3, 0xDD), _mm512_shuffle_i64x2(th1, th3, 0xDD), row_map[7]);
+    }
+#else
     const uint64_t* src64 = reinterpret_cast<const uint64_t*>(src);
-
-    // Gather indices: src64[8*j + packed_i] for j = 0..7
-    // Offsets in uint64 units: 0, 8, 16, 24, 32, 40, 48, 56 (+ packed_i for each group)
-    const __m512i gather_offsets = _mm512_set_epi64(56, 48, 40, 32, 24, 16, 8, 0);
-
-    // Process each packed group (8 groups of 4 rows each = 32 rows total)
     for (int packed_i = 0; packed_i < 8; packed_i++) {
       const int base_row = row_map[packed_i];
-      const uint64_t* base_src = src64 + packed_i;
-
-      // Gather 8 values for j=0..7 and j=8..15
-      __m512i vals_0_7 = _mm512_i64gather_epi64(gather_offsets, base_src, 8);
-      __m512i vals_8_15 = _mm512_i64gather_epi64(gather_offsets, base_src + 64, 8);
-
-      // Extract 4 rows from each set of 8 values
-      // Row 0: bits 0-15
-      __m128i row0_lo = _mm512_cvtepi64_epi16(_mm512_and_si512(vals_0_7, _mm512_set1_epi64(0xFFFF)));
-      __m128i row0_hi = _mm512_cvtepi64_epi16(_mm512_and_si512(vals_8_15, _mm512_set1_epi64(0xFFFF)));
-      // Row 1: bits 16-31
-      __m128i row1_lo =
-          _mm512_cvtepi64_epi16(_mm512_and_si512(_mm512_srli_epi64(vals_0_7, 16), _mm512_set1_epi64(0xFFFF)));
-      __m128i row1_hi =
-          _mm512_cvtepi64_epi16(_mm512_and_si512(_mm512_srli_epi64(vals_8_15, 16), _mm512_set1_epi64(0xFFFF)));
-      // Row 2: bits 32-47
-      __m128i row2_lo =
-          _mm512_cvtepi64_epi16(_mm512_and_si512(_mm512_srli_epi64(vals_0_7, 32), _mm512_set1_epi64(0xFFFF)));
-      __m128i row2_hi =
-          _mm512_cvtepi64_epi16(_mm512_and_si512(_mm512_srli_epi64(vals_8_15, 32), _mm512_set1_epi64(0xFFFF)));
-      // Row 3: bits 48-63
-      __m128i row3_lo = _mm512_cvtepi64_epi16(_mm512_srli_epi64(vals_0_7, 48));
-      __m128i row3_hi = _mm512_cvtepi64_epi16(_mm512_srli_epi64(vals_8_15, 48));
-
-      // Store 32 bytes (16 x uint16) to each row
-      // Combine two 128-bit values into 256-bit for more efficient stores
-      uint8_t* row0_dst = dst + (size_t)base_row * dst_row_stride;
-      uint8_t* row1_dst = dst + (size_t)(base_row + 1) * dst_row_stride;
-      uint8_t* row2_dst = dst + (size_t)(base_row + 2) * dst_row_stride;
-      uint8_t* row3_dst = dst + (size_t)(base_row + 3) * dst_row_stride;
-
-      // Combine lo and hi into 256-bit and store
-      __m256i row0_256 = _mm256_set_m128i(row0_hi, row0_lo);
-      __m256i row1_256 = _mm256_set_m128i(row1_hi, row1_lo);
-      __m256i row2_256 = _mm256_set_m128i(row2_hi, row2_lo);
-      __m256i row3_256 = _mm256_set_m128i(row3_hi, row3_lo);
-
-      _mm256_storeu_si256((__m256i*)row0_dst, row0_256);
-      _mm256_storeu_si256((__m256i*)row1_dst, row1_256);
-      _mm256_storeu_si256((__m256i*)row2_dst, row2_256);
-      _mm256_storeu_si256((__m256i*)row3_dst, row3_256);
+      for (int r = 0; r < 4; r++) {
+        uint8_t* row_dst = dst + (size_t)(base_row + r) * dst_row_stride;
+        const int shift = r * 16;
+        for (int j = 0; j < 16; j++) {
+          const uint16_t v = static_cast<uint16_t>(src64[8 * j + packed_i] >> shift);
+          std::memcpy(row_dst + (size_t)j * 2, &v, sizeof(v));
+        }
+      }
     }
+#endif
   }
 
   /**
-   * @brief Unpack 4 consecutive N_STEP x K_STEP blocks to maximize cache line utilization
-   *
-   * Processing 4 blocks together means each row write is 128 bytes = 2 cache lines,
-   * which greatly improves write efficiency compared to 32 bytes per row.
+   * @brief Unpack 4 consecutive N_STEP x K_STEP blocks to n-major layout
    *
    * @param src Array of 4 source pointers (each pointing to a 32x32 packed block)
    * @param dst Destination pointer in n-major layout
    * @param dst_row_stride Row stride in destination buffer
    */
-  static inline void unpack_4nk_blocks(const uint8_t* src[4], uint8_t* dst, size_t dst_row_stride) {
+  static inline void unpack_4nk_blocks(const uint8_t* __restrict src[4], uint8_t* __restrict dst,
+                                       size_t dst_row_stride) {
+#if defined(__AVX512VBMI__) || (defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__))
+    for (int b = 0; b < 4; b++) {
+      unpack_nk_block(src[b], dst + (size_t)b * 32, dst_row_stride);
+    }
+#else
     static constexpr int row_map[8] = {0, 16, 4, 20, 8, 24, 12, 28};
-    constexpr int K_STEP = T::K_STEP;  // 32
+    const uint64_t* __restrict src0 = reinterpret_cast<const uint64_t*>(src[0]);
+    const uint64_t* __restrict src1 = reinterpret_cast<const uint64_t*>(src[1]);
+    const uint64_t* __restrict src2 = reinterpret_cast<const uint64_t*>(src[2]);
+    const uint64_t* __restrict src3 = reinterpret_cast<const uint64_t*>(src[3]);
 
-    // Reinterpret as uint64 arrays for efficient access
-    const uint64_t* src0 = reinterpret_cast<const uint64_t*>(src[0]);
-    const uint64_t* src1 = reinterpret_cast<const uint64_t*>(src[1]);
-    const uint64_t* src2 = reinterpret_cast<const uint64_t*>(src[2]);
-    const uint64_t* src3 = reinterpret_cast<const uint64_t*>(src[3]);
-
-    // Process all 32 rows, writing 128 bytes (4 x 32) per row
     for (int packed_i = 0; packed_i < 8; packed_i++) {
       const int base_row = row_map[packed_i];
-
-      // Process 4 rows at a time
       for (int r = 0; r < 4; r++) {
-        uint16_t* row_dst = reinterpret_cast<uint16_t*>(dst + (size_t)(base_row + r) * dst_row_stride);
+        uint8_t* __restrict row_dst = dst + (size_t)(base_row + r) * dst_row_stride;
         const int shift = r * 16;
-
-        // Unroll: process all 4 blocks x 16 columns = 64 uint16 values
-        // Block 0: columns 0-15
         for (int j = 0; j < 16; j++) {
-          row_dst[j] = static_cast<uint16_t>(src0[8 * j + packed_i] >> shift);
-        }
-        // Block 1: columns 16-31
-        for (int j = 0; j < 16; j++) {
-          row_dst[16 + j] = static_cast<uint16_t>(src1[8 * j + packed_i] >> shift);
-        }
-        // Block 2: columns 32-47
-        for (int j = 0; j < 16; j++) {
-          row_dst[32 + j] = static_cast<uint16_t>(src2[8 * j + packed_i] >> shift);
-        }
-        // Block 3: columns 48-63
-        for (int j = 0; j < 16; j++) {
-          row_dst[48 + j] = static_cast<uint16_t>(src3[8 * j + packed_i] >> shift);
+          const uint16_t v0 = static_cast<uint16_t>(src0[8 * j + packed_i] >> shift);
+          const uint16_t v1 = static_cast<uint16_t>(src1[8 * j + packed_i] >> shift);
+          const uint16_t v2 = static_cast<uint16_t>(src2[8 * j + packed_i] >> shift);
+          const uint16_t v3 = static_cast<uint16_t>(src3[8 * j + packed_i] >> shift);
+          std::memcpy(row_dst + (size_t)j * 2, &v0, sizeof(v0));
+          std::memcpy(row_dst + 32 + (size_t)j * 2, &v1, sizeof(v1));
+          std::memcpy(row_dst + 64 + (size_t)j * 2, &v2, sizeof(v2));
+          std::memcpy(row_dst + 96 + (size_t)j * 2, &v3, sizeof(v3));
         }
       }
     }
+#endif
   }
 
   /**
@@ -701,7 +838,26 @@ class TP_MOE<AMX_FP8_PERCHANNEL_MOE_TP<K>> : public TP_MOE<AMX_MOE_BASE<K, AMX_F
           nullptr);
     });
 
-    DO_TPS_LOAD_WEIGHTS(pool);
+    try {
+      DO_TPS_LOAD_WEIGHTS(pool);
+    } catch (...) {
+      pool->dispense_backend()->do_numa_job([&, this](int i) {
+        auto& tpc = tps[i]->config_;
+        delete[] (uint8_t*)tpc.gate_proj;
+        delete[] (uint8_t*)tpc.up_proj;
+        delete[] (uint8_t*)tpc.down_proj;
+        delete[] (float*)tpc.gate_scale;
+        delete[] (float*)tpc.up_scale;
+        delete[] (float*)tpc.down_scale;
+        tpc.gate_proj = nullptr;
+        tpc.up_proj = nullptr;
+        tpc.down_proj = nullptr;
+        tpc.gate_scale = nullptr;
+        tpc.up_scale = nullptr;
+        tpc.down_scale = nullptr;
+      });
+      throw;
+    }
 
     pool->dispense_backend()->do_numa_job([&, this](int i) {
       auto& tpc = tps[i]->config_;
@@ -711,6 +867,12 @@ class TP_MOE<AMX_FP8_PERCHANNEL_MOE_TP<K>> : public TP_MOE<AMX_MOE_BASE<K, AMX_F
       delete[] (float*)tpc.gate_scale;
       delete[] (float*)tpc.up_scale;
       delete[] (float*)tpc.down_scale;
+      tpc.gate_proj = nullptr;
+      tpc.up_proj = nullptr;
+      tpc.down_proj = nullptr;
+      tpc.gate_scale = nullptr;
+      tpc.up_scale = nullptr;
+      tpc.down_scale = nullptr;
     });
 
     this->weights_loaded = true;
