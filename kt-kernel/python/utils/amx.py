@@ -891,6 +891,24 @@ class NativeMoEWrapper(BaseMoEWrapper):
     ):
         raise NotImplementedError("RAWINT4 wrapper expects pre-quantized safetensor weights.")
 
+    @staticmethod
+    def _validate_scale_group_size(
+        hidden_size: int,
+        scale_tensor: torch.Tensor,
+        method: str,
+    ) -> int:
+        if scale_tensor.ndim < 2:
+            raise ValueError(
+                f"{method} expects a 2D scale tensor to derive group_size, got scale shape {tuple(scale_tensor.shape)}."
+            )
+        scale_cols = int(scale_tensor.shape[1])
+        if hidden_size <= 0 or scale_cols <= 0 or hidden_size % scale_cols != 0:
+            raise ValueError(
+                f"{method} requires hidden_size ({hidden_size}) to be evenly divisible by "
+                f"scale group count ({scale_cols}) from scale shape {tuple(scale_tensor.shape)}."
+            )
+        return hidden_size // scale_cols
+
     def load_weights(self, physical_to_logical_map_cpu: torch.Tensor):
         import time
 
@@ -984,6 +1002,9 @@ class NativeMoEWrapper(BaseMoEWrapper):
             elif self.method == "MXFP8":
                 # ue8m0 scales stay as uint8; C++ convert_ue8m0_to_fp32 handles conversion.
                 assert self.gate_scales[0].dtype == torch.uint8, "Expected uint8 (ue8m0) scales for MXFP8"
+
+            if self.method in ("RAWINT4", "MXFP4", "NVFP4", "MXFP8"):
+                self._validate_scale_group_size(self.hidden_size, self.gate_scales[0], self.method)
 
         t2 = time.time()
 
