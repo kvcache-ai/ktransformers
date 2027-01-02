@@ -94,10 +94,10 @@ static inline __m256 fp8x8_to_fp32x8(const uint8_t* src) {
   __m256i exp_is_zero = _mm256_cmpeq_epi32(_mm256_and_si256(mag, _mm256_set1_epi32(0x78)), _mm256_setzero_si256());
   __m256 out = _mm256_blendv_ps(_mm256_castsi256_ps(normal), sub, _mm256_castsi256_ps(exp_is_zero));
 
-  // 0x7F is E4M3's only NaN and the table flushes it to zero; keep that, so a
-  // bad weight cannot spread through the accumulator.
-  __m256i is_nan = _mm256_cmpeq_epi32(mag, _mm256_set1_epi32(0x7F));
-  out = _mm256_blendv_ps(out, _mm256_setzero_ps(), _mm256_castsi256_ps(is_nan));
+  // 0x7F is E4M3's only NaN (normal == 0x43F00000) and the table flushes it to
+  // zero; masking with andnot avoids a second 2-uop vblendvps on the hot path.
+  const __m256i is_nan = _mm256_cmpeq_epi32(normal, _mm256_set1_epi32(0x43F00000));
+  out = _mm256_andnot_ps(_mm256_castsi256_ps(is_nan), out);
 
   return _mm256_or_ps(out, _mm256_castsi256_ps(sign));
 }

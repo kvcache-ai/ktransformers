@@ -12,6 +12,9 @@
 #ifndef CPUINFER_OPERATOR_AVX2_FP8_MOE_H
 #define CPUINFER_OPERATOR_AVX2_FP8_MOE_H
 
+#include <algorithm>
+#include <cstring>
+
 #include "avx2_bf16_gemm.hpp"
 #include "avx2_bf16_utils.hpp"
 #include "fp8_dequant.hpp"
@@ -145,8 +148,165 @@ struct GemmKernelAVX2FP8 {
 };
 
 // ============================================================================
-// AVX2 FP8 GEMM: C[m,n] = sum_k (A[m,k] * dequant(B[n,k])) * scale[n/BS, k/BS]
+// AVX2 FP8 GEMM: 2D cache-blocked & register-blocked (BF16 act × FP8 weight)
+//   C[m, n] = sum_{kb} scale[n/BS, kb/BS] * sum_{ki in block} A[m, kb+ki] * dequant(B[n, kb+ki])
 // ============================================================================
+
+static inline void fp8_bf16_to_fp32_tile(const ggml_bf16_t* src, float* dst, int len) {
+  int i = 0;
+  for (; i + 8 <= len; i += 8) {
+    _mm256_store_ps(dst + i, load_bf16_to_fp32(src + i));
+  }
+  for (; i < len; ++i) {
+    dst[i] = GGML_BF16_TO_FP32(src[i]);
+  }
+}
+
+template <int M_ROWS>
+static inline void fp8_kernel_mx2(
+    const float a_fp32[M_ROWS][512], int k_len, int block_size, int n_blocks_k,
+    const uint8_t* b0, const uint8_t* b1,
+    int n_blk0, int n_blk1, int kb_global,
+    const float* scales, float* const c_rows[M_ROWS], int ni0, int ni1, bool first_k) {
+  __m256 r0[M_ROWS], r1[M_ROWS];
+#pragma GCC unroll 4
+  for (int r = 0; r < M_ROWS; ++r) {
+    r0[r] = _mm256_setzero_ps();
+    r1[r] = _mm256_setzero_ps();
+  }
+  float tail0[M_ROWS] = {};
+  float tail1[M_ROWS] = {};
+
+  for (int kb_blk = 0; kb_blk < k_len; kb_blk += block_size) {
+    const int blk_len = std::min(block_size, k_len - kb_blk);
+    const int k_blk_idx = (kb_global + kb_blk) / block_size;
+    const float s0 = scales[n_blk0 * n_blocks_k + k_blk_idx];
+    const float s1 = scales[n_blk1 * n_blocks_k + k_blk_idx];
+    __m256 d0[M_ROWS], d1[M_ROWS];
+#pragma GCC unroll 4
+    for (int r = 0; r < M_ROWS; ++r) {
+      d0[r] = _mm256_setzero_ps();
+      d1[r] = _mm256_setzero_ps();
+    }
+    const uint8_t* wp0 = b0 + kb_blk;
+    const uint8_t* wp1 = b1 + kb_blk;
+    int ki = 0;
+    for (; ki + 8 <= blk_len; ki += 8) {
+      const __m256 wf0 = fp8x8_to_fp32x8(wp0 + ki);
+      const __m256 wf1 = fp8x8_to_fp32x8(wp1 + ki);
+#pragma GCC unroll 4
+      for (int r = 0; r < M_ROWS; ++r) {
+        const __m256 av = _mm256_loadu_ps(a_fp32[r] + kb_blk + ki);
+        d0[r] = _mm256_fmadd_ps(wf0, av, d0[r]);
+        d1[r] = _mm256_fmadd_ps(wf1, av, d1[r]);
+      }
+    }
+    const __m256 sv0 = _mm256_set1_ps(s0);
+    const __m256 sv1 = _mm256_set1_ps(s1);
+#pragma GCC unroll 4
+    for (int r = 0; r < M_ROWS; ++r) {
+      r0[r] = _mm256_fmadd_ps(sv0, d0[r], r0[r]);
+      r1[r] = _mm256_fmadd_ps(sv1, d1[r], r1[r]);
+    }
+    for (; ki < blk_len; ++ki) {
+      const float wf0 = fp8_to_fp32_scalar(wp0[ki]);
+      const float wf1 = fp8_to_fp32_scalar(wp1[ki]);
+#pragma GCC unroll 4
+      for (int r = 0; r < M_ROWS; ++r) {
+        const float av = a_fp32[r][kb_blk + ki];
+        tail0[r] += av * wf0 * s0;
+        tail1[r] += av * wf1 * s1;
+      }
+    }
+  }
+#pragma GCC unroll 4
+  for (int r = 0; r < M_ROWS; ++r) {
+    const float v0 = hsum_avx2(r0[r]) + tail0[r];
+    const float v1 = hsum_avx2(r1[r]) + tail1[r];
+    if (first_k) {
+      c_rows[r][ni0] = v0;
+      c_rows[r][ni1] = v1;
+    } else {
+      c_rows[r][ni0] += v0;
+      c_rows[r][ni1] += v1;
+    }
+  }
+}
+
+static inline void fp8_kernel_4x1(
+    const float a_fp32[4][512], int k_len, int block_size, int n_blocks_k,
+    const uint8_t* b0, int n_blk0, int kb_global, const float* scales,
+    float* c0, float* c1, float* c2, float* c3, int ni, bool first_k) {
+  __m256 r0 = _mm256_setzero_ps(), r1 = _mm256_setzero_ps();
+  __m256 r2 = _mm256_setzero_ps(), r3 = _mm256_setzero_ps();
+  float tail0 = 0.0f, tail1 = 0.0f, tail2 = 0.0f, tail3 = 0.0f;
+
+  for (int kb_blk = 0; kb_blk < k_len; kb_blk += block_size) {
+    const int blk_len = std::min(block_size, k_len - kb_blk);
+    const int k_blk_idx = (kb_global + kb_blk) / block_size;
+    const float s0 = scales[n_blk0 * n_blocks_k + k_blk_idx];
+    __m256 d0 = _mm256_setzero_ps(), d1 = _mm256_setzero_ps();
+    __m256 d2 = _mm256_setzero_ps(), d3 = _mm256_setzero_ps();
+    const uint8_t* wp0 = b0 + kb_blk;
+    int ki = 0;
+    for (; ki + 8 <= blk_len; ki += 8) {
+      const __m256 wf0 = fp8x8_to_fp32x8(wp0 + ki);
+      d0 = _mm256_fmadd_ps(wf0, _mm256_loadu_ps(a_fp32[0] + kb_blk + ki), d0);
+      d1 = _mm256_fmadd_ps(wf0, _mm256_loadu_ps(a_fp32[1] + kb_blk + ki), d1);
+      d2 = _mm256_fmadd_ps(wf0, _mm256_loadu_ps(a_fp32[2] + kb_blk + ki), d2);
+      d3 = _mm256_fmadd_ps(wf0, _mm256_loadu_ps(a_fp32[3] + kb_blk + ki), d3);
+    }
+    const __m256 sv0 = _mm256_set1_ps(s0);
+    r0 = _mm256_fmadd_ps(sv0, d0, r0);
+    r1 = _mm256_fmadd_ps(sv0, d1, r1);
+    r2 = _mm256_fmadd_ps(sv0, d2, r2);
+    r3 = _mm256_fmadd_ps(sv0, d3, r3);
+    for (; ki < blk_len; ++ki) {
+      const float wf0 = fp8_to_fp32_scalar(wp0[ki]);
+      tail0 += a_fp32[0][kb_blk + ki] * wf0 * s0;
+      tail1 += a_fp32[1][kb_blk + ki] * wf0 * s0;
+      tail2 += a_fp32[2][kb_blk + ki] * wf0 * s0;
+      tail3 += a_fp32[3][kb_blk + ki] * wf0 * s0;
+    }
+  }
+  const float v0 = hsum_avx2(r0) + tail0, v1 = hsum_avx2(r1) + tail1;
+  const float v2 = hsum_avx2(r2) + tail2, v3 = hsum_avx2(r3) + tail3;
+  if (first_k) {
+    c0[ni] = v0; c1[ni] = v1; c2[ni] = v2; c3[ni] = v3;
+  } else {
+    c0[ni] += v0; c1[ni] += v1; c2[ni] += v2; c3[ni] += v3;
+  }
+}
+
+static inline void fp8_kernel_1x1(
+    const float* ap, int k_len, int block_size, int n_blocks_k,
+    const uint8_t* b0, int n_blk0, int kb_global, const float* scales,
+    float* c0, int ni, bool first_k) {
+  __m256 r0 = _mm256_setzero_ps();
+  float tail0 = 0.0f;
+  for (int kb_blk = 0; kb_blk < k_len; kb_blk += block_size) {
+    const int blk_len = std::min(block_size, k_len - kb_blk);
+    const int k_blk_idx = (kb_global + kb_blk) / block_size;
+    const float s0 = scales[n_blk0 * n_blocks_k + k_blk_idx];
+    const uint8_t* wp0 = b0 + kb_blk;
+    __m256 acc1 = _mm256_setzero_ps(), acc2 = _mm256_setzero_ps();
+    int ki = 0;
+    for (; ki + 16 <= blk_len; ki += 16) {
+      acc1 = _mm256_fmadd_ps(fp8x8_to_fp32x8(wp0 + ki), _mm256_loadu_ps(ap + kb_blk + ki), acc1);
+      acc2 = _mm256_fmadd_ps(fp8x8_to_fp32x8(wp0 + ki + 8), _mm256_loadu_ps(ap + kb_blk + ki + 8), acc2);
+    }
+    for (; ki + 8 <= blk_len; ki += 8) {
+      acc1 = _mm256_fmadd_ps(fp8x8_to_fp32x8(wp0 + ki), _mm256_loadu_ps(ap + kb_blk + ki), acc1);
+    }
+    r0 = _mm256_fmadd_ps(_mm256_set1_ps(s0), _mm256_add_ps(acc1, acc2), r0);
+    for (; ki < blk_len; ++ki) {
+      tail0 += ap[kb_blk + ki] * fp8_to_fp32_scalar(wp0[ki]) * s0;
+    }
+  }
+  const float v0 = hsum_avx2(r0) + tail0;
+  if (first_k) c0[ni] = v0;
+  else         c0[ni] += v0;
+}
 
 static inline void gemm_fp8(
     int m, int n, int k,
@@ -158,56 +318,190 @@ static inline void gemm_fp8(
   ensure_fp8_lut_initialized();
 
   auto [n_start, n_end] = split_range(n, ith, nth);
+  if (m <= 0 || n_start >= n_end || k <= 0) return;
+
   const int block_size = b.block_size;
   const int n_blocks_k = div_up(k, block_size);
 
-  for (int ni = n_start; ni < n_end; ni++) {
-    const uint8_t* b_row = b.b + (size_t)ni * k;
-    const int n_block_idx = ni / block_size;
-
-    for (int mi = 0; mi < m; mi++) {
-      const ggml_bf16_t* a_row = a.data + (size_t)mi * a.k;
-      float sum = 0.0f;
-
-      for (int kb = 0; kb < k; kb += block_size) {
-        int k_len = std::min(block_size, k - kb);
-        int k_block_idx = kb / block_size;
-        float scale = b.d[n_block_idx * n_blocks_k + k_block_idx];
-
-        // Accumulate within this block
-        __m256 acc1 = _mm256_setzero_ps();
-        __m256 acc2 = _mm256_setzero_ps();
-        __m256 acc3 = _mm256_setzero_ps();
-        __m256 acc4 = _mm256_setzero_ps();
-
-        int ki = 0;
-        for (; ki + 32 <= k_len; ki += 32) {
-          acc1 = _mm256_fmadd_ps(load_bf16_to_fp32(a_row + kb + ki),
-                                  fp8x8_to_fp32x8(b_row + kb + ki), acc1);
-          acc2 = _mm256_fmadd_ps(load_bf16_to_fp32(a_row + kb + ki + 8),
-                                  fp8x8_to_fp32x8(b_row + kb + ki + 8), acc2);
-          acc3 = _mm256_fmadd_ps(load_bf16_to_fp32(a_row + kb + ki + 16),
-                                  fp8x8_to_fp32x8(b_row + kb + ki + 16), acc3);
-          acc4 = _mm256_fmadd_ps(load_bf16_to_fp32(a_row + kb + ki + 24),
-                                  fp8x8_to_fp32x8(b_row + kb + ki + 24), acc4);
+  // Fallback for unusually large block_size > 512 so kb stays aligned to block boundaries.
+  if (block_size <= 0 || block_size > 512) {
+    for (int ni = n_start; ni < n_end; ni++) {
+      const uint8_t* b_row = b.b + static_cast<size_t>(ni) * k;
+      const int n_block_idx = ni / block_size;
+      for (int mi = 0; mi < m; mi++) {
+        const ggml_bf16_t* a_row = a.data + static_cast<size_t>(mi) * a.k;
+        float sum = 0.0f;
+        for (int kb = 0; kb < k; kb += block_size) {
+          const int k_len = std::min(block_size, k - kb);
+          const float scale = b.d[n_block_idx * n_blocks_k + kb / block_size];
+          float block_sum = 0.0f;
+          for (int ki = 0; ki < k_len; ki++) {
+            block_sum += GGML_BF16_TO_FP32(a_row[kb + ki]) * fp8_to_fp32_scalar(b_row[kb + ki]);
+          }
+          sum += block_sum * scale;
         }
-        for (; ki + 8 <= k_len; ki += 8) {
-          acc1 = _mm256_fmadd_ps(load_bf16_to_fp32(a_row + kb + ki),
-                                  fp8x8_to_fp32x8(b_row + kb + ki), acc1);
-        }
-
-        float block_sum = hsum_avx2(_mm256_add_ps(_mm256_add_ps(acc1, acc3),
-                                                   _mm256_add_ps(acc2, acc4)));
-
-        // Scalar tail
-        for (; ki < k_len; ki++) {
-          block_sum += GGML_BF16_TO_FP32(a_row[kb + ki]) * fp8_to_fp32_scalar(b_row[kb + ki]);
-        }
-
-        sum += block_sum * scale;
+        c.data[static_cast<size_t>(mi) * n + ni] = sum;
       }
+    }
+    return;
+  }
 
-      c.data[mi * n + ni] = sum;
+  // Align K_TILE to block_size (standard 128 -> 512 = 4 blocks = 8 KiB FP32 A in L1d).
+  const int k_tile = (512 % block_size == 0) ? 512 : block_size;
+  constexpr int N_TILE = 128;
+  alignas(32) float a_fp32[4][512];
+
+  if (m == 1) {
+    for (int kb = 0; kb < k; kb += k_tile) {
+      const int k_len = std::min(k_tile, k - kb);
+      const bool first_k = (kb == 0);
+      fp8_bf16_to_fp32_tile(a.data + kb, a_fp32[0], k_len);
+      int ni = n_start;
+      for (; ni + 2 <= n_end; ni += 2) {
+        float* c_rows[1] = {c.data};
+        fp8_kernel_mx2<1>(a_fp32, k_len, block_size, n_blocks_k,
+                          b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                          (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+      }
+      for (; ni < n_end; ++ni) {
+        fp8_kernel_1x1(a_fp32[0], k_len, block_size, n_blocks_k,
+                       b.b + static_cast<size_t>(ni) * k, ni / block_size, kb, b.d, c.data, ni, first_k);
+      }
+    }
+    return;
+  }
+
+  if (m <= 4) {
+    for (int kb = 0; kb < k; kb += k_tile) {
+      const int k_len = std::min(k_tile, k - kb);
+      const bool first_k = (kb == 0);
+      for (int r = 0; r < m; ++r) {
+        fp8_bf16_to_fp32_tile(a.data + static_cast<size_t>(r) * a.k + kb, a_fp32[r], k_len);
+      }
+      int ni = n_start;
+      if (m == 4) {
+        float* c_rows[4] = {c.data, c.data + n, c.data + 2 * static_cast<size_t>(n),
+                            c.data + 3 * static_cast<size_t>(n)};
+        for (; ni + 2 <= n_end; ni += 2) {
+          fp8_kernel_mx2<4>(a_fp32, k_len, block_size, n_blocks_k,
+                            b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                            (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_end; ++ni) {
+          fp8_kernel_4x1(a_fp32, k_len, block_size, n_blocks_k,
+                         b.b + static_cast<size_t>(ni) * k, ni / block_size, kb, b.d,
+                         c_rows[0], c_rows[1], c_rows[2], c_rows[3], ni, first_k);
+        }
+      } else if (m == 3) {
+        float* c_rows[3] = {c.data, c.data + n, c.data + 2 * static_cast<size_t>(n)};
+        for (; ni + 2 <= n_end; ni += 2) {
+          fp8_kernel_mx2<3>(a_fp32, k_len, block_size, n_blocks_k,
+                            b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                            (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_end; ++ni) {
+          fp8_kernel_1x1(a_fp32[0], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                         ni / block_size, kb, b.d, c_rows[0], ni, first_k);
+          fp8_kernel_1x1(a_fp32[1], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                         ni / block_size, kb, b.d, c_rows[1], ni, first_k);
+          fp8_kernel_1x1(a_fp32[2], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                         ni / block_size, kb, b.d, c_rows[2], ni, first_k);
+        }
+      } else {  // m == 2
+        float* c_rows[2] = {c.data, c.data + n};
+        for (; ni + 2 <= n_end; ni += 2) {
+          fp8_kernel_mx2<2>(a_fp32, k_len, block_size, n_blocks_k,
+                            b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                            (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_end; ++ni) {
+          fp8_kernel_1x1(a_fp32[0], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                         ni / block_size, kb, b.d, c_rows[0], ni, first_k);
+          fp8_kernel_1x1(a_fp32[1], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                         ni / block_size, kb, b.d, c_rows[1], ni, first_k);
+        }
+      }
+    }
+    return;
+  }
+
+  // Batched / prefill (m > 4): 2D (N_TILE, k_tile) blocking so each weight panel stays L2-resident across M-tiles.
+  for (int nb = n_start; nb < n_end; nb += N_TILE) {
+    const int n_lim = std::min(nb + N_TILE, n_end);
+    for (int kb = 0; kb < k; kb += k_tile) {
+      const int k_len = std::min(k_tile, k - kb);
+      const bool first_k = (kb == 0);
+      int mi = 0;
+      for (; mi + 4 <= m; mi += 4) {
+        for (int r = 0; r < 4; ++r) {
+          fp8_bf16_to_fp32_tile(a.data + static_cast<size_t>(mi + r) * a.k + kb, a_fp32[r], k_len);
+        }
+        float* c_rows[4] = {
+            c.data + static_cast<size_t>(mi + 0) * n,
+            c.data + static_cast<size_t>(mi + 1) * n,
+            c.data + static_cast<size_t>(mi + 2) * n,
+            c.data + static_cast<size_t>(mi + 3) * n,
+        };
+        int ni = nb;
+        for (; ni + 2 <= n_lim; ni += 2) {
+          fp8_kernel_mx2<4>(a_fp32, k_len, block_size, n_blocks_k,
+                            b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                            (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+        }
+        for (; ni < n_lim; ++ni) {
+          fp8_kernel_4x1(a_fp32, k_len, block_size, n_blocks_k,
+                         b.b + static_cast<size_t>(ni) * k, ni / block_size, kb, b.d,
+                         c_rows[0], c_rows[1], c_rows[2], c_rows[3], ni, first_k);
+        }
+      }
+      const int rem = m - mi;
+      if (rem > 0) {
+        for (int r = 0; r < rem; ++r) {
+          fp8_bf16_to_fp32_tile(a.data + static_cast<size_t>(mi + r) * a.k + kb, a_fp32[r], k_len);
+        }
+        int ni = nb;
+        if (rem == 1) {
+          float* c_rows[1] = {c.data + static_cast<size_t>(mi) * n};
+          for (; ni + 2 <= n_lim; ni += 2) {
+            fp8_kernel_mx2<1>(a_fp32, k_len, block_size, n_blocks_k,
+                              b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                              (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+          }
+          for (; ni < n_lim; ++ni) {
+            fp8_kernel_1x1(a_fp32[0], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                           ni / block_size, kb, b.d, c_rows[0], ni, first_k);
+          }
+        } else if (rem == 2) {
+          float* c_rows[2] = {c.data + static_cast<size_t>(mi) * n, c.data + static_cast<size_t>(mi + 1) * n};
+          for (; ni + 2 <= n_lim; ni += 2) {
+            fp8_kernel_mx2<2>(a_fp32, k_len, block_size, n_blocks_k,
+                              b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                              (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+          }
+          for (; ni < n_lim; ++ni) {
+            fp8_kernel_1x1(a_fp32[0], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                           ni / block_size, kb, b.d, c_rows[0], ni, first_k);
+            fp8_kernel_1x1(a_fp32[1], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                           ni / block_size, kb, b.d, c_rows[1], ni, first_k);
+          }
+        } else {  // rem == 3
+          float* c_rows[3] = {c.data + static_cast<size_t>(mi) * n, c.data + static_cast<size_t>(mi + 1) * n,
+                              c.data + static_cast<size_t>(mi + 2) * n};
+          for (; ni + 2 <= n_lim; ni += 2) {
+            fp8_kernel_mx2<3>(a_fp32, k_len, block_size, n_blocks_k,
+                              b.b + static_cast<size_t>(ni + 0) * k, b.b + static_cast<size_t>(ni + 1) * k,
+                              (ni + 0) / block_size, (ni + 1) / block_size, kb, b.d, c_rows, ni + 0, ni + 1, first_k);
+          }
+          for (; ni < n_lim; ++ni) {
+            fp8_kernel_1x1(a_fp32[0], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                           ni / block_size, kb, b.d, c_rows[0], ni, first_k);
+            fp8_kernel_1x1(a_fp32[1], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                           ni / block_size, kb, b.d, c_rows[1], ni, first_k);
+            fp8_kernel_1x1(a_fp32[2], k_len, block_size, n_blocks_k, b.b + static_cast<size_t>(ni) * k,
+                           ni / block_size, kb, b.d, c_rows[2], ni, first_k);
+          }
+        }
+      }
     }
   }
 }
