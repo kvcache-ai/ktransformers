@@ -339,6 +339,20 @@ def _select_rawint4_backend(group_size: Optional[int] = None):
     return None
 
 
+def _host_supports_mxfp8_avx512() -> bool:
+    """Return True when the host CPU can run AMXMXFP8_KGroup_MOE without SIGILL.
+
+    GemmKernel224MXFP8SmallKGroup executes AVX-512 (F/BW/VBMI, plus BF16 when built
+    with __AVX512BF16__) and uses no AMX tile instructions.
+    """
+    fp8_kernel = str(getattr(kt_kernel_ext, "__fp8_kernel__", "") or "").lower()
+    cpu_variant = str(getattr(kt_kernel_ext, "__cpu_variant__", "") or "").lower()
+    required_flag_groups = [("avx512f",), ("avx512bw",), ("avx512_vbmi", "avx512vbmi")]
+    if fp8_kernel == "avx512-fp8-decode-bf16" or cpu_variant in {"avx512_bf16", "amx"}:
+        required_flag_groups.append(("avx512_bf16", "avx512bf16"))
+    return all(_host_has_cpu_flag(*group) for group in required_flag_groups)
+
+
 def _select_mxfp4_backend():
     """Select MXFP4 backend: AMX/AVX-512 (preferred) > AVX2 (fallback).
 
@@ -384,10 +398,11 @@ def _select_mxfp8_backend():
                 "KT_MXFP8_BACKEND=amx requested, but AMXMXFP8_KGroup_MOE is not compiled in. "
                 "Recompile with AVX512F + AVX512BW + AVX512_BF16 + AVX512_VBMI enabled."
             )
-        if not _host_has_cpu_flag("amx_tile", "amx_bf16"):
+        if not _host_supports_mxfp8_avx512():
             raise RuntimeError(
-                "KT_MXFP8_BACKEND=amx requested, but the host CPU lacks AMX (amx_tile / amx_bf16). "
-                "This would SIGILL at first forward. Unset the env to fall back to AVX2."
+                "KT_MXFP8_BACKEND=amx requested, but the host CPU lacks the AVX-512 features required "
+                "by AMXMXFP8_KGroup_MOE (avx512f/avx512bw/avx512_vbmi, plus avx512_bf16 for BF16 builds). "
+                "Unset the env to fall back to AVX2."
             )
         return AMXMXFP8_KGroup_MOE
 
@@ -399,9 +414,10 @@ def _select_mxfp8_backend():
             )
         return AVX2MXFP8_MOE
 
-    # Auto-select: prefer AMX iff the .so was built with it AND the runtime CPU has AMX.
-    # Compile-time-only check would SIGILL on AVX-512 CPUs lacking AMX (pre-Sapphire Rapids).
-    if _HAS_MXFP8_SUPPORT and _host_has_cpu_flag("amx_tile", "amx_bf16"):
+    # Auto-select: AMXMXFP8_KGroup_MOE is an AVX-512 (VBMI + optional BF16) kernel and
+    # executes no AMX tile instructions, so gate on the actual AVX-512 host features
+    # required by the loaded extension rather than amx_tile / amx_bf16.
+    if _HAS_MXFP8_SUPPORT and _host_supports_mxfp8_avx512():
         return AMXMXFP8_KGroup_MOE
     if _HAS_AVX2_MXFP8_SUPPORT:
         return AVX2MXFP8_MOE
