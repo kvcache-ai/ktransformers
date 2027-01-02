@@ -22,6 +22,7 @@ from kt_kernel.sft.base import BaseSFTMoEWrapper, KExpertsSFTBuffer
 from kt_kernel.sft.config import KTConfig
 from kt_kernel.sft.gpu_offload import GpuOffload
 from kt_kernel.sft.hub_io import HubIO
+from kt_kernel.sft.placement import CPU
 
 
 def test_on_demand_default(monkeypatch, tmp_path):
@@ -134,6 +135,17 @@ def test_cpu_worker_input_sync(device_type, monkeypatch):
     BaseSFTMoEWrapper._copy_grad_output_to_cpu(wrapper, buffer, source(4), 1)
     runtime.synchronize.assert_called_once_with(device)
     assert buffer.grad_output_cpu.item() == 4
+
+
+@pytest.mark.parametrize("owner", [CPU, 0], ids=["cpu-only", "other-rank"])
+def test_idle_rank_skips_route_reads(owner):
+    worker = GpuOffload(Mock(rank=1), torch.device("cpu"), num_gpus=2)
+    worker.plan = Mock(return_value=torch.tensor([owner, CPU], dtype=torch.int32))
+    worker.route_ids = Mock(return_value=torch.tensor([[0, 1]]))
+
+    assert worker.forward(0, 1, 2) == (0, 0)
+    assert worker.backward(0, 1, 2, dw_scale=0.5) == (0, 0)
+    worker.route_ids.assert_not_called()
 
 
 @pytest.mark.parametrize("device", ["cpu", "npu"] if hasattr(torch, "npu") and torch.npu.is_available() else ["cpu"])

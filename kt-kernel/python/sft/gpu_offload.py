@@ -142,7 +142,11 @@ class GpuOffload:
     # ----------------------------------------------------------- row index
     def _routes(self, layer_idx: int, total_qlen: int, num_experts: int):
         """This GPU's routes grouped by expert: [(e, token_idx, slot_idx)]."""
-        plan_dev = self.plan(layer_idx, num_experts).to(self.device, dtype=torch.int64)
+        plan = self.plan(layer_idx, num_experts)
+        # The plan is on the host. Idle ranks can skip copying and scanning all ranks' route IDs.
+        if self.rank not in plan.tolist():
+            return []
+        plan_dev = plan.to(self.device, dtype=torch.int64)
         ids = HubIO.read_rows(self.route_ids(), 0, total_qlen, self.device)
         k = ids.shape[1]
         flat = ids.view(-1)
@@ -151,7 +155,7 @@ class GpuOffload:
         owner[valid] = plan_dev[flat[valid]]
         sel = torch.nonzero(owner == self.rank).flatten()
         if sel.numel() == 0:
-            return [], ids
+            return []
         e_of = flat[sel]
         order = torch.argsort(e_of, stable=True)
         sel, e_of = sel[order], e_of[order]
@@ -162,15 +166,15 @@ class GpuOffload:
             idx = sel[start : start + c]
             out.append((e, idx // k, idx % k))
             start += c
-        return out, ids
+        return out
 
     # ------------------------------------------------------------- forward
     def forward(self, layer_idx: int, total_qlen: int, num_experts: int) -> None:
         """Compute this GPU's experts for all rows; publish dense partial output."""
-        routes, _ = self._routes(layer_idx, total_qlen, num_experts)
-        out_slab = self.partial("out", self.rank)
+        routes = self._routes(layer_idx, total_qlen, num_experts)
         if not routes:
             return 0, 0
+        out_slab = self.partial("out", self.rank)
         x_all = HubIO.read_rows(self.io.io("input"), 0, total_qlen, self.device)
         w_all = HubIO.read_rows(self.io.io("weights"), 0, total_qlen, self.device)
         gate, up, down = self.weights(layer_idx)
@@ -187,7 +191,7 @@ class GpuOffload:
     # ------------------------------------------------------------ backward
     def backward(self, layer_idx: int, total_qlen: int, num_experts: int, dw_scale: float) -> None:
         """Replay + VJP for this GPU's experts; publish dx / da partials, keep dW."""
-        routes, _ = self._routes(layer_idx, total_qlen, num_experts)
+        routes = self._routes(layer_idx, total_qlen, num_experts)
         self._pending_dw[layer_idx] = []
         if not routes:
             return 0, 0
