@@ -86,7 +86,7 @@ Then we start step-by-step injection of custom modules, our targets are:
 * Replace the RoPE module with a custom RoPE module.
 * Set the running device for each module.
 
-The full implementation of the injection rules can be found in the [here](https://github.com/kvcache-ai/ktransformers/blob/main/ktransformers/optimize/optimize_rules/DeepSeek-V2-Chat.yaml).
+The full implementation of the injection rules can be found in the [here](https://github.com/kvcache-ai/ktransformers/blob/main/archive/ktransformers/optimize/optimize_rules/DeepSeek-V2-Chat.yaml).
 
 ## Matrix Absorption-based MLA Injection
 
@@ -172,7 +172,7 @@ Through these two rules, we place all previously unmatched layers (and their sub
 ## Muti-GPU
 
 If you have multiple GPUs, you can set the device for each module to different GPUs. 
-DeepseekV2-Chat got 60 layers, if we got 2 GPUs, we can allocate 30 layers to each GPU. Complete multi GPU rule examples [here](https://github.com/kvcache-ai/ktransformers/blob/main/ktransformers/optimize/optimize_rules/DeepSeek-V2-Chat-multi-gpu.yaml).
+DeepseekV2-Chat got 60 layers, if we got 2 GPUs, we can allocate 30 layers to each GPU. Complete multi GPU rule examples [here](https://github.com/kvcache-ai/ktransformers/blob/main/archive/ktransformers/optimize/optimize_rules/DeepSeek-V2-Chat-multi-gpu.yaml).
 
 
 <p align="center">
