@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <cstring>
 
+#include "../ue8m0.hpp"
 #include "avx2_bf16_gemm.hpp"
 #include "avx2_bf16_utils.hpp"
 #include "fp8_dequant.hpp"
@@ -38,28 +39,17 @@
 namespace avx2 {
 
 // ============================================================================
-// ue8m0 → FP32 scale conversion (vectorized)
+// ue8m0 → FP32 scale conversion (shared AVX-512 / AVX2 / scalar helper)
 //
-// ue8m0 byte b ∈ [0, 255] → FP32 value 2^(b - 127).
-// IEEE754 FP32 layout: [sign:1][exp:8][mantissa:23]. Setting exp = b and
-// mantissa = 0 (with sign = 0) gives exactly 2^(b - 127).
-// Edge case: b=0 → (0 << 23) = 0.0f (technically 2^-127 ≈ 5.9e-39, accepted).
-// Verbatim copy of amx/mxfp8-moe.hpp::convert_ue8m0_to_fp32 — already pure AVX2.
+// OCP UE8M0 byte b ∈ [0, 255] encodes 2^(b - 127):
+//   b == 0 -> 2^(-127) (FP32 subnormal bits 0x00400000)
+//   b >= 1 -> (b << 23) (bits 23..30 == 0 for b == 0, so fast_fp32_to_ue8m0
+//             round-trips all 256 codes bit-exactly).
 // ============================================================================
 static inline void convert_ue8m0_to_fp32(float* __restrict dst,
                                          const uint8_t* __restrict src,
                                          size_t count) {
-  size_t i = 0;
-  for (; i + 8 <= count; i += 8) {
-    __m128i bytes = _mm_loadl_epi64((__m128i const*)(src + i));
-    __m256i dwords = _mm256_cvtepu8_epi32(bytes);
-    __m256 floats = _mm256_castsi256_ps(_mm256_slli_epi32(dwords, 23));
-    _mm256_storeu_ps(dst + i, floats);
-  }
-  for (; i < count; i++) {
-    uint32_t bits = static_cast<uint32_t>(src[i]) << 23;
-    std::memcpy(dst + i, &bits, sizeof(float));
-  }
+  kt_ue8m0::convert_ue8m0_to_fp32(dst, src, count);
 }
 
 // ============================================================================
