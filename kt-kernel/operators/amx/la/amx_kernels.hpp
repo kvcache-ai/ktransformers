@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -22,7 +24,7 @@
 namespace amx {
 
 // Compile-time detection: true when AMX intrinsics are available
-#if defined(__AMX__) || defined(__AMXINT8__) || defined(__AMXBF16__) || defined(__AMX_TILE__) || defined(HAVE_AMX)
+#if defined(__AMX__) || defined(__AMX_INT8__) || defined(__AMXBF16__) || defined(__AMX_TILE__) || defined(HAVE_AMX)
 inline constexpr bool AMX_AVAILABLE = true;
 #ifndef HAVE_AMX
 #define HAVE_AMX
@@ -3431,27 +3433,895 @@ struct GemmKernel224Int4SmallKGroup {
     acc[3] = _mm512_add_ps(acc[3], dot_scaled_decoded_kblock(a512, w3, abscale3));
   }
 
-  static inline void integer_mat_vec_kgroup(int m, int n, int k, int k_group_size, BufferA* ba, BufferB* bb,
-                                            BufferC* bc, int ith, int nth) {
+  static inline bool use_amx_int8() {
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__) && (defined(__x86_64__) || defined(_M_X64))
+    static const bool requested = [] {
+      const char* value = std::getenv("KT_K2_INT4_KGROUP_AMX");
+      return value == nullptr || value[0] != '0';
+    }();
+    static thread_local const bool available =
+        requested && __builtin_cpu_supports("amx-int8") && __builtin_cpu_supports("amx-tile") && amx::enable_amx();
+    return available;
+#else
+    return false;
+#endif
+  }
+
+  static inline bool use_avx512_vnni() {
+#if (defined(__x86_64__) || defined(_M_X64))
+    static const bool available =
+        __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+        __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("avx512vnni");
+    return available;
+#else
+    return false;
+#endif
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+#define KT_AMX_KGROUP_TARGET __attribute__((target("amx-tile,amx-int8,avx512f,avx512bw,avx512vl,avx512vnni,bmi2")))
+#define KT_AVX512_KGROUP_TARGET __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,bmi2")))
+#define KT_AVX512_KGROUP_INLINE __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,bmi2"), always_inline))
+#else
+#define KT_AMX_KGROUP_TARGET
+#define KT_AVX512_KGROUP_TARGET
+#define KT_AVX512_KGROUP_INLINE
+#endif
+
+  KT_AVX512_KGROUP_INLINE
+  static inline __m512 make_scale_pair_vnni(float scale0, float scale1) {
+    return _mm512_mask_blend_ps(0xFF00u, _mm512_set1_ps(scale0), _mm512_set1_ps(scale1));
+  }
+
+  KT_AVX512_KGROUP_INLINE
+  static inline __m512i decode_int4_kblock_vnni(__m256i b256) {
+    const __m256i sign_xor = _mm256_set1_epi8((char)0x88);
+    const __m256i hi_mask = _mm256_set1_epi8((char)0xF0);
+    const __m512i lane_shuffle = _mm512_set_epi64(7, 6, 3, 2, 5, 4, 1, 0);
+    b256 = _mm256_xor_si256(b256, sign_xor);
+    __m256i b_hi = _mm256_and_si256(b256, hi_mask);
+    __m256i b_lo = _mm256_slli_epi16(_mm256_andnot_si256(hi_mask, b256), 4);
+    __m256i ulo = _mm256_unpacklo_epi8(b_lo, b_hi);
+    __m256i uhi = _mm256_unpackhi_epi8(b_lo, b_hi);
+    __m512i res = _mm512_inserti64x4(_mm512_castsi256_si512(ulo), uhi, 1);
+    return _mm512_permutexvar_epi64(lane_shuffle, res);
+  }
+
+  template <class BufferA, class BufferB, bool BlockedB>
+  KT_AVX512_KGROUP_INLINE
+  static inline __m256i load_b_kblock_256(const BufferB* bb, int n_pos, int kb, int k) {
+    if constexpr (BlockedB) {
+      return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bb->get_kblock(n_pos, kb * 64)));
+    } else {
+      return _mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+          reinterpret_cast<const uint8_t*>(bb->b) + size_t(n_pos) * (k / 2) + kb * 32));
+    }
+  }
+
+  template <class BufferA>
+  KT_AVX512_KGROUP_INLINE
+  static inline __m512i load_a_kblock_512(BufferA* ba, int m, int k, int m_pos, int kk, bool a_blocked) {
+    if (a_blocked) return _mm512_loadu_si512(ba->get_submat(m, k, m_pos, kk));
+    return _mm512_loadu_si512(ba->a + size_t(m_pos) * k + kk);
+  }
+
+  // Decode 16 rows x 32 packed int4 weights (16 bytes/row) into an AMX 8x64
+  // VNNI-packed int8 B tile using 8 x 512-bit stores.
+  KT_AMX_KGROUP_TARGET
+  static inline void unpack_16rows_k32_to_amx_b(const uint8_t* base, size_t row_stride_bytes, int8_t* b_tile_512b) {
+    const __m512i sign_xor = _mm512_set1_epi8((char)0x88);
+    const __m512i hi_mask = _mm512_set1_epi8((char)0xF0);
+    __m128i lo_r[4][4], hi_r[4][4];
+    for (int g = 0; g < 4; ++g) {
+      const uint8_t* p0 = base + size_t(g * 4 + 0) * row_stride_bytes;
+      const uint8_t* p1 = base + size_t(g * 4 + 1) * row_stride_bytes;
+      const uint8_t* p2 = base + size_t(g * 4 + 2) * row_stride_bytes;
+      const uint8_t* p3 = base + size_t(g * 4 + 3) * row_stride_bytes;
+      __m512i v = _mm512_castsi128_si512(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p0)));
+      v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p1)), 1);
+      v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p2)), 2);
+      v = _mm512_inserti32x4(v, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p3)), 3);
+      v = _mm512_xor_si512(v, sign_xor);
+      __m512i v_hi = _mm512_and_si512(v, hi_mask);
+      __m512i v_lo = _mm512_slli_epi16(_mm512_andnot_si512(hi_mask, v), 4);
+      __m512i a = _mm512_unpacklo_epi8(v_lo, v_hi);  // k = 0..15
+      __m512i b = _mm512_unpackhi_epi8(v_lo, v_hi);  // k = 16..31
+
+      auto tr4 = [](__m512i x, __m128i out[4]) {
+        __m512i x1 = _mm512_shuffle_i32x4(x, x, 0x39);
+        __m512i x2 = _mm512_shuffle_i32x4(x1, x1, 0x39);
+        __m512i x3 = _mm512_shuffle_i32x4(x2, x2, 0x39);
+        __m512i u01_lo = _mm512_unpacklo_epi32(x, x1);
+        __m512i u01_hi = _mm512_unpackhi_epi32(x, x1);
+        __m512i u23_lo = _mm512_unpacklo_epi32(x2, x3);
+        __m512i u23_hi = _mm512_unpackhi_epi32(x2, x3);
+        out[0] = _mm512_castsi512_si128(_mm512_unpacklo_epi64(u01_lo, u23_lo));
+        out[1] = _mm512_castsi512_si128(_mm512_unpackhi_epi64(u01_lo, u23_lo));
+        out[2] = _mm512_castsi512_si128(_mm512_unpacklo_epi64(u01_hi, u23_hi));
+        out[3] = _mm512_castsi512_si128(_mm512_unpackhi_epi64(u01_hi, u23_hi));
+      };
+      tr4(a, lo_r[g]);
+      tr4(b, hi_r[g]);
+    }
+    for (int r = 0; r < 4; ++r) {
+      __m512i s_lo = _mm512_castsi128_si512(lo_r[0][r]);
+      s_lo = _mm512_inserti32x4(s_lo, lo_r[1][r], 1);
+      s_lo = _mm512_inserti32x4(s_lo, lo_r[2][r], 2);
+      s_lo = _mm512_inserti32x4(s_lo, lo_r[3][r], 3);
+      _mm512_store_si512(reinterpret_cast<__m512i*>(b_tile_512b + r * 64), s_lo);
+
+      __m512i s_hi = _mm512_castsi128_si512(hi_r[0][r]);
+      s_hi = _mm512_inserti32x4(s_hi, hi_r[1][r], 1);
+      s_hi = _mm512_inserti32x4(s_hi, hi_r[2][r], 2);
+      s_hi = _mm512_inserti32x4(s_hi, hi_r[3][r], 3);
+      _mm512_store_si512(reinterpret_cast<__m512i*>(b_tile_512b + (r + 4) * 64), s_hi);
+    }
+  }
+
+  // Transpose [16][groups] row-major B scales into [groups][16] contiguous
+  // 64-byte vectors in registers (16x16 blocks), eliminating gathers in the K loop.
+  KT_AVX512_KGROUP_TARGET
+  static void transpose_scales_16xG(const float* src, int groups, float* dst) {
+    int g = 0;
+    for (; g + 16 <= groups; g += 16) {
+      __m512 r[16], t[16];
+      for (int i = 0; i < 16; ++i) r[i] = _mm512_loadu_ps(src + size_t(i) * groups + g);
+      for (int i = 0; i < 16; i += 2) {
+        t[i + 0] = _mm512_unpacklo_ps(r[i], r[i + 1]);
+        t[i + 1] = _mm512_unpackhi_ps(r[i], r[i + 1]);
+      }
+      for (int i = 0; i < 16; i += 4) {
+        __m512 a0 = _mm512_shuffle_ps(t[i + 0], t[i + 2], 0x44);
+        __m512 a1 = _mm512_shuffle_ps(t[i + 0], t[i + 2], 0xEE);
+        __m512 a2 = _mm512_shuffle_ps(t[i + 1], t[i + 3], 0x44);
+        __m512 a3 = _mm512_shuffle_ps(t[i + 1], t[i + 3], 0xEE);
+        r[i + 0] = a0;
+        r[i + 1] = a1;
+        r[i + 2] = a2;
+        r[i + 3] = a3;
+      }
+      for (int c = 0; c < 4; ++c) {
+        __m512 v0 = _mm512_shuffle_f32x4(r[c + 0], r[c + 4], 0x88);
+        __m512 v1 = _mm512_shuffle_f32x4(r[c + 0], r[c + 4], 0xDD);
+        __m512 v2 = _mm512_shuffle_f32x4(r[c + 8], r[c + 12], 0x88);
+        __m512 v3 = _mm512_shuffle_f32x4(r[c + 8], r[c + 12], 0xDD);
+        _mm512_storeu_ps(dst + size_t(g + c + 0) * 16, _mm512_shuffle_f32x4(v0, v2, 0x88));
+        _mm512_storeu_ps(dst + size_t(g + c + 4) * 16, _mm512_shuffle_f32x4(v1, v3, 0x88));
+        _mm512_storeu_ps(dst + size_t(g + c + 8) * 16, _mm512_shuffle_f32x4(v0, v2, 0xDD));
+        _mm512_storeu_ps(dst + size_t(g + c + 12) * 16, _mm512_shuffle_f32x4(v1, v3, 0xDD));
+      }
+    }
+    const __m512i idx = _mm512_mullo_epi32(_mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+                                           _mm512_set1_epi32(groups));
+    for (; g < groups; ++g) {
+      _mm512_storeu_ps(dst + size_t(g) * 16, _mm512_i32gather_ps(idx, src + g, 4));
+    }
+  }
+
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__)
+  struct SmallKGroupTileGuard {
+    ~SmallKGroupTileGuard() { _tile_release(); }
+  };
+
+  // Hardware AMX 16x32 @ 8x64 tdpbssd kernel with pre-transposed B scales.
+  // Supports full 32x32 / 32x16 panels as well as padded 4..31-row panels.
+  template <class BufferA, class BufferB, class BufferC, bool BlockedB>
+  KT_AMX_KGROUP_TARGET
+  static void matmat_amx_kgroup(int m, int n, int k, int k_group_size, int n_start, int n_amx_end, BufferA* ba,
+                                BufferB* bb, BufferC* bc) {
+    SmallKGroupTileGuard tile_guard;
+    const int groups = k / k_group_size;
+    const int k_steps_per_group = k_group_size / 32;
+    const size_t b_stride = BlockedB ? 32 : size_t(k / 2);
+    const bool a_blocked = (k > K_BLOCK);
+
+    auto get_b_ptr = [&](int row, int kk) -> const uint8_t* {
+      if constexpr (BlockedB) {
+        return bb->get_kblock(row, kk & ~63) + ((kk & 32) >> 1);
+      } else {
+        return reinterpret_cast<const uint8_t*>(bb->b) + size_t(row) * (k / 2) + kk / 2;
+      }
+    };
+
+    amx::TileConfig tc;
+    tc.set_row_col(0, 16, 32);
+    tc.set_row_col(1, 16, 32);
+    tc.set_row_col(2, 8, 64);
+    tc.set_row_col(3, 8, 64);
+    tc.set_row_col(4, 16, 64);
+    tc.set_row_col(5, 16, 64);
+    tc.set_row_col(6, 16, 64);
+    tc.set_row_col(7, 16, 64);
+    tc.set_config();
+
+    const __m512 inv16 = _mm512_set1_ps(1.0f / 16.0f);
+    alignas(64) int8_t b_tile0[512];
+    alignas(64) int8_t b_tile1[512];
+    alignas(64) int32_t c_tile[4][256];
+    alignas(64) int8_t a_pk0[512];
+    alignas(64) int8_t a_pk1[512];
+    alignas(64) float bs_stack[32 * 256];
+    thread_local std::vector<float> bs_heap;
+    float* bs_panel = bs_stack;
+    if (groups > 256) {
+      bs_heap.resize(size_t(32) * groups);
+      bs_panel = bs_heap.data();
+    }
+
+    int m_pos = 0;
+    for (; m_pos + 32 <= m; m_pos += 32) {
+      int n_pos = n_start;
+      for (; n_pos + 32 <= n_amx_end; n_pos += 32) {
+        float* bs0 = bs_panel;
+        float* bs1 = bs_panel + size_t(16) * groups;
+        transpose_scales_16xG(bb->d + size_t(n_pos) * groups, groups, bs0);
+        transpose_scales_16xG(bb->d + size_t(n_pos + 16) * groups, groups, bs1);
+        alignas(64) float acc[4][16][16];
+        std::memset(acc, 0, sizeof(acc));
+        for (int g = 0; g < groups; ++g) {
+          _tile_zero(4);
+          _tile_zero(5);
+          _tile_zero(6);
+          _tile_zero(7);
+          for (int ks = 0; ks < k_steps_per_group; ++ks) {
+            const int kk = g * k_group_size + ks * 32;
+            unpack_16rows_k32_to_amx_b(get_b_ptr(n_pos, kk), b_stride, b_tile0);
+            unpack_16rows_k32_to_amx_b(get_b_ptr(n_pos + 16, kk), b_stride, b_tile1);
+            _tile_loadd(2, b_tile0, 64);
+            _tile_loadd(3, b_tile1, 64);
+            if (!a_blocked) {
+              _tile_loadd(0, ba->a + size_t(m_pos) * k + kk, k);
+              _tile_loadd(1, ba->a + size_t(m_pos + 16) * k + kk, k);
+            } else {
+              for (int r = 0; r < 16; ++r) {
+                std::memcpy(a_pk0 + r * 32, ba->get_submat(m, k, m_pos + r, kk), 32);
+                std::memcpy(a_pk1 + r * 32, ba->get_submat(m, k, m_pos + 16 + r, kk), 32);
+              }
+              _tile_loadd(0, a_pk0, 32);
+              _tile_loadd(1, a_pk1, 32);
+            }
+            _tile_dpbssd(4, 0, 2);
+            _tile_dpbssd(5, 0, 3);
+            _tile_dpbssd(6, 1, 2);
+            _tile_dpbssd(7, 1, 3);
+          }
+          _tile_stored(4, c_tile[0], 64);
+          _tile_stored(5, c_tile[1], 64);
+          _tile_stored(6, c_tile[2], 64);
+          _tile_stored(7, c_tile[3], 64);
+          const __m512 bv0 = _mm512_loadu_ps(bs0 + size_t(g) * 16);
+          const __m512 bv1 = _mm512_loadu_ps(bs1 + size_t(g) * 16);
+          for (int r = 0; r < 16; ++r) {
+            const __m512 as0 = _mm512_set1_ps(ba->d[size_t(m_pos + r) * groups + g]);
+            const __m512 as1 = _mm512_set1_ps(ba->d[size_t(m_pos + 16 + r) * groups + g]);
+            _mm512_store_ps(
+                acc[0][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[0]) + r)),
+                                           _mm512_mul_ps(as0, bv0), _mm512_load_ps(acc[0][r])));
+            _mm512_store_ps(
+                acc[1][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[1]) + r)),
+                                           _mm512_mul_ps(as0, bv1), _mm512_load_ps(acc[1][r])));
+            _mm512_store_ps(
+                acc[2][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[2]) + r)),
+                                           _mm512_mul_ps(as1, bv0), _mm512_load_ps(acc[2][r])));
+            _mm512_store_ps(
+                acc[3][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[3]) + r)),
+                                           _mm512_mul_ps(as1, bv1), _mm512_load_ps(acc[3][r])));
+          }
+        }
+        for (int r = 0; r < 16; ++r) {
+          float* d0 = bc->get_submat(m, n, m_pos + r, n_pos);
+          float* d1 = bc->get_submat(m, n, m_pos + 16 + r, n_pos);
+          _mm512_storeu_ps(d0, _mm512_mul_ps(_mm512_load_ps(acc[0][r]), inv16));
+          _mm512_storeu_ps(d0 + 16, _mm512_mul_ps(_mm512_load_ps(acc[1][r]), inv16));
+          _mm512_storeu_ps(d1, _mm512_mul_ps(_mm512_load_ps(acc[2][r]), inv16));
+          _mm512_storeu_ps(d1 + 16, _mm512_mul_ps(_mm512_load_ps(acc[3][r]), inv16));
+        }
+      }
+      for (; n_pos + 16 <= n_amx_end; n_pos += 16) {
+        float* bs0 = bs_panel;
+        transpose_scales_16xG(bb->d + size_t(n_pos) * groups, groups, bs0);
+        alignas(64) float acc0[16][16], acc1[16][16];
+        std::memset(acc0, 0, sizeof(acc0));
+        std::memset(acc1, 0, sizeof(acc1));
+        for (int g = 0; g < groups; ++g) {
+          _tile_zero(4);
+          _tile_zero(6);
+          for (int ks = 0; ks < k_steps_per_group; ++ks) {
+            const int kk = g * k_group_size + ks * 32;
+            unpack_16rows_k32_to_amx_b(get_b_ptr(n_pos, kk), b_stride, b_tile0);
+            _tile_loadd(2, b_tile0, 64);
+            if (!a_blocked) {
+              _tile_loadd(0, ba->a + size_t(m_pos) * k + kk, k);
+              _tile_loadd(1, ba->a + size_t(m_pos + 16) * k + kk, k);
+            } else {
+              for (int r = 0; r < 16; ++r) {
+                std::memcpy(a_pk0 + r * 32, ba->get_submat(m, k, m_pos + r, kk), 32);
+                std::memcpy(a_pk1 + r * 32, ba->get_submat(m, k, m_pos + 16 + r, kk), 32);
+              }
+              _tile_loadd(0, a_pk0, 32);
+              _tile_loadd(1, a_pk1, 32);
+            }
+            _tile_dpbssd(4, 0, 2);
+            _tile_dpbssd(6, 1, 2);
+          }
+          _tile_stored(4, c_tile[0], 64);
+          _tile_stored(6, c_tile[2], 64);
+          const __m512 bv0 = _mm512_loadu_ps(bs0 + size_t(g) * 16);
+          for (int r = 0; r < 16; ++r) {
+            const __m512 as0 = _mm512_set1_ps(ba->d[size_t(m_pos + r) * groups + g]);
+            const __m512 as1 = _mm512_set1_ps(ba->d[size_t(m_pos + 16 + r) * groups + g]);
+            _mm512_store_ps(
+                acc0[r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[0]) + r)),
+                                         _mm512_mul_ps(as0, bv0), _mm512_load_ps(acc0[r])));
+            _mm512_store_ps(
+                acc1[r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[2]) + r)),
+                                         _mm512_mul_ps(as1, bv0), _mm512_load_ps(acc1[r])));
+          }
+        }
+        for (int r = 0; r < 16; ++r) {
+          _mm512_storeu_ps(bc->get_submat(m, n, m_pos + r, n_pos), _mm512_mul_ps(_mm512_load_ps(acc0[r]), inv16));
+          _mm512_storeu_ps(bc->get_submat(m, n, m_pos + 16 + r, n_pos), _mm512_mul_ps(_mm512_load_ps(acc1[r]), inv16));
+        }
+      }
+    }
+
+    // Remainder 4..31 rows: register-resident 16x16 or padded 16..31 x 16/32 AMX.
+    if (m_pos < m) {
+      const int m_rem = m - m_pos;
+      const int m0 = std::min(16, m_rem);
+      const int m1 = std::max(0, m_rem - 16);
+      std::memset(a_pk0, 0, sizeof(a_pk0));
+      std::memset(a_pk1, 0, sizeof(a_pk1));
+
+      if (m1 > 0) {
+        int n_pos = n_start;
+        for (; n_pos + 32 <= n_amx_end; n_pos += 32) {
+          float* bs0 = bs_panel;
+          float* bs1 = bs_panel + size_t(16) * groups;
+          transpose_scales_16xG(bb->d + size_t(n_pos) * groups, groups, bs0);
+          transpose_scales_16xG(bb->d + size_t(n_pos + 16) * groups, groups, bs1);
+          alignas(64) float acc[4][16][16];
+          std::memset(acc, 0, sizeof(acc));
+          for (int g = 0; g < groups; ++g) {
+            _tile_zero(4);
+            _tile_zero(5);
+            _tile_zero(6);
+            _tile_zero(7);
+            for (int ks = 0; ks < k_steps_per_group; ++ks) {
+              const int kk = g * k_group_size + ks * 32;
+              unpack_16rows_k32_to_amx_b(get_b_ptr(n_pos, kk), b_stride, b_tile0);
+              unpack_16rows_k32_to_amx_b(get_b_ptr(n_pos + 16, kk), b_stride, b_tile1);
+              _tile_loadd(2, b_tile0, 64);
+              _tile_loadd(3, b_tile1, 64);
+              if (!a_blocked && m0 == 16) {
+                _tile_loadd(0, ba->a + size_t(m_pos) * k + kk, k);
+              } else {
+                for (int r = 0; r < m0; ++r) {
+                  const int8_t* src = a_blocked ? ba->get_submat(m, k, m_pos + r, kk) : (ba->a + size_t(m_pos + r) * k + kk);
+                  std::memcpy(a_pk0 + r * 32, src, 32);
+                }
+                _tile_loadd(0, a_pk0, 32);
+              }
+              for (int r = 0; r < m1; ++r) {
+                const int8_t* src =
+                    a_blocked ? ba->get_submat(m, k, m_pos + 16 + r, kk) : (ba->a + size_t(m_pos + 16 + r) * k + kk);
+                std::memcpy(a_pk1 + r * 32, src, 32);
+              }
+              _tile_loadd(1, a_pk1, 32);
+              _tile_dpbssd(4, 0, 2);
+              _tile_dpbssd(5, 0, 3);
+              _tile_dpbssd(6, 1, 2);
+              _tile_dpbssd(7, 1, 3);
+            }
+            _tile_stored(4, c_tile[0], 64);
+            _tile_stored(5, c_tile[1], 64);
+            _tile_stored(6, c_tile[2], 64);
+            _tile_stored(7, c_tile[3], 64);
+            const __m512 bv0 = _mm512_loadu_ps(bs0 + size_t(g) * 16);
+            const __m512 bv1 = _mm512_loadu_ps(bs1 + size_t(g) * 16);
+            for (int r = 0; r < m0; ++r) {
+              const __m512 as0 = _mm512_set1_ps(ba->d[size_t(m_pos + r) * groups + g]);
+              _mm512_store_ps(
+                  acc[0][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[0]) + r)),
+                                             _mm512_mul_ps(as0, bv0), _mm512_load_ps(acc[0][r])));
+              _mm512_store_ps(
+                  acc[1][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[1]) + r)),
+                                             _mm512_mul_ps(as0, bv1), _mm512_load_ps(acc[1][r])));
+            }
+            for (int r = 0; r < m1; ++r) {
+              const __m512 as1 = _mm512_set1_ps(ba->d[size_t(m_pos + 16 + r) * groups + g]);
+              _mm512_store_ps(
+                  acc[2][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[2]) + r)),
+                                             _mm512_mul_ps(as1, bv0), _mm512_load_ps(acc[2][r])));
+              _mm512_store_ps(
+                  acc[3][r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[3]) + r)),
+                                             _mm512_mul_ps(as1, bv1), _mm512_load_ps(acc[3][r])));
+            }
+          }
+          for (int r = 0; r < m0; ++r) {
+            float* d0 = bc->get_submat(m, n, m_pos + r, n_pos);
+            _mm512_storeu_ps(d0, _mm512_mul_ps(_mm512_load_ps(acc[0][r]), inv16));
+            _mm512_storeu_ps(d0 + 16, _mm512_mul_ps(_mm512_load_ps(acc[1][r]), inv16));
+          }
+          for (int r = 0; r < m1; ++r) {
+            float* d1 = bc->get_submat(m, n, m_pos + 16 + r, n_pos);
+            _mm512_storeu_ps(d1, _mm512_mul_ps(_mm512_load_ps(acc[2][r]), inv16));
+            _mm512_storeu_ps(d1 + 16, _mm512_mul_ps(_mm512_load_ps(acc[3][r]), inv16));
+          }
+        }
+        for (; n_pos + 16 <= n_amx_end; n_pos += 16) {
+          float* bs0 = bs_panel;
+          transpose_scales_16xG(bb->d + size_t(n_pos) * groups, groups, bs0);
+          alignas(64) float acc0[16][16], acc1[16][16];
+          std::memset(acc0, 0, sizeof(acc0));
+          std::memset(acc1, 0, sizeof(acc1));
+          for (int g = 0; g < groups; ++g) {
+            _tile_zero(4);
+            _tile_zero(6);
+            for (int ks = 0; ks < k_steps_per_group; ++ks) {
+              const int kk = g * k_group_size + ks * 32;
+              unpack_16rows_k32_to_amx_b(get_b_ptr(n_pos, kk), b_stride, b_tile0);
+              _tile_loadd(2, b_tile0, 64);
+              if (!a_blocked && m0 == 16) {
+                _tile_loadd(0, ba->a + size_t(m_pos) * k + kk, k);
+              } else {
+                for (int r = 0; r < m0; ++r) {
+                  const int8_t* src = a_blocked ? ba->get_submat(m, k, m_pos + r, kk) : (ba->a + size_t(m_pos + r) * k + kk);
+                  std::memcpy(a_pk0 + r * 32, src, 32);
+                }
+                _tile_loadd(0, a_pk0, 32);
+              }
+              for (int r = 0; r < m1; ++r) {
+                const int8_t* src =
+                    a_blocked ? ba->get_submat(m, k, m_pos + 16 + r, kk) : (ba->a + size_t(m_pos + 16 + r) * k + kk);
+                std::memcpy(a_pk1 + r * 32, src, 32);
+              }
+              _tile_loadd(1, a_pk1, 32);
+              _tile_dpbssd(4, 0, 2);
+              _tile_dpbssd(6, 1, 2);
+            }
+            _tile_stored(4, c_tile[0], 64);
+            _tile_stored(6, c_tile[2], 64);
+            const __m512 bv0 = _mm512_loadu_ps(bs0 + size_t(g) * 16);
+            for (int r = 0; r < m0; ++r) {
+              const __m512 as0 = _mm512_set1_ps(ba->d[size_t(m_pos + r) * groups + g]);
+              _mm512_store_ps(
+                  acc0[r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[0]) + r)),
+                                           _mm512_mul_ps(as0, bv0), _mm512_load_ps(acc0[r])));
+            }
+            for (int r = 0; r < m1; ++r) {
+              const __m512 as1 = _mm512_set1_ps(ba->d[size_t(m_pos + 16 + r) * groups + g]);
+              _mm512_store_ps(
+                  acc1[r], _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[2]) + r)),
+                                           _mm512_mul_ps(as1, bv0), _mm512_load_ps(acc1[r])));
+            }
+          }
+          for (int r = 0; r < m0; ++r)
+            _mm512_storeu_ps(bc->get_submat(m, n, m_pos + r, n_pos), _mm512_mul_ps(_mm512_load_ps(acc0[r]), inv16));
+          for (int r = 0; r < m1; ++r)
+            _mm512_storeu_ps(bc->get_submat(m, n, m_pos + 16 + r, n_pos), _mm512_mul_ps(_mm512_load_ps(acc1[r]), inv16));
+        }
+      } else {
+        // 4..16 rows: 16x16 register-resident (zero C spills, zero gathers).
+        for (int n_pos = n_start; n_pos + 16 <= n_amx_end; n_pos += 16) {
+          float* bs0 = bs_panel;
+          transpose_scales_16xG(bb->d + size_t(n_pos) * groups, groups, bs0);
+          __m512 acc[16];
+          for (int r = 0; r < m0; ++r) acc[r] = _mm512_setzero_ps();
+          for (int g = 0; g < groups; ++g) {
+            _tile_zero(4);
+            for (int ks = 0; ks < k_steps_per_group; ++ks) {
+              const int kk = g * k_group_size + ks * 32;
+              unpack_16rows_k32_to_amx_b(get_b_ptr(n_pos, kk), b_stride, b_tile0);
+              _tile_loadd(2, b_tile0, 64);
+              if (!a_blocked && m0 == 16) {
+                _tile_loadd(0, ba->a + size_t(m_pos) * k + kk, k);
+              } else {
+                for (int r = 0; r < m0; ++r) {
+                  const int8_t* src = a_blocked ? ba->get_submat(m, k, m_pos + r, kk) : (ba->a + size_t(m_pos + r) * k + kk);
+                  std::memcpy(a_pk0 + r * 32, src, 32);
+                }
+                _tile_loadd(0, a_pk0, 32);
+              }
+              _tile_dpbssd(4, 0, 2);
+            }
+            _tile_stored(4, c_tile[0], 64);
+            const __m512 bv = _mm512_loadu_ps(bs0 + size_t(g) * 16);
+            for (int r = 0; r < m0; ++r) {
+              acc[r] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_load_si512(reinterpret_cast<const __m512i*>(c_tile[0]) + r)),
+                                       _mm512_mul_ps(_mm512_set1_ps(ba->d[size_t(m_pos + r) * groups + g]), bv), acc[r]);
+            }
+          }
+          for (int r = 0; r < m0; ++r)
+            _mm512_storeu_ps(bc->get_submat(m, n, m_pos + r, n_pos), _mm512_mul_ps(acc[r], inv16));
+        }
+      }
+    }
+  }
+#endif
+
+  // Zero-spill AVX-512 VNNI kernel for small-M decode (m=1..3), non-AMX CPUs,
+  // k % 64 == 32 tails, and <16-column N remainders.
+  template <int Rows, int NB, class BufferA, class BufferB, class BufferC, bool BlockedB, bool BlockedA, bool KGroup32>
+  KT_AVX512_KGROUP_TARGET
+  static void avx512_kgroup_vnni_uk(int m, int n, int k, int k_group_size, int m_pos, int n_pos, BufferA* ba,
+                                    BufferB* bb, BufferC* bc) {
+    const int groups = KGroup32 ? (k >> 5) : (k / k_group_size);
+    const int k_blocks = k / 64;
+    const __m512i offset = _mm512_set1_epi8(-128);
+    __m512 acc[Rows][NB];
+#pragma GCC unroll 8
+    for (int r = 0; r < Rows; ++r)
+#pragma GCC unroll 4
+      for (int j = 0; j < NB; ++j) acc[r][j] = _mm512_setzero_ps();
+
+    for (int kb = 0; kb < k_blocks; ++kb) {
+      const int kk = kb * 64;
+      const int g0 = KGroup32 ? (kb * 2) : (kk / k_group_size);
+      const int g1 = KGroup32 ? (kb * 2 + 1) : ((kk + 32) / k_group_size);
+      if constexpr (Rows >= 4 && NB == 2) {
+        // Load both decoded weights + neg-corrections + scales (6 ZMMs),
+        // then stream A rows on the fly -> <= 22 ZMMs total, ZERO spills.
+        const __m512i w0 =
+            decode_int4_kblock_vnni(load_b_kblock_256<BufferA, BufferB, BlockedB>(bb, n_pos + 0, kb, k));
+        const __m512i nc0 =
+            _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w0));
+        const float* bs_p0 = bb->d + size_t(n_pos + 0) * groups;
+        const __m512 bv0 = make_scale_pair_vnni(bs_p0[g0], bs_p0[g1]);
+        const __m512i w1 =
+            decode_int4_kblock_vnni(load_b_kblock_256<BufferA, BufferB, BlockedB>(bb, n_pos + 1, kb, k));
+        const __m512i nc1 =
+            _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w1));
+        const float* bs_p1 = bb->d + size_t(n_pos + 1) * groups;
+        const __m512 bv1 = make_scale_pair_vnni(bs_p1[g0], bs_p1[g1]);
+#pragma GCC unroll 8
+        for (int r = 0; r < Rows; ++r) {
+          const __m512i a_raw = BlockedA ? _mm512_loadu_si512(ba->get_submat(m, k, m_pos + r, kk))
+                                         : _mm512_loadu_si512(ba->a + size_t(m_pos + r) * k + kk);
+          const __m512i ax = _mm512_xor_si512(a_raw, offset);
+          const float* as_p = ba->d + size_t(m_pos + r) * groups;
+          const __m512 av = make_scale_pair_vnni(as_p[g0], as_p[g1]);
+          acc[r][0] =
+              _mm512_fmadd_ps(_mm512_mul_ps(av, bv0), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(nc0, ax, w0)), acc[r][0]);
+          acc[r][1] =
+              _mm512_fmadd_ps(_mm512_mul_ps(av, bv1), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(nc1, ax, w1)), acc[r][1]);
+        }
+      } else {
+        // Small Rows (1 or 2) x NB=4: <= 14 ZMMs total, ZERO spills.
+        __m512i ax[Rows];
+        __m512 av[Rows];
+#pragma GCC unroll 2
+        for (int r = 0; r < Rows; ++r) {
+          const __m512i a_raw = BlockedA ? _mm512_loadu_si512(ba->get_submat(m, k, m_pos + r, kk))
+                                         : _mm512_loadu_si512(ba->a + size_t(m_pos + r) * k + kk);
+          ax[r] = _mm512_xor_si512(a_raw, offset);
+          const float* as_p = ba->d + size_t(m_pos + r) * groups;
+          av[r] = make_scale_pair_vnni(as_p[g0], as_p[g1]);
+        }
+#pragma GCC unroll 4
+        for (int j = 0; j < NB; ++j) {
+          const __m512i w =
+              decode_int4_kblock_vnni(load_b_kblock_256<BufferA, BufferB, BlockedB>(bb, n_pos + j, kb, k));
+          const __m512i nc =
+              _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w));
+          const float* bs_p = bb->d + size_t(n_pos + j) * groups;
+          const __m512 bv = make_scale_pair_vnni(bs_p[g0], bs_p[g1]);
+#pragma GCC unroll 2
+          for (int r = 0; r < Rows; ++r) {
+            acc[r][j] = _mm512_fmadd_ps(_mm512_mul_ps(av[r], bv), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(nc, ax[r], w)),
+                                        acc[r][j]);
+          }
+        }
+      }
+    }
+    if constexpr (KGroup32) {
+      if (k % 64) {
+        const int kk = k - 32;
+        const int g0 = kk / 32;
+#pragma GCC unroll 4
+        for (int j = 0; j < NB; ++j) {
+          const __m256i bt = _mm256_maskz_loadu_epi8(
+              0xffff, reinterpret_cast<const uint8_t*>(bb->b) + size_t(n_pos + j) * (k / 2) + kk / 2);
+          const __m512i w = decode_int4_kblock_vnni(bt);
+          const __m512i nc =
+              _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w));
+          const __m512 bv = make_scale_pair_vnni(bb->d[size_t(n_pos + j) * groups + g0], 0.0f);
+#pragma GCC unroll 8
+          for (int r = 0; r < Rows; ++r) {
+            const __m512i ax =
+                _mm512_xor_si512(_mm512_maskz_loadu_epi8(0xffffffff, ba->get_submat(m, k, m_pos + r, kk)), offset);
+            const __m512 av = make_scale_pair_vnni(ba->d[size_t(m_pos + r) * groups + g0], 0.0f);
+            acc[r][j] = _mm512_fmadd_ps(_mm512_mul_ps(av, bv), _mm512_cvtepi32_ps(_mm512_dpbusd_epi32(nc, ax, w)),
+                                        acc[r][j]);
+          }
+        }
+      }
+    }
+#pragma GCC unroll 8
+    for (int r = 0; r < Rows; ++r) {
+      float* dst = bc->get_submat(m, n, m_pos + r, n_pos);
+#pragma GCC unroll 4
+      for (int j = 0; j < NB; ++j) dst[j] = _mm512_reduce_add_ps(acc[r][j]) * (1.0f / 16.0f);
+    }
+  }
+
+  template <class BufferA, class BufferB, class BufferC, bool BlockedB, bool BlockedA, bool KGroup32>
+  KT_AVX512_KGROUP_TARGET
+  static void matmat_avx512_kgroup_vnni_impl(int m, int n, int k, int k_group_size, int n_start, int n_end, BufferA* ba,
+                                             BufferB* bb, BufferC* bc) {
+    const int groups = KGroup32 ? (k >> 5) : (k / k_group_size);
+    const int k_blocks = k / 64;
+    const __m512i offset = _mm512_set1_epi8(-128);
+    constexpr int NB = 4;
+
+    int m_pos = 0;
+    for (; m_pos + 8 <= m; m_pos += 8) {
+      int n_pos = n_start;
+      for (; n_pos + 2 <= n_end; n_pos += 2) {
+        avx512_kgroup_vnni_uk<8, 2, BufferA, BufferB, BufferC, BlockedB, BlockedA, KGroup32>(
+            m, n, k, k_group_size, m_pos, n_pos, ba, bb, bc);
+      }
+      for (; n_pos < n_end; ++n_pos) {
+        const float* bs_p = bb->d + size_t(n_pos) * groups;
+        for (int r = 0; r < 8; ++r) {
+          __m512 acc = _mm512_setzero_ps();
+          const float* as_p = ba->d + size_t(m_pos + r) * groups;
+          for (int kb = 0; kb < k_blocks; ++kb) {
+            const int kk = kb * 64;
+            const int g0 = KGroup32 ? (kb * 2) : (kk / k_group_size);
+            const int g1 = KGroup32 ? (kb * 2 + 1) : ((kk + 32) / k_group_size);
+            const __m512i a_raw = BlockedA ? _mm512_loadu_si512(ba->get_submat(m, k, m_pos + r, kk))
+                                           : _mm512_loadu_si512(ba->a + size_t(m_pos + r) * k + kk);
+            const __m512i ax = _mm512_xor_si512(a_raw, offset);
+            const __m512i w =
+                decode_int4_kblock_vnni(load_b_kblock_256<BufferA, BufferB, BlockedB>(bb, n_pos, kb, k));
+            const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+            const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+            acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], as_p[g1] * bs_p[g1]),
+                                  _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+          }
+          if constexpr (KGroup32) {
+            if (k % 64) {
+              const int kk = k - 32;
+              const int g0 = kk / 32;
+              const __m512i ax =
+                  _mm512_xor_si512(_mm512_maskz_loadu_epi8(0xffffffff, ba->get_submat(m, k, m_pos + r, kk)), offset);
+              const __m512i w = decode_int4_kblock_vnni(_mm256_maskz_loadu_epi8(
+                  0xffff, reinterpret_cast<const uint8_t*>(bb->b) + size_t(n_pos) * (k / 2) + kk / 2));
+              const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+              const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+              acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], 0.0f),
+                                    _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+            }
+          }
+          bc->get_submat(m, n, m_pos + r, n_pos)[0] = _mm512_reduce_add_ps(acc) * (1.0f / 16.0f);
+        }
+      }
+    }
+
+    for (; m_pos + 4 <= m; m_pos += 4) {
+      int n_pos = n_start;
+      for (; n_pos + 2 <= n_end; n_pos += 2) {
+        avx512_kgroup_vnni_uk<4, 2, BufferA, BufferB, BufferC, BlockedB, BlockedA, KGroup32>(
+            m, n, k, k_group_size, m_pos, n_pos, ba, bb, bc);
+      }
+      for (; n_pos < n_end; ++n_pos) {
+        const float* bs_p = bb->d + size_t(n_pos) * groups;
+        for (int r = 0; r < 4; ++r) {
+          __m512 acc = _mm512_setzero_ps();
+          const float* as_p = ba->d + size_t(m_pos + r) * groups;
+          for (int kb = 0; kb < k_blocks; ++kb) {
+            const int kk = kb * 64;
+            const int g0 = KGroup32 ? (kb * 2) : (kk / k_group_size);
+            const int g1 = KGroup32 ? (kb * 2 + 1) : ((kk + 32) / k_group_size);
+            const __m512i a_raw = BlockedA ? _mm512_loadu_si512(ba->get_submat(m, k, m_pos + r, kk))
+                                           : _mm512_loadu_si512(ba->a + size_t(m_pos + r) * k + kk);
+            const __m512i ax = _mm512_xor_si512(a_raw, offset);
+            const __m512i w =
+                decode_int4_kblock_vnni(load_b_kblock_256<BufferA, BufferB, BlockedB>(bb, n_pos, kb, k));
+            const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+            const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+            acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], as_p[g1] * bs_p[g1]),
+                                  _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+          }
+          if constexpr (KGroup32) {
+            if (k % 64) {
+              const int kk = k - 32;
+              const int g0 = kk / 32;
+              const __m512i ax =
+                  _mm512_xor_si512(_mm512_maskz_loadu_epi8(0xffffffff, ba->get_submat(m, k, m_pos + r, kk)), offset);
+              const __m512i w = decode_int4_kblock_vnni(_mm256_maskz_loadu_epi8(
+                  0xffff, reinterpret_cast<const uint8_t*>(bb->b) + size_t(n_pos) * (k / 2) + kk / 2));
+              const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+              const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+              acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], 0.0f),
+                                    _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+            }
+          }
+          bc->get_submat(m, n, m_pos + r, n_pos)[0] = _mm512_reduce_add_ps(acc) * (1.0f / 16.0f);
+        }
+      }
+    }
+
+    for (; m_pos + 2 <= m; m_pos += 2) {
+      int n_pos = n_start;
+      for (; n_pos + NB <= n_end; n_pos += NB) {
+        avx512_kgroup_vnni_uk<2, NB, BufferA, BufferB, BufferC, BlockedB, BlockedA, KGroup32>(
+            m, n, k, k_group_size, m_pos, n_pos, ba, bb, bc);
+      }
+      for (; n_pos < n_end; ++n_pos) {
+        const float* bs_p = bb->d + size_t(n_pos) * groups;
+        for (int r = 0; r < 2; ++r) {
+          __m512 acc = _mm512_setzero_ps();
+          const float* as_p = ba->d + size_t(m_pos + r) * groups;
+          for (int kb = 0; kb < k_blocks; ++kb) {
+            const int kk = kb * 64;
+            const int g0 = KGroup32 ? (kb * 2) : (kk / k_group_size);
+            const int g1 = KGroup32 ? (kb * 2 + 1) : ((kk + 32) / k_group_size);
+            const __m512i a_raw = BlockedA ? _mm512_loadu_si512(ba->get_submat(m, k, m_pos + r, kk))
+                                           : _mm512_loadu_si512(ba->a + size_t(m_pos + r) * k + kk);
+            const __m512i ax = _mm512_xor_si512(a_raw, offset);
+            const __m512i w =
+                decode_int4_kblock_vnni(load_b_kblock_256<BufferA, BufferB, BlockedB>(bb, n_pos, kb, k));
+            const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+            const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+            acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], as_p[g1] * bs_p[g1]),
+                                  _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+          }
+          if constexpr (KGroup32) {
+            if (k % 64) {
+              const int kk = k - 32;
+              const int g0 = kk / 32;
+              const __m512i ax =
+                  _mm512_xor_si512(_mm512_maskz_loadu_epi8(0xffffffff, ba->get_submat(m, k, m_pos + r, kk)), offset);
+              const __m512i w = decode_int4_kblock_vnni(_mm256_maskz_loadu_epi8(
+                  0xffff, reinterpret_cast<const uint8_t*>(bb->b) + size_t(n_pos) * (k / 2) + kk / 2));
+              const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+              const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+              acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], 0.0f),
+                                    _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+            }
+          }
+          bc->get_submat(m, n, m_pos + r, n_pos)[0] = _mm512_reduce_add_ps(acc) * (1.0f / 16.0f);
+        }
+      }
+    }
+
+    for (; m_pos < m; ++m_pos) {
+      int n_pos = n_start;
+      for (; n_pos + NB <= n_end; n_pos += NB) {
+        avx512_kgroup_vnni_uk<1, NB, BufferA, BufferB, BufferC, BlockedB, BlockedA, KGroup32>(
+            m, n, k, k_group_size, m_pos, n_pos, ba, bb, bc);
+      }
+      for (; n_pos < n_end; ++n_pos) {
+        const float* bs_p = bb->d + size_t(n_pos) * groups;
+        const float* as_p = ba->d + size_t(m_pos) * groups;
+        __m512 acc = _mm512_setzero_ps();
+        for (int kb = 0; kb < k_blocks; ++kb) {
+          const int kk = kb * 64;
+          const int g0 = KGroup32 ? (kb * 2) : (kk / k_group_size);
+          const int g1 = KGroup32 ? (kb * 2 + 1) : ((kk + 32) / k_group_size);
+          const __m512i a_raw = BlockedA ? _mm512_loadu_si512(ba->get_submat(m, k, m_pos, kk))
+                                         : _mm512_loadu_si512(ba->a + size_t(m_pos) * k + kk);
+          const __m512i ax = _mm512_xor_si512(a_raw, offset);
+          const __m512i w =
+              decode_int4_kblock_vnni(load_b_kblock_256<BufferA, BufferB, BlockedB>(bb, n_pos, kb, k));
+          const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+          const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+          acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], as_p[g1] * bs_p[g1]),
+                                _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+        }
+        if constexpr (KGroup32) {
+          if (k % 64) {
+            const int kk = k - 32;
+            const int g0 = kk / 32;
+            const __m512i ax =
+                _mm512_xor_si512(_mm512_maskz_loadu_epi8(0xffffffff, ba->get_submat(m, k, m_pos, kk)), offset);
+            const __m512i w = decode_int4_kblock_vnni(_mm256_maskz_loadu_epi8(
+                0xffff, reinterpret_cast<const uint8_t*>(bb->b) + size_t(n_pos) * (k / 2) + kk / 2));
+            const __m512i pos = _mm512_dpbusd_epi32(_mm512_setzero_si512(), ax, w);
+            const __m512i corr = _mm512_dpbusd_epi32(_mm512_setzero_si512(), offset, w);
+            acc = _mm512_fmadd_ps(make_scale_pair_vnni(as_p[g0] * bs_p[g0], 0.0f),
+                                  _mm512_cvtepi32_ps(_mm512_sub_epi32(pos, corr)), acc);
+          }
+        }
+        bc->get_submat(m, n, m_pos, n_pos)[0] = _mm512_reduce_add_ps(acc) * (1.0f / 16.0f);
+      }
+    }
+  }
+
+  template <class BufferA, class BufferB, class BufferC, bool BlockedB>
+  static inline void matmat_avx512_kgroup_vnni(int m, int n, int k, int k_group_size, int n_start, int n_end,
+                                               BufferA* ba, BufferB* bb, BufferC* bc) {
+    const bool a_blocked = (k > K_BLOCK);
+    if (k_group_size == 32) {
+      if (a_blocked) {
+        matmat_avx512_kgroup_vnni_impl<BufferA, BufferB, BufferC, BlockedB, true, true>(m, n, k, 32, n_start, n_end, ba,
+                                                                                        bb, bc);
+      } else {
+        matmat_avx512_kgroup_vnni_impl<BufferA, BufferB, BufferC, BlockedB, false, true>(m, n, k, 32, n_start, n_end, ba,
+                                                                                         bb, bc);
+      }
+    } else {
+      if (a_blocked) {
+        matmat_avx512_kgroup_vnni_impl<BufferA, BufferB, BufferC, BlockedB, true, false>(
+            m, n, k, k_group_size, n_start, n_end, ba, bb, bc);
+      } else {
+        matmat_avx512_kgroup_vnni_impl<BufferA, BufferB, BufferC, BlockedB, false, false>(
+            m, n, k, k_group_size, n_start, n_end, ba, bb, bc);
+      }
+    }
+  }
+
+  template <class BufferA, class BufferB, class BufferC, bool BlockedB>
+  static inline void matmat_small_kgroup_dispatch(int m, int n, int k, int k_group_size, BufferA* ba, BufferB* bb,
+                                                  BufferC* bc, int ith, int nth) {
     auto [n_start, n_end] = split_range_n(n, ith, nth);
-    for (int m_begin = 0; m_begin < m; m_begin++) {
+    if (m <= 0 || n_start >= n_end) return;
+    if (k_group_size < 32 || (k_group_size % 32) != 0 || (k % k_group_size) != 0) {
+      for (int m_begin = 0; m_begin < m; ++m_begin) {
+        float* c = bc->get_submat(m, n, m_begin, n_start);
+        __m512i* a512 = (__m512i*)ba->get_submat(m, k, m_begin, 0);
+        float* as = (float*)ba->get_scale(m, m_begin, k, 0);
+        for (int n_pos = n_start; n_pos < n_end; ++n_pos) {
+          __m256i* b256 = (__m256i*)bb->get_submat(n, k, n_pos, 0);
+          float* bs = (float*)bb->get_scale(n, n_pos, k, 0);
+          __m512 sum = _mm512_setzero_ps();
+          for (int kb = 0; kb < k / 64; ++kb) {
+            sum = _mm512_add_ps(sum, dot_scaled_kblock(a512[kb], b256[kb], as[kb * 2] * bs[kb * 2],
+                                                       as[kb * 2 + 1] * bs[kb * 2 + 1]));
+          }
+          c[n_pos - n_start] = _mm512_reduce_add_ps(sum) / 16;
+        }
+      }
+      return;
+    }
+
+    const int n_amx_end = n_start + ((n_end - n_start) & ~15);
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__)
+    // Hardware AMX 16x32 tiles amortize B unpack and scale transpose once
+    // utilization reaches >= 75% (m >= 12); smaller M (m = 1..11) runs on
+    // zero-spill AVX-512 VNNI (8x2 / 4x2 / 2x4 / 1x4) without tile padding.
+    const bool can_amx = (m >= 12) && (n_amx_end > n_start) && ((k % 64) == 0) && use_amx_int8();
+#else
+    const bool can_amx = false;
+#endif
+    if (can_amx) {
+#if defined(__AMX_TILE__) && defined(__AMX_INT8__)
+      matmat_amx_kgroup<BufferA, BufferB, BufferC, BlockedB>(m, n, k, k_group_size, n_start, n_amx_end, ba, bb, bc);
+#endif
+      if (n_amx_end < n_end) {
+        matmat_avx512_kgroup_vnni<BufferA, BufferB, BufferC, BlockedB>(m, n, k, k_group_size, n_amx_end, n_end, ba, bb,
+                                                                       bc);
+      }
+      return;
+    }
+
+    if (use_avx512_vnni()) {
+      matmat_avx512_kgroup_vnni<BufferA, BufferB, BufferC, BlockedB>(m, n, k, k_group_size, n_start, n_end, ba, bb, bc);
+      return;
+    }
+
+    for (int m_begin = 0; m_begin < m; ++m_begin) {
       float* c = bc->get_submat(m, n, m_begin, n_start);
       __m512i* a512 = (__m512i*)ba->get_submat(m, k, m_begin, 0);
       float* as = (float*)ba->get_scale(m, m_begin, k, 0);
-
-      for (int n_block_begin = n_start; n_block_begin < n_end; n_block_begin++) {
-        __m256i* b256 = (__m256i*)bb->get_submat(n, k, n_block_begin, 0);
-        float* bs = (float*)bb->get_scale(n, n_block_begin, k, 0);
-
+      for (int n_pos = n_start; n_pos < n_end; ++n_pos) {
+        __m256i* b256 = (__m256i*)bb->get_submat(n, k, n_pos, 0);
+        float* bs = (float*)bb->get_scale(n, n_pos, k, 0);
         __m512 sum = _mm512_setzero_ps();
-        for (int k_block = 0; k_block < k / 64; k_block++) {
-          sum = _mm512_add_ps(sum, dot_scaled_kblock(a512[k_block], b256[k_block], as[k_block * 2] * bs[k_block * 2],
-                                                     as[k_block * 2 + 1] * bs[k_block * 2 + 1]));
+        for (int kb = 0; kb < k / 64; ++kb) {
+          sum = _mm512_add_ps(sum, dot_scaled_kblock(a512[kb], b256[kb], as[kb * 2] * bs[kb * 2],
+                                                     as[kb * 2 + 1] * bs[kb * 2 + 1]));
         }
-
-        c[n_block_begin - n_start] = _mm512_reduce_add_ps(sum) / 16;
+        c[n_pos - n_start] = _mm512_reduce_add_ps(sum) / 16;
       }
     }
+  }
+
+  static inline void integer_mat_vec_kgroup(int m, int n, int k, int k_group_size, BufferA* ba, BufferB* bb,
+                                            BufferC* bc, int ith, int nth) {
+    matmat_small_kgroup_dispatch<BufferA, BufferB, BufferC, false>(m, n, k, k_group_size, ba, bb, bc, ith, nth);
   }
 
   struct alignas(64) DecodedColumnPair {
@@ -3591,12 +4461,7 @@ struct GemmKernel224Int4SmallKGroup {
 
   static inline void integer_mat_mat_kgroup(int m, int n, int k, int k_group_size, BufferA* ba, BufferB* bb,
                                             BufferC* bc, int ith, int nth) {
-    auto [n_start, n_end] = split_range_n(n, ith, nth);
-    if (n_start >= n_end) return;
-    if (k <= K_BLOCK)
-      matmat_avx512<false>(m, n, k, n_start, n_end, ba, bb, bc);
-    else
-      matmat_avx512<true>(m, n, k, n_start, n_end, ba, bb, bc);
+    matmat_small_kgroup_dispatch<BufferA, BufferB, BufferC, false>(m, n, k, k_group_size, ba, bb, bc, ith, nth);
   }
 };
 
@@ -3614,191 +4479,18 @@ struct GemmKernel224Int4SmallKGroupBlocked : public GemmKernel224Int4SmallKGroup
 
   static inline void integer_mat_vec_kgroup(int m, int n, int k, int k_group_size, BufferA* ba, BufferB* bb,
                                             BufferC* bc, int ith, int nth) {
-    auto [n_start, n_end] = split_range_n(n, ith, nth);
-    if (n_start >= n_end) return;
-
-    constexpr int NB = 4;
-    const int k_blocks = k / 64;
-    for (int m_begin = 0; m_begin < m; m_begin++) {
-      float* c = bc->get_submat(m, n, m_begin, n_start);
-      __m512i* a512 = (__m512i*)ba->get_submat(m, k, m_begin, 0);
-      float* as = (float*)ba->get_scale(m, m_begin, k, 0);
-
-      int n_pos = n_start;
-      for (; n_pos + NB <= n_end; n_pos += NB) {
-        float* bs[NB] = {
-            (float*)bb->get_scale(n, n_pos + 0, k, 0),
-            (float*)bb->get_scale(n, n_pos + 1, k, 0),
-            (float*)bb->get_scale(n, n_pos + 2, k, 0),
-            (float*)bb->get_scale(n, n_pos + 3, k, 0),
-        };
-        __m512 acc[NB] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
-
-        for (int k_block = 0; k_block < k_blocks; k_block++) {
-          const int k_begin = k_block * 64;
-          __m512i w[NB] = {
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 0, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 1, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 2, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 3, k_begin)),
-          };
-
-          for (int j = 0; j < NB; j++) {
-            __m512 abscale = make_scale_pair(as[k_block * 2] * bs[j][k_block * 2],
-                                             as[k_block * 2 + 1] * bs[j][k_block * 2 + 1]);
-            acc[j] = _mm512_add_ps(acc[j], dot_scaled_decoded_kblock(a512[k_block], w[j], abscale));
-          }
-        }
-
-        store4_reduce_div16(acc[0], acc[1], acc[2], acc[3], c + (n_pos - n_start));
-      }
-
-      for (; n_pos < n_end; n_pos++) {
-        float* bs = (float*)bb->get_scale(n, n_pos, k, 0);
-
-        __m512 sum = _mm512_setzero_ps();
-        for (int k_block = 0; k_block < k_blocks; k_block++) {
-          __m256i b256 = load_packed_kblock(bb, n_pos, k_block * 64);
-          sum = _mm512_add_ps(sum, dot_scaled_kblock(a512[k_block], b256, as[k_block * 2] * bs[k_block * 2],
-                                                     as[k_block * 2 + 1] * bs[k_block * 2 + 1]));
-        }
-
-        c[n_pos - n_start] = _mm512_reduce_add_ps(sum) / 16;
-      }
-    }
+    matmat_small_kgroup_dispatch<BufferA, BufferB, BufferC, true>(m, n, k, k_group_size, ba, bb, bc, ith, nth);
   }
 
   static inline void integer_mat_mat_kgroup(int m, int n, int k, int k_group_size, BufferA* ba, BufferB* bb,
                                             BufferC* bc, int ith, int nth) {
-    auto [n_start, n_end] = split_range_n(n, ith, nth);
-    if (n_start >= n_end) return;
-
-    constexpr int MB = 4;
-    constexpr int NB = 4;
-    const int k_blocks = k / 64;
-
-    int m_pos = 0;
-    for (; m_pos + MB <= m; m_pos += MB) {
-      __m512i* a_rows[MB] = {
-          (__m512i*)ba->get_submat(m, k, m_pos + 0, 0),
-          (__m512i*)ba->get_submat(m, k, m_pos + 1, 0),
-          (__m512i*)ba->get_submat(m, k, m_pos + 2, 0),
-          (__m512i*)ba->get_submat(m, k, m_pos + 3, 0),
-      };
-      float* as[MB] = {
-          (float*)ba->get_scale(m, m_pos + 0, k, 0),
-          (float*)ba->get_scale(m, m_pos + 1, k, 0),
-          (float*)ba->get_scale(m, m_pos + 2, k, 0),
-          (float*)ba->get_scale(m, m_pos + 3, k, 0),
-      };
-
-      int n_pos = n_start;
-      for (; n_pos + NB <= n_end; n_pos += NB) {
-        float* bs[NB] = {
-            (float*)bb->get_scale(n, n_pos + 0, k, 0),
-            (float*)bb->get_scale(n, n_pos + 1, k, 0),
-            (float*)bb->get_scale(n, n_pos + 2, k, 0),
-            (float*)bb->get_scale(n, n_pos + 3, k, 0),
-        };
-
-        __m512 acc[MB][NB];
-        for (int i = 0; i < MB; i++) {
-          for (int j = 0; j < NB; j++) acc[i][j] = _mm512_setzero_ps();
-        }
-
-        for (int k_block = 0; k_block < k_blocks; k_block++) {
-          const int k_begin = k_block * 64;
-          __m512i w[NB] = {
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 0, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 1, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 2, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 3, k_begin)),
-          };
-
-#define K2_INT4_BLOCKED_ACCUM_ROW4(M_I)                                                                  \
-  do {                                                                                                    \
-    const __m512 ab0 = make_scale_pair(as[M_I][k_block * 2] * bs[0][k_block * 2],                         \
-                                       as[M_I][k_block * 2 + 1] * bs[0][k_block * 2 + 1]);                 \
-    const __m512 ab1 = make_scale_pair(as[M_I][k_block * 2] * bs[1][k_block * 2],                         \
-                                       as[M_I][k_block * 2 + 1] * bs[1][k_block * 2 + 1]);                 \
-    const __m512 ab2 = make_scale_pair(as[M_I][k_block * 2] * bs[2][k_block * 2],                         \
-                                       as[M_I][k_block * 2 + 1] * bs[2][k_block * 2 + 1]);                 \
-    const __m512 ab3 = make_scale_pair(as[M_I][k_block * 2] * bs[3][k_block * 2],                         \
-                                       as[M_I][k_block * 2 + 1] * bs[3][k_block * 2 + 1]);                 \
-    accumulate_row4(acc[M_I], a_rows[M_I][k_block], w[0], w[1], w[2], w[3], ab0, ab1, ab2, ab3);           \
-  } while (0)
-          K2_INT4_BLOCKED_ACCUM_ROW4(0);
-          K2_INT4_BLOCKED_ACCUM_ROW4(1);
-          K2_INT4_BLOCKED_ACCUM_ROW4(2);
-          K2_INT4_BLOCKED_ACCUM_ROW4(3);
-#undef K2_INT4_BLOCKED_ACCUM_ROW4
-        }
-
-        for (int i = 0; i < MB; i++) {
-          float* c = bc->get_submat(m, n, m_pos + i, n_start);
-          store4_reduce_div16(acc[i][0], acc[i][1], acc[i][2], acc[i][3], c + (n_pos - n_start));
-        }
-      }
-
-      for (; n_pos < n_end; n_pos++) {
-        float* bs = (float*)bb->get_scale(n, n_pos, k, 0);
-        for (int i = 0; i < MB; i++) {
-          float* c = bc->get_submat(m, n, m_pos + i, n_start);
-          __m512 sum = _mm512_setzero_ps();
-          for (int k_block = 0; k_block < k_blocks; k_block++) {
-            __m256i b256 = load_packed_kblock(bb, n_pos, k_block * 64);
-            sum = _mm512_add_ps(
-                sum, dot_scaled_kblock(a_rows[i][k_block], b256, as[i][k_block * 2] * bs[k_block * 2],
-                                       as[i][k_block * 2 + 1] * bs[k_block * 2 + 1]));
-          }
-          c[n_pos - n_start] = _mm512_reduce_add_ps(sum) / 16;
-        }
-      }
-    }
-
-    for (int mi = m_pos; mi < m; mi++) {
-      float* c = bc->get_submat(m, n, mi, n_start);
-      __m512i* a512 = (__m512i*)ba->get_submat(m, k, mi, 0);
-      float* as = (float*)ba->get_scale(m, mi, k, 0);
-      int n_pos = n_start;
-      for (; n_pos + NB <= n_end; n_pos += NB) {
-        float* bs[NB] = {
-            (float*)bb->get_scale(n, n_pos + 0, k, 0),
-            (float*)bb->get_scale(n, n_pos + 1, k, 0),
-            (float*)bb->get_scale(n, n_pos + 2, k, 0),
-            (float*)bb->get_scale(n, n_pos + 3, k, 0),
-        };
-        __m512 acc[NB] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps()};
-        for (int k_block = 0; k_block < k_blocks; k_block++) {
-          const int k_begin = k_block * 64;
-          __m512i w[NB] = {
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 0, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 1, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 2, k_begin)),
-              compressed_int4_to_int8_avx512(load_packed_kblock(bb, n_pos + 3, k_begin)),
-          };
-          for (int j = 0; j < NB; j++) {
-            __m512 abscale = make_scale_pair(as[k_block * 2] * bs[j][k_block * 2],
-                                             as[k_block * 2 + 1] * bs[j][k_block * 2 + 1]);
-            acc[j] = _mm512_add_ps(acc[j], dot_scaled_decoded_kblock(a512[k_block], w[j], abscale));
-          }
-        }
-        store4_reduce_div16(acc[0], acc[1], acc[2], acc[3], c + (n_pos - n_start));
-      }
-      for (; n_pos < n_end; n_pos++) {
-        float* bs = (float*)bb->get_scale(n, n_pos, k, 0);
-        __m512 sum = _mm512_setzero_ps();
-        for (int k_block = 0; k_block < k_blocks; k_block++) {
-          __m256i b256 = load_packed_kblock(bb, n_pos, k_block * 64);
-          sum = _mm512_add_ps(sum, dot_scaled_kblock(a512[k_block], b256, as[k_block * 2] * bs[k_block * 2],
-                                                     as[k_block * 2 + 1] * bs[k_block * 2 + 1]));
-        }
-        c[n_pos - n_start] = _mm512_reduce_add_ps(sum) / 16;
-      }
-    }
+    matmat_small_kgroup_dispatch<BufferA, BufferB, BufferC, true>(m, n, k, k_group_size, ba, bb, bc, ith, nth);
   }
-
 };
+
+#undef KT_AMX_KGROUP_TARGET
+#undef KT_AVX512_KGROUP_TARGET
+#undef KT_AVX512_KGROUP_INLINE
 
 inline void vec_mul_kgroup(int m, int n, int k, int k_group_size,
                            std::shared_ptr<GemmKernel224Int4SmallKGroup::BufferA> ba,
